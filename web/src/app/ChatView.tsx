@@ -35,7 +35,9 @@ const COLUMN: CSSProperties = {
 export function ChatView({ chat, voice }: { chat: ChatState; voice: VoiceModeState }) {
   const { box, content } = useFollowBottom();
   const live = chat.live;
-  const open = Boolean(chat.openId);
+  // A draft draws as an open, empty conversation: it is one, it just has not
+  // been written down yet.
+  const open = Boolean(chat.openId) || chat.drafting;
   const busy = hasActiveTurn(live);
   const waiting = Boolean(live?.pending);
 
@@ -218,7 +220,7 @@ export function ChatView({ chat, voice }: { chat: ChatState; voice: VoiceModeSta
           <Button
             variant="bare"
             size="sm"
-            onClick={chat.start}
+            onClick={chat.draft}
             style={{
               font: "var(--text-mono-control)",
               letterSpacing: "var(--tracking-control)",

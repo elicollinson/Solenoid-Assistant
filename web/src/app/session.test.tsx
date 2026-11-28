@@ -92,9 +92,10 @@ beforeEach(() => {
       conversationId: path.split("/").at(-1), title: null, lede: "", restraint: null,
       turns: transcript ? [{ id: "turn-1", by: "agent", at: "now", body: transcript }] : [],
     });
+    if (path === "/api/activity") return Response.json({ entries: [], next: null });
     if (path === "/api/home") return Response.json({
       rail: { groups: [{ label: "Assistant", items: [{ label: "Chat" }, { label: "Activity" }] }], agent: { running: 0, line: "Nothing running" } },
-      header: { greeting: "Activity feed", lede: "Nothing needs you." }, sections: [],
+      header: { greeting: "Activity feed", lede: "Nothing needs you." },
       aside: { waiting: [], nextUp: [], worthALook: null },
     });
     throw new Error(`Unexpected request: ${input}`);
@@ -178,13 +179,16 @@ for (const width of [1240, 390]) {
 
   test(`fresh chat and uninterrupted voice through navigation at ${width}px`, async () => {
     await mount(width);
-    expect(created).toBe(1); // StrictMode effect replay must not create duplicates.
+    // Loading opens a draft and writes nothing, StrictMode replay included.
+    expect(created).toBe(0);
     expect(container.querySelector("h1")?.textContent).toBe("New conversation");
     await click("Activity");
     expect(indicator()).toBeNull();
     await click("Chat");
-    expect(created).toBe(1);
+    expect(created).toBe(0);
+    // Starting voice in the draft is what makes it a conversation.
     await click("Voice");
+    expect(created).toBe(1);
     const socket = sockets[0]!;
     const audio = contexts[0]!;
     expect(socket.url).toContain("/new-1/voice");
@@ -225,13 +229,14 @@ for (const width of [1240, 390]) {
     await click("Activity");
     expect(indicator()).toBeNull();
 
-    // A fresh app mount models reload: the conversation is never restored. The
-    // desktop brings its route back from the URL; the phone starts on Chat.
+    // A fresh app mount models reload: the conversation is never restored, and
+    // the reload leaves nothing behind. The desktop brings its route back from
+    // the URL; the phone starts on Chat.
     await act(async () => root.unmount());
     root = createRoot(container);
     transcript = "";
     await mount(width);
-    expect(created).toBe(2);
+    expect(created).toBe(1);
     if (width > 699) await click("Chat");
     expect(container.querySelector("h1")?.textContent).toBe("New conversation");
   });
@@ -250,8 +255,9 @@ test("responsive frame changes retain the conversation and voice resources", asy
   await act(async () => browser.happyDOM.setWindowSize({ width: 1240, height: 840 }));
   expect(created).toBe(1);
   expect(sockets[0]!.closed).toBe(false);
+  // New opens a draft: voice on the old one stops, and nothing is written yet.
   await click("New");
-  expect(created).toBe(2);
+  expect(created).toBe(1);
   expect(sockets[0]!.closed).toBe(true);
   expect(tracks[0]!.stopped).toBe(true);
 });
@@ -278,7 +284,8 @@ for (const width of [1240, 390]) {
     await click("Chat");
     await click("Voice");
     expect(sockets[0]!.url).toContain("/old-chat/voice");
-    expect(created).toBe(1);
+    // Opening an existing conversation creates nothing.
+    expect(created).toBe(0);
     await act(async () => sockets[0]!.receive({ type: "ready" }));
     await click("Activity");
     await act(async () => sockets[0]!.receive({ type: "close", reason: "Session ended" }));

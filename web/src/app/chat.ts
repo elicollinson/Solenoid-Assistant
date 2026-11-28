@@ -85,8 +85,14 @@ export interface ChatState {
   message: string;
   /** Every conversation, newest first. */
   conversations: ChatConversationRow[];
-  /** Which one is open, or null when the list is what is being shown. */
+  /** Which one is open, or null when the list or a draft is what is being shown. */
   openId: string | null;
+  /**
+   * A new conversation that does not exist yet. The app opens on one, and New
+   * opens another, but nothing is written until the first message: reloading
+   * the page used to leave an empty conversation behind every time.
+   */
+  drafting: boolean;
   /** What it is called. Null while nothing has been said in it. */
   title: string | null;
   /** What the server has written down for the open one. */
@@ -103,8 +109,11 @@ export interface ChatState {
   live: LiveTurn | null;
   /** Open one, or pass null to go back to the list. */
   open(id: string | null): void;
-  /** Start a fresh one and open it. Answers with its id, or null if the
-   *  server refused — the failure is already on `message` by then. */
+  /** Open a blank new conversation, written only when something is said in it. */
+  draft(): void;
+  /** Create a conversation now and open it — for a caller about to say
+   *  something into it. Answers with its id, or null if the server refused —
+   *  the failure is already on `message` by then. */
   start(): Promise<string | null>;
   /**
    * Say something into the open conversation — or into `into`, when the
@@ -238,6 +247,9 @@ export function useChat(surface: Surface = "desktop"): ChatState {
   const [list, setList] = useState<ChatListPayload | null>(null);
   const [payload, setPayload] = useState<ChatPayload | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
+  // Every load starts on a fresh conversation, as it always has — but a
+  // draft, so a reload writes nothing.
+  const [drafting, setDrafting] = useState(true);
   const [failure, setFailure] = useState<string | null>(null);
   const [live, setLive] = useState<LiveTurn | null>(null);
   const [skills, setSkills] = useState<ChatSkillCommand[]>([]);
@@ -253,8 +265,6 @@ export function useChat(surface: Surface = "desktop"): ChatState {
   // frames or async replies from a previous conversation are ignored.
   const openIdRef = useRef<string | null>(openId);
   openIdRef.current = openId;
-  // StrictMode replays effects; one loaded app still creates just one chat.
-  const initialized = useRef(false);
   const creating = useRef<Promise<string | null> | null>(null);
 
   const q = surface === "desktop" ? "" : `?surface=${surface}`;
@@ -443,8 +453,14 @@ export function useChat(surface: Surface = "desktop"): ChatState {
     running.current = false;
     pendingSend.current = false;
     setOpenId(id);
+    setDrafting(false);
     setLive(null);
   }, []);
+
+  const draft = useCallback(() => {
+    open(null);
+    setDrafting(true);
+  }, [open]);
 
   const start = useCallback(() => {
     if (creating.current) return creating.current;
@@ -458,6 +474,7 @@ export function useChat(surface: Surface = "desktop"): ChatState {
         setFailure(null);
         setLive(null);
         setOpenId(conversationId);
+        setDrafting(false);
         reload();
         return conversationId;
       })
@@ -471,12 +488,8 @@ export function useChat(surface: Surface = "desktop"): ChatState {
   }, [reload]);
 
   // Never restore the server's newest chat on load. Navigation keeps this hook
-  // mounted; a browser refresh gives it a fresh lifetime and a fresh conversation.
-  useEffect(() => {
-    if (initialized.current) return;
-    initialized.current = true;
-    void start();
-  }, [start]);
+  // mounted; a browser refresh gives it a fresh lifetime and a fresh draft, and
+  // the draft becomes a conversation when `send` is first called in it.
 
   // Keep the `/` skill picker current as skills are created or edited.
   useEffect(() => {
@@ -620,6 +633,7 @@ export function useChat(surface: Surface = "desktop"): ChatState {
     message: failure ?? "",
     conversations: list?.conversations ?? [],
     openId,
+    drafting: drafting && !openId,
     title: currentPayload?.title ?? null,
     stored: currentPayload?.turns ?? [],
     model: currentPayload?.model ?? null,
@@ -630,6 +644,7 @@ export function useChat(surface: Surface = "desktop"): ChatState {
     skills,
     live,
     open,
+    draft,
     start,
     send,
     answer,

@@ -68,7 +68,7 @@ export const agentRoutes = new Elysia({ name: "routes.agents" })
     {
       detail: {
         summary:
-          "Source a content card for a media item using live web search via Tavily MCP.",
+          "Source a content card for a media item using live web search via Tavily.",
       },
       body: t.Object({
         query: t.String({

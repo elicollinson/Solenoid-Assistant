@@ -261,7 +261,6 @@ describe("what the catalog ships with", () => {
       "message-extraction:okf.write=allow",
       "okf-reflection:okf.write=allow",
       "screenshot-ingestion:collections.write=allow",
-      "screenshot-ingestion:tavily.write=allow",
     ]);
   });
 

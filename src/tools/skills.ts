@@ -28,6 +28,7 @@ const VALID_GROUPS = [
   "imessage",
   "photos",
   "contacts",
+  "tavily",
   "pushover",
   "skills",
 ] as const;

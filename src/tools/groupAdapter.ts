@@ -30,6 +30,7 @@ export type ToolGroupName =
   | "imessage"
   | "photos"
   | "contacts"
+  | "tavily"
   | "pushover"
   | "skills";
 
@@ -39,7 +40,7 @@ export interface CompileToolGroupOptions {
 }
 
 export interface CompileToolCatalogOptions extends CompileToolGroupOptions {
-  /** Subset of catalog group names to compile; defaults to all 13 catalog groups. */
+  /** Subset of catalog group names to compile; defaults to every catalog group. */
   groups?: readonly ToolGroupName[];
 }
 

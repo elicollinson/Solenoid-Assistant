@@ -43,6 +43,7 @@ const EXPECTED_CATALOG_GROUPS: readonly ToolGroupName[] = [
   "imessage",
   "photos",
   "contacts",
+  "tavily",
   "pushover",
   "skills",
 ];
@@ -81,11 +82,11 @@ afterEach(() => {
 });
 
 describe("tool group catalog compilation", () => {
-  test("compiles all 14 catalog groups in full mode (readOnly: false) as valid solenoid-engine ToolGroups", () => {
+  test("compiles all 15 catalog groups in full mode (readOnly: false) as valid solenoid-engine ToolGroups", () => {
     expect(Object.keys(TOOL_GROUP_CATALOG)).toEqual([...EXPECTED_CATALOG_GROUPS]);
 
     const compiled = compileToolCatalog(context, { readOnly: false });
-    expect(compiled).toHaveLength(14);
+    expect(compiled).toHaveLength(15);
     expect(compiled.map((g) => g.name)).toEqual([...EXPECTED_CATALOG_GROUPS]);
 
     let totalTools = 0;
@@ -152,11 +153,11 @@ describe("tool group catalog compilation", () => {
 });
 
 describe("readOnly enforcement and prose leak prevention", () => {
-  test("readOnly: true strips EVERY write tool from all 14 groups and keeps read tools", () => {
+  test("readOnly: true strips EVERY write tool from all 15 groups and keeps read tools", () => {
     const full = compileToolCatalog(context, { readOnly: false });
     const readOnlyGroups = compileToolCatalog(context, { readOnly: true });
 
-    expect(readOnlyGroups).toHaveLength(14);
+    expect(readOnlyGroups).toHaveLength(15);
     expect(readOnlyGroups.map((g) => g.name)).toEqual([...EXPECTED_CATALOG_GROUPS]);
 
     const fullTotal = full.reduce((sum, g) => sum + g.tools.length, 0);
@@ -251,14 +252,14 @@ describe("readOnly enforcement and prose leak prevention", () => {
 });
 
 describe("mounting onto solenoid-engine Agent with zero tool name collisions", () => {
-  test("mounts all 14 compiled groups via toolGroupOpener alongside built-ins with zero collisions", () => {
+  test("mounts all 15 compiled groups via toolGroupOpener alongside built-ins with zero collisions", () => {
     const compiledFull = compileToolCatalog(context, { readOnly: false });
     const opener = toolGroupOpener(compiledFull);
     expect(opener).toBeDefined();
     expect(toolName(opener!)).toBe(OPEN_TOOL_GROUP);
     expect(opener!.kind).toBe("internal");
 
-    // Verify all tool names across all 14 groups are unique.
+    // Verify all tool names across all 15 groups are unique.
     const seenGroupToolNames = new Set<string>();
     for (const group of compiledFull) {
       for (const tool of group.tools) {
@@ -275,7 +276,7 @@ describe("mounting onto solenoid-engine Agent with zero tool name collisions", (
     const provider = new ScriptedEngineProvider([{ content: "ok" }]);
 
     // Agent constructor runs Agent.addTool + claim() over every held AND unlockable tool.
-    // Any collision across the 13 groups, built-ins, or reserved `submit_result` throws here.
+    // Any collision across the 15 groups, built-ins, or reserved `submit_result` throws here.
     const agent = new Agent({
       name: "catalog-mount-check",
       routes: [{ client: provider, model: "test-model" }],

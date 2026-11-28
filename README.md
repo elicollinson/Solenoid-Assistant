@@ -95,7 +95,8 @@ The application reads and validates runtime settings through `src/core/config.ts
 | `VICTORIALOGS_FLUSH_MS` | `2000` | How long a partial batch waits |
 | `VICTORIALOGS_QUEUE_LIMIT` | `10000` | Records held while the collector is down |
 | `VICTORIALOGS_TIMEOUT_MS` | `5000` | Timeout for ingestion and for queries |
-| `TAVILY_API_KEY` | unset | Search-backed agents |
+| `TAVILY_API_KEY` | unset | Web search and extract (`tavily` tool group, search-backed agents). Sent as a Bearer header |
+| `TAVILY_BASE_URL` | `https://api.tavily.com` | Tavily REST API base; point it at a credential proxy route and `TAVILY_API_KEY` is that proxy's caller token |
 
 See `.env.example` for the complete list.
 
@@ -228,7 +229,7 @@ src/
   http/routes/  Elysia route modules and transport schemas
   workflows/    Multi-step application workflows, plus the catalog that lists
                 them, the registry that runs them and the runner that records it
-  mcp/          MCP adapters and connection lifecycle
+  mcp/          Generic MCP tool adapter; no server is wired in at present
   contacts/     Contacts normalization and trust gate
   db/           SQLite schema, migrations client, id minting, seed, and read queries
   db/okf/       The okf/ → SQLite projection: classify, extract, index
@@ -914,7 +915,7 @@ on the same terms as `rrule`:
 | Workflow | Capability | Why |
 | --- | --- | --- |
 | `message-extraction` | `okf.write` | It ends by handing graded memories to `okfManagerAgent`, which holds the four OKF writes. |
-| `screenshot-ingestion` | `tavily.write` | An artefact of `src/mcp/adapter.ts` marking every remote tool a write: a server does not say whether a call changes anything, so the safe guess is that it does, and a web search is caught by it. |
+| `screenshot-ingestion` | `collections.write` | It ends by saving what it identified into your app-owned Collections. |
 
 Seeded once, never re-seeded — including where you have retired one. A rule you
 revoked must not come back on the next sync, which is the deleted-3am-schedule
@@ -931,6 +932,19 @@ agent built without it behaves identically until the day it writes something it
 should have asked about.
 
 Reads are never gated: a read changes nothing a later read would see.
+
+**Web search is a read.** `tavily_search` and `tavily_extract` are app code in
+`src/tools/tavily.ts`, calling Tavily's REST API, and each declares itself a
+read. They used to arrive over Tavily's MCP server, where a remote tool cannot
+say whether it changes anything and so is assumed to: every search was gated as
+`tavily.write`, a run where that resolved to `ask` held over a thousand of them
+instead of searching, and answering one failed because a tool that exists only
+while a connection is open is not in the catalog `deferred.ts` rebuilds from.
+`tavily.write` is no longer seeded or listed. A database seeded earlier keeps
+its `tavily.write` rows — the sync never deletes — and they are drawn as a rule
+nothing checks; revoke them from the workflow's permissions if you want them
+gone. A search held before the change can now be found and run when you answer
+it, under the same re-check of the rule as any other held call.
 
 **Three callers execute a workflow's body without opening a run** —
 `GET /message-extraction` and its legacy alias, `GET /screenshots/ingest`, and
@@ -1060,7 +1074,6 @@ Live macOS and integration checks are intentionally separate from the unit suite
 
 ```bash
 bun run smoke:imessage
-bun run connect:tavily
 ```
 
 ## Screenshot collections

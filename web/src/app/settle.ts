@@ -8,25 +8,23 @@
 // Only the clause after the first full stop was ever a count, so only the
 // clause is rewritten; the agent's own line is left exactly as written.
 import { recount, spell } from "./lede";
-import type { HomeAction, HomePayload } from "./api";
+import type { HomeAction, HomeFeedItem, HomePayload } from "./api";
 
 /**
  * What the given action closes, keyed the way the thing it closes is filtered
  * out again: a feed entry drops out by its decision id, the standing suggestion
  * by its own id.
  *
- * Looked up in the payload rather than read off the action, because the effect
- * a button carries says where to go, not what it settles. An action nothing in
- * the feed claims settles nothing, which is the right answer for a button that
- * only navigates.
+ * Looked up on the entry rather than read off the action, because the effect
+ * a button carries says where to go, not what it settles. An action nothing
+ * claims settles nothing, which is the right answer for a button that only
+ * navigates.
  */
-export function pendingDecisionFor(home: HomePayload, actionId: string): string | null {
-  for (const section of home.sections) {
-    for (const item of section.items) {
-      if (item.decisionId && item.actions.some((a) => a.id === actionId)) return item.decisionId;
-    }
-  }
-  const worth = home.aside.worthALook;
+export function pendingDecisionFor(home: HomePayload | null, actionId: string, item?: HomeFeedItem): string | null {
+  // The feed is paged now, so the entry the button sits on travels with the
+  // click rather than being searched for in a payload that may not hold it.
+  if (item?.decisionId && item.actions.some((a) => a.id === actionId)) return item.decisionId;
+  const worth = home?.aside.worthALook;
   if (worth?.actions.some((a) => a.id === actionId)) return worth.id;
   return null;
 }
@@ -65,14 +63,9 @@ export type { HomeAction };
  * only thing in this feed carrying a `tool_call`, so an item that has one is
  * one, and its quiet button is the other half of it.
  */
-export function isDeferredWrite(home: HomePayload, actionId: string): boolean {
-  for (const section of home.sections) {
-    for (const item of section.items) {
-      if (!item.actions.some((a) => a.id === actionId)) continue;
-      return item.actions.some((a) => a.effectKind === "tool_call");
-    }
-  }
-  const worth = home.aside.worthALook;
+export function isDeferredWrite(home: HomePayload | null, actionId: string, item?: HomeFeedItem): boolean {
+  if (item?.actions.some((a) => a.id === actionId)) return item.actions.some((a) => a.effectKind === "tool_call");
+  const worth = home?.aside.worthALook;
   if (worth?.actions.some((a) => a.id === actionId)) {
     return worth.actions.some((a) => a.effectKind === "tool_call");
   }

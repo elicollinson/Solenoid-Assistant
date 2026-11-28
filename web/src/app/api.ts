@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { ActivityEntry, ActivityFilter, ActivityPage, ActivityRepeat } from "../../../src/shared/activity";
 import type { CalendarDetailPayload, CalendarPayload } from "../../../src/shared/calendar";
-import type { HomePayload } from "../../../src/shared/home";
+import type { HomePayload, HomeToolCallsPayload } from "../../../src/shared/home";
 import type { KnowledgeDetailPayload, KnowledgePayload } from "../../../src/shared/knowledge";
 import type { RecommendationDetailPayload, RecommendationsPayload } from "../../../src/shared/recommendations";
 import type { ReminderDetailPayload, RemindersPayload } from "../../../src/shared/reminders";
@@ -12,6 +13,7 @@ import type {
   WorkflowsPayload,
 } from "../../../src/shared/workflows";
 
+export type * from "../../../src/shared/activity";
 export type * from "../../../src/shared/calendar";
 export type * from "../../../src/shared/home";
 export type * from "../../../src/shared/knowledge";
@@ -29,7 +31,8 @@ async function getJson<T>(path: string, signal: AbortSignal): Promise<T> {
 }
 
 /**
- * Everything the home surface draws, in one read.
+ * The shell's read: header, rail counts and aside. Small on purpose — the
+ * feed is useActivity, a page at a time — so the rail's numbers land quickly.
  *
  * No refetch-on-focus, no polling: nothing writes yet, so a second read would
  * only redraw the same rows. When actions start firing this is where the
@@ -37,6 +40,120 @@ async function getJson<T>(path: string, signal: AbortSignal): Promise<T> {
  */
 export function useHome(surface: Surface = "desktop", nonce = 0): Load<HomePayload> {
   return useJson<HomePayload>(on("/api/home", surface), nonce);
+}
+
+/** A list read a page at a time, older pages appended as they are asked for. */
+export interface Paged {
+  status: "loading" | "ready" | "error";
+  message: string;
+  entries: ActivityEntry[];
+  /** True while there are older entries the server has not sent yet. */
+  hasMore: boolean;
+  loadingMore: boolean;
+  /** Ask for the next older page. A second ask while one is in flight is dropped. */
+  loadMore(): void;
+}
+
+/**
+ * The feed, fifty entries at a time. Null asks for nothing — the shell calls
+ * this whether or not Activity is open, and only reads when it is.
+ *
+ * Bumping `nonce` re-reads the first page and drops the older ones, which is
+ * what a write to the feed should do: the pages below may have shifted.
+ */
+export function useActivity(filter: ActivityFilter | null, nonce = 0): Paged {
+  return usePaged(filter == null ? null : filter === "all" ? "/api/activity" : `/api/activity?filter=${filter}`, nonce);
+}
+
+/** Every entry one repeat folded together, a page at a time. Null asks for nothing. */
+export function useActivityRepeat(repeat: ActivityRepeat | null): Paged {
+  return usePaged(
+    repeat ? `/api/activity/repeat?from=${encodeURIComponent(repeat.from)}&through=${encodeURIComponent(repeat.through)}` : null,
+  );
+}
+
+/** The tool calls behind one feed entry. Null asks for nothing — the strip
+ *  passes its entry's id only once it has been opened. */
+export function useActivityToolCalls(itemId: string | null): Load<HomeToolCallsPayload> {
+  return useJson<HomeToolCallsPayload>(itemId ? `/api/activity/${encodeURIComponent(itemId)}/tool-calls` : null);
+}
+
+/** Dismiss every entry in a repeat. Answers with how many went. */
+export async function dismissActivityRepeat(repeat: ActivityRepeat): Promise<number> {
+  const { dismissed } = await send<{ dismissed: number }>("/api/activity/repeat/dismiss", "POST", {
+    from: repeat.from,
+    through: repeat.through,
+  });
+  return dismissed;
+}
+
+function usePaged(path: string | null, nonce = 0): Paged {
+  type State = { path: string | null; status: Paged["status"]; message: string; entries: ActivityEntry[]; next: string | null; loadingMore: boolean };
+  const [state, setState] = useState<State>({ path, status: "loading", message: "", entries: [], next: null, loadingMore: false });
+  // Which read is current, so a page that lands after the path changed is dropped.
+  const generation = useRef(0);
+  const more = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (path == null) return;
+    const mine = ++generation.current;
+    more.current?.abort();
+    more.current = null;
+    const controller = new AbortController();
+    // A re-read at the same path keeps what is on screen until the answer lands.
+    setState((current) =>
+      current.path === path ? current : { path, status: "loading", message: "", entries: [], next: null, loadingMore: false },
+    );
+    getJson<ActivityPage>(path, controller.signal)
+      .then((page) => {
+        if (generation.current !== mine) return;
+        setState({ path, status: "ready", message: "", entries: page.entries, next: page.next, loadingMore: false });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || generation.current !== mine) return;
+        const message = error instanceof Error ? error.message : String(error);
+        setState((current) =>
+          current.path === path
+            ? { ...current, status: "error", message }
+            : { path, status: "error", message, entries: [], next: null, loadingMore: false },
+        );
+      });
+    return () => controller.abort();
+  }, [path, nonce]);
+
+  const current = state.path === path ? state : null;
+  const next = current?.status === "ready" ? current.next : null;
+
+  const loadMore = () => {
+    if (path == null || next == null || more.current) return;
+    const mine = generation.current;
+    const controller = new AbortController();
+    more.current = controller;
+    setState((s) => ({ ...s, loadingMore: true }));
+    const sep = path.includes("?") ? "&" : "?";
+    getJson<ActivityPage>(`${path}${sep}before=${encodeURIComponent(next)}`, controller.signal)
+      .then((page) => {
+        if (generation.current !== mine) return;
+        setState((s) => ({ ...s, entries: [...s.entries, ...page.entries], next: page.next, loadingMore: false }));
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || generation.current !== mine) return;
+        setState((s) => ({ ...s, loadingMore: false, status: "error", message: error instanceof Error ? error.message : String(error) }));
+      })
+      .finally(() => {
+        if (more.current === controller) more.current = null;
+      });
+  };
+
+  if (!current) return { status: "loading", message: "", entries: [], hasMore: false, loadingMore: false, loadMore };
+  return {
+    status: current.status,
+    message: current.message,
+    entries: current.entries,
+    hasMore: current.next != null,
+    loadingMore: current.loadingMore,
+    loadMore,
+  };
 }
 
 /**

@@ -5,7 +5,7 @@ import { usePhoneFrame } from "./frame";
 import { PhoneHome } from "./phone/PhoneHome";
 import { ActivityView } from "./ActivityView";
 import { AgentAside } from "./AgentAside";
-import { AgentRail } from "./AgentRail";
+import { AgentRail, RAIL_SHAPE } from "./AgentRail";
 import { CalendarDetail } from "./CalendarDetail";
 import { CalendarView } from "./CalendarView";
 import { ChatView } from "./ChatView";
@@ -25,6 +25,7 @@ import { isDeferredWrite, pendingDecisionFor, withoutResolved } from "./settle";
 import {
   useCalendar,
   useCalendarItem,
+  useActivity,
   useHome,
   useKnowledge,
   useKnowledgeObject,
@@ -41,7 +42,9 @@ import {
   stopWorkflow,
   useWorkflow,
   useWorkflows,
+  type ActivityFilter,
   type HomeAction,
+  type HomeFeedItem,
   type HomePayload,
   type WorkflowRunAccepted,
 } from "./api";
@@ -93,7 +96,7 @@ interface Route {
 export function AgentHome() {
   const phone = usePhoneFrame();
   const chat = useChat(phone ? "phone" : "desktop");
-  const voice = useVoiceMode({ conversationId: chat.openId, onTurnComplete: chat.reload });
+  const voice = useVoiceMode({ conversationId: chat.openId, onTurnComplete: chat.reload, ensureConversation: chat.start });
   return (
     <ChatSessionContext value={{ chat, voice }}>
       {phone ? <PhoneHome /> : <DesktopHome />}
@@ -193,20 +196,21 @@ function DesktopHome() {
 
   const home = useHome("desktop", homeNonce);
 
-  const invoke = (action: HomeAction) => {
+  const invoke = (action: HomeAction, item?: HomeFeedItem) => {
     const effect = action.effect as { view?: string; id?: string; tab?: string } | null;
     if (effect && typeof effect.view === "string") {
       setRoute({ view: effect.view, slug: effect.id, tab: effect.tab });
       return;
     }
-    const decisionId = action.decisionId ?? (home.status === "ready" ? pendingDecisionFor(home.data, action.id) : null);
+    const shell = home.status === "ready" ? home.data : null;
+    const decisionId = action.decisionId ?? pendingDecisionFor(shell, action.id, item);
 
     // A `tool_call` is the one button on this page that DOES something rather
     // than closing a question: a workflow deferred a write because its
     // permission said a person decides, and this is that write being made. It
     // goes to the server and waits, where everything else settles locally.
     if (action.effectKind === "tool_call" || action.effectKind === "resolve") {
-      if (decisionId && (action.effectKind === "tool_call" || (home.status === "ready" && isDeferredWrite(home.data, action.id)))) {
+      if (decisionId && (action.effectKind === "tool_call" || isDeferredWrite(shell, action.id, item))) {
         answerDeferred(action.id, decisionId);
         return;
       }
@@ -285,7 +289,7 @@ function DesktopHome() {
                 "Recommendations",
                 recommendationsCleared,
               )
-            : EMPTY_RAIL
+            : RAIL_SHAPE
         }
         selected={route.view}
         onSelect={(view) => setRoute({ view })}
@@ -293,8 +297,10 @@ function DesktopHome() {
         onToggleTheme={toggleTheme}
       />
 
-      {route.view !== "Chat" && home.status === "loading" ? <Notice label="Reading" text="Fetching what I did overnight." /> : null}
-      {route.view !== "Chat" && home.status === "error" ? (
+      {/* Only Activity waits on the shell's read: it draws the header and the
+          aside from it. Every other screen reads its own data and draws now. */}
+      {route.view === "Activity" && home.status === "loading" ? <Notice label="Reading" text="Fetching what I did overnight." /> : null}
+      {route.view === "Activity" && home.status === "error" ? (
         <Notice
           label="No answer"
           text={`I couldn't reach the API — ${home.message}. Start it with \`bun run start:server\`, and seed it with \`bun run db:seed\` if you haven't yet.`}
@@ -310,26 +316,26 @@ function DesktopHome() {
 
       {route.view === "Chat" ? <ChatView chat={chat} voice={voice} /> : null}
       {route.view !== "Chat" ? <VoiceIndicator voice={voice} onReturn={() => setRoute({ view: "Chat" })} /> : null}
-      {home.status === "ready" && route.view === "Collections" ? <CollectionsView /> : null}
+      {route.view === "Collections" ? <CollectionsView /> : null}
 
 
       {home.status === "ready" && route.view === "Activity" ? (
-        <Activity home={home.data} resolved={resolved} onInvoke={invoke} />
+        <Activity home={home.data} resolved={resolved} onInvoke={invoke} onChanged={() => setHomeNonce((n) => n + 1)} />
       ) : null}
 
-      {home.status === "ready" && route.view === "Workflows" ? (
+      {route.view === "Workflows" ? (
         <Workflows route={route} setRoute={setRoute} onInvoke={invoke} />
       ) : null}
 
-      {home.status === "ready" && route.view === "Reminders" ? (
+      {route.view === "Reminders" ? (
         <Reminders route={route} setRoute={setRoute} marks={reminderMarks} onMark={markReminder} onInvoke={invoke} onResolve={resolve} />
       ) : null}
 
-      {home.status === "ready" && route.view === "Calendar" ? <Calendar route={route} setRoute={setRoute} onInvoke={invoke} /> : null}
+      {route.view === "Calendar" ? <Calendar route={route} setRoute={setRoute} onInvoke={invoke} /> : null}
 
-      {home.status === "ready" && route.view === "Things I know" ? <Knowledge route={route} setRoute={setRoute} /> : null}
+      {route.view === "Things I know" ? <Knowledge route={route} setRoute={setRoute} /> : null}
 
-      {home.status === "ready" && route.view === "Recommendations" ? (
+      {route.view === "Recommendations" ? (
         <Recommendations
           route={route}
           setRoute={setRoute}
@@ -350,15 +356,32 @@ function Activity({
   home,
   resolved,
   onInvoke,
+  onChanged,
 }: {
   home: HomePayload;
   resolved: ReadonlySet<string>;
-  onInvoke: (action: HomeAction) => void;
+  onInvoke: (action: HomeAction, item?: HomeFeedItem) => void;
+  /** The feed was written to (a repeat dismissed): recount the rail. */
+  onChanged: () => void;
 }) {
   const shown = withoutResolved(home, resolved);
+  const [filter, setFilter] = useState<ActivityFilter>("all");
+  const [feedNonce, setFeedNonce] = useState(0);
+  const feed = useActivity(filter, feedNonce);
   return (
     <>
-      <ActivityView header={shown.header} sections={shown.sections} resolved={resolved} onInvoke={onInvoke} />
+      <ActivityView
+        header={shown.header}
+        feed={feed}
+        filter={filter}
+        onFilter={setFilter}
+        resolved={resolved}
+        onInvoke={onInvoke}
+        onDismissed={() => {
+          setFeedNonce((n) => n + 1);
+          onChanged();
+        }}
+      />
       <AgentAside aside={shown.aside} onInvoke={onInvoke} />
     </>
   );
@@ -695,8 +718,6 @@ function useTick(ms: number | null): number {
   }, [ms]);
   return tick;
 }
-
-const EMPTY_RAIL: HomePayload["rail"] = { groups: [], agent: { line: "Nothing running", running: 0 } };
 
 /** The rail counts what still wants you. Answering one here has to take it off
  *  the count, or the badge goes on claiming something the list no longer shows. */

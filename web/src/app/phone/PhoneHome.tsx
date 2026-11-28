@@ -24,6 +24,7 @@ import {
   useCalendarItem,
   useKnowledge,
   useKnowledgeObject,
+  useActivity,
   useHome,
   useRecommendation,
   useRecommendations,
@@ -32,6 +33,7 @@ import {
   useWorkflow,
   useWorkflows,
   type HomeAction,
+  type HomeFeedItem,
   type HomePayload,
 } from "../api";
 import { isDeferredWrite, pendingDecisionFor, withoutResolved } from "../settle";
@@ -346,7 +348,10 @@ function Activity({
   onResolve: (id: string) => void;
   onDeferred: (actionId: string, decisionId: string) => void;
 }) {
-  const home = useHome("phone", nonce);
+  const [feedNonce, setFeedNonce] = useState(0);
+  const [shellNonce, setShellNonce] = useState(0);
+  const home = useHome("phone", nonce + shellNonce);
+  const feed = useActivity("all", feedNonce);
   const shown: HomePayload | null = home.status === "ready" ? withoutResolved(home.data, resolved) : null;
 
   // The desktop's rules, on the desktop's payload. A button that only goes
@@ -355,13 +360,14 @@ function Activity({
   // and waits. Everything else settles here, and drops out of the header's
   // count as well as out of the entry — the lookup needs the payload, which
   // is why this is here rather than in PhoneHome.
-  const settle = (action: HomeAction) => {
+  const settle = (action: HomeAction, item?: HomeFeedItem) => {
     if (action.effectKind === "navigate") {
       onInvoke(action);
       return;
     }
-    const decisionId = action.decisionId ?? (home.status === "ready" ? pendingDecisionFor(home.data, action.id) : null);
-    if (decisionId && (action.effectKind === "tool_call" || (home.status === "ready" && isDeferredWrite(home.data, action.id)))) {
+    const shell = home.status === "ready" ? home.data : null;
+    const decisionId = action.decisionId ?? pendingDecisionFor(shell, action.id, item);
+    if (decisionId && (action.effectKind === "tool_call" || isDeferredWrite(shell, action.id, item))) {
       onDeferred(action.id, decisionId);
       return;
     }
@@ -381,7 +387,18 @@ function Activity({
       {writeError ? (
         <PhoneAlert label="Not written">{writeError} Nothing changed; the question is still open.</PhoneAlert>
       ) : null}
-      {shown ? <ActivityPhone home={shown} resolved={resolved} onInvoke={settle} /> : null}
+      {shown ? (
+        <ActivityPhone
+          home={shown}
+          feed={feed}
+          resolved={resolved}
+          onInvoke={settle}
+          onDismissed={() => {
+            setFeedNonce((n) => n + 1);
+            setShellNonce((n) => n + 1);
+          }}
+        />
+      ) : null}
     </PhoneScreen>
   );
 }

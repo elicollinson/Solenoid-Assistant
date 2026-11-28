@@ -290,8 +290,12 @@ the point of the kit reading the way it does: no `useMemo`, no `useCallback`, no
 design's own content — its workflows, every run behind them, its feed entries,
 its reminders, its prose — through the real schema. There is one route per
 surface rather than one per table, because a screen that needs six round trips
-before it can draw anything is a screen that flashes: `GET /api/home`,
-`GET /api/workflows`, `GET /api/workflows/:slug`, `GET /api/reminders`,
+before it can draw anything is a screen that flashes: `GET /api/home` (the
+shell — header, rail counts, aside — kept small so the rail never waits),
+`GET /api/activity` (the feed, fifty entries a page by cursor, with a run of
+the same message folded into one entry; `GET /api/activity/repeat` lists what
+a run folded, and `GET /api/activity/:id/tool-calls` reads an entry's calls
+when its strip is opened), `GET /api/workflows`, `GET /api/workflows/:slug`, `GET /api/reminders`,
 `GET /api/reminders/:id`, `GET /api/recommendations`,
 `GET /api/recommendations/:id`, `GET /api/calendar`, `GET /api/calendar/:id`,
 `GET /api/knowledge`, `GET /api/knowledge/:id`. The four the phone draws also
@@ -300,7 +304,8 @@ take `?surface=phone`; see *Below 700px* further down.
 The writes are narrower than the reads, because most of these screens are the
 agent reporting rather than you editing: `POST /api/workflows/:slug/run`,
 `/stop` and `/pause`, `PUT /api/workflows/:slug/instructions`, and
-`POST /api/recommendations/:id/answer`. Each answers with what it set and
+`POST /api/recommendations/:id/answer`, and `POST /api/activity/repeat/dismiss`
+to clear a folded run at once. Each answers with what it set and
 leaves the caller to re-read.
 
 ### Workflows you can actually run

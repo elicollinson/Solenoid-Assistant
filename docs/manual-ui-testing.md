@@ -148,7 +148,9 @@ width, 700px.
 - [ ] **D-NAV-01 Initial load.** Open the app with the seeded API running.
   Expect the Solenoid rail, Activity selected, populated feed, agent-state
   card, and Activity aside. There should be no login prompt and no horizontal
-  page scrollbar.
+  page scrollbar. The rail's destinations must draw at once, before any count
+  arrives — throttle the network in devtools and expect labels immediately and
+  counts a moment later, never a blank rail.
 - [ ] **D-NAV-02 Destinations.** Open Chat, Activity, Workflows, Reminders,
   Calendar, Things I know, and Recommendations from the rail. Expect exactly
   one selected destination and the corresponding heading or empty state.
@@ -177,13 +179,25 @@ width, 700px.
 - [ ] **D-ACT-04 Aside.** Confirm Waiting on you, Next up, and Worth a look
   render only when data exists and use their explicit empty copy when empty.
   A navigation action should open the named supported destination/detail.
+- [ ] **D-ACT-05 Paging.** With more than fifty entries, scroll to the foot of
+  the feed. Expect the next page to load on its own (or via **Show older**)
+  with no entry repeated or skipped, and Network to show
+  `GET /api/activity?before=…` rather than one large read.
+- [ ] **D-ACT-06 Repeats.** Where the same message (state, title, badge,
+  workflow) occurs back to back, expect one entry with `×N · span`, broken by
+  any different entry in between. **Show all N** lists the rest; **Dismiss all
+  N** clears exactly that run and the Activity count in the rail drops by one.
+- [ ] **D-ACT-07 Tool calls on demand.** Expand an entry's tool-call strip.
+  Expect `GET /api/activity/:id/tool-calls` only then, at most 100 calls, and
+  “…and N more in the workflow's trace” for a longer run.
 
 ### D-CHAT — Chat
 
-- [ ] **D-CHAT-01 List and new conversation.** Open Chat. Expect the newest
-  stored conversation to open automatically when one exists. Press New; expect
-  an empty “New conversation” with a usable composer and a new row after the
-  server responds.
+- [ ] **D-CHAT-01 List and new conversation.** Open Chat. Expect an empty
+  “New conversation” draft with a usable composer, and no new row in the list:
+  loading or reloading the app must not `POST /api/chat`. Send a message;
+  expect exactly one `POST /api/chat` and a new row. Press New; expect another
+  draft and still no new row until something is sent in it.
 - [ ] **D-CHAT-02 Composer rules.** Verify blank/whitespace text cannot send;
   Enter sends; Shift+Enter adds a line; the textarea grows up to its cap; and
   the Send button is disabled during a live turn.

@@ -13,6 +13,7 @@ import { createDb, runMigrations, type Db } from "../index";
 import * as s from "../schema";
 import { loadCalendar } from "../queries/calendar";
 import { loadHome } from "../queries/home";
+import { loadActivity } from "../queries/activity";
 import { loadRecommendations } from "../queries/recommendations";
 import { loadReminders } from "../queries/reminders";
 import { loadWorkflows } from "../queries/workflows";
@@ -64,11 +65,11 @@ describe("what goes", () => {
   });
 
   test("the feed entries that were accounts of those runs", () => {
-    expect(loadHome(db, MORNING).sections.flatMap((section) => section.items).length).toBe(6);
+    expect(loadActivity(db, { now: MORNING }).entries.length).toBe(6);
 
     const result = pruneUncataloguedWorkflows(db);
     expect(result.activity).toBe(6);
-    expect(loadHome(db, MORNING).sections.flatMap((section) => section.items).length).toBe(0);
+    expect(loadActivity(db, { now: MORNING }).entries.length).toBe(0);
   });
 
   test("the line that counted the night those entries made up", () => {
@@ -115,8 +116,8 @@ describe("what is left pointing nowhere", () => {
     pruneUncataloguedWorkflows(db);
     const surviving = new Set(loadWorkflows(db, MORNING).rows.map((row) => row.slug));
 
-    for (const section of loadHome(db, MORNING).sections) {
-      for (const item of section.items) {
+    for (const { item } of loadActivity(db, { now: MORNING }).entries) {
+      {
         for (const action of item.actions) {
           const effect = action.effect as { view?: string; id?: string };
           if (effect?.view === "Workflows" && effect.id) expect(surviving.has(effect.id)).toBe(true);

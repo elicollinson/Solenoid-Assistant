@@ -9,17 +9,31 @@ import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createDb, runMigrations, type Db } from "../../../src/db";
 import { loadHome, type HomePayload } from "../../../src/db/queries/home";
+import { loadActivity, type ActivityPage } from "../../../src/db/queries/activity";
+import type { Paged } from "./api";
 import { proposeRecommendation } from "../../../src/db/mutations/recommendations";
 import { seedDesignFixtures } from "../../../src/db/seed/design";
 import { zonedTime } from "../../../src/db/seed/time";
 import { ActivityView } from "./ActivityView";
 import { AgentAside } from "./AgentAside";
-import { AgentRail } from "./AgentRail";
+import { AgentRail, RAIL_SHAPE } from "./AgentRail";
 import { withoutResolved } from "./settle";
 
 let dir: string;
 let db: Db;
 let home: HomePayload;
+let page: ActivityPage;
+
+/** A loaded first page, as useActivity hands it over. */
+const ready = (p: ActivityPage, more: Partial<Paged> = {}): Paged => ({
+  status: "ready",
+  message: "",
+  entries: p.entries,
+  hasMore: p.next != null,
+  loadingMore: false,
+  loadMore: () => {},
+  ...more,
+});
 
 const MORNING = zonedTime(2026, 8, 25, 9, 20);
 const NOTHING = new Set<string>();
@@ -45,6 +59,7 @@ beforeAll(() => {
     MORNING,
   );
   home = loadHome(db, MORNING);
+  page = loadActivity(db, { now: MORNING });
 });
 
 afterAll(() => {
@@ -54,7 +69,7 @@ afterAll(() => {
 
 describe("the activity feed renders what the design draws", () => {
   const html = () => renderToStaticMarkup(
-    <ActivityView header={home.header} sections={home.sections} resolved={NOTHING} onInvoke={noop} />,
+    <ActivityView header={home.header} feed={ready(page)} filter="all" onFilter={noop} resolved={NOTHING} onInvoke={noop} />,
   );
 
   test("the header, the filters and every entry", () => {
@@ -91,7 +106,7 @@ describe("the activity feed renders what the design draws", () => {
   });
 
   test("closing a gate recounts the header and clears it from the aside", () => {
-    const decisionId = home.sections.flatMap((s) => s.items).find((i) => i.decisionId)?.decisionId;
+    const decisionId = page.entries.map((e) => e.item).find((i) => i.decisionId)?.decisionId;
     const shown = withoutResolved(home, new Set([decisionId!]));
     expect(home.header.lede).toContain("Two need a word from you before I go further.");
     expect(shown.header.lede).toContain("One needs a word from you before I go further.");
@@ -106,17 +121,59 @@ describe("the activity feed renders what the design draws", () => {
   });
 
   test("a resolved gate reads as done and says nothing was sent", () => {
-    const decisionId = home.sections.flatMap((s) => s.items).find((i) => i.decisionId)?.decisionId;
+    const decisionId = page.entries.map((e) => e.item).find((i) => i.decisionId)?.decisionId;
     expect(decisionId).toBeTruthy();
     const markup = renderToStaticMarkup(
-      <ActivityView header={home.header} sections={home.sections} resolved={new Set([decisionId!])} onInvoke={noop} />,
+      <ActivityView header={home.header} feed={ready(page)} filter="all" onFilter={noop} resolved={new Set([decisionId!])} onInvoke={noop} />,
     );
     expect(markup).toContain("resolved locally · no write path yet");
     expect(markup).not.toMatch(/<button[^>]*>Send it<\/button>/);
   });
 });
 
+describe("paging and repeats", () => {
+  const view = (feed: Paged) =>
+    renderToStaticMarkup(<ActivityView header={home.header} feed={feed} filter="all" onFilter={noop} resolved={NOTHING} onInvoke={noop} />);
+
+  test("a feed with older pages offers to show them", () => {
+    expect(view(ready(page, { hasMore: true }))).toMatch(/<button[^>]*>Show older<\/button>/);
+    expect(view(ready(page))).not.toContain("Show older");
+  });
+
+  test("a repeat says how many and offers to show or clear them all", () => {
+    const [first] = page.entries;
+    const repeated = { ...first!, repeat: { count: 1043, span: "10:02–14:40", from: "1.a", through: "0.b" } };
+    const markup = view(ready({ entries: [repeated], next: null }));
+    expect(markup).toContain("×1043 · 10:02–14:40");
+    expect(markup).toContain("Show all 1043");
+    expect(markup).toContain("Dismiss all 1043");
+  });
+
+  test("while the first page is in flight the header is already drawn", () => {
+    const markup = view({ ...ready(page), status: "loading", entries: [] });
+    expect(markup).toContain("Good morning, Eli");
+    expect(markup).toContain("Reading what I did");
+  });
+});
+
 describe("the rail and the aside", () => {
+  // The rail draws before /api/home answers, from a shape the browser holds.
+  // That shape has to be the server's, or the counts land on the wrong rows.
+  test("the rail's first-paint shape is the server's, without the counts", () => {
+    const labels = (rail: HomePayload["rail"]) => rail.groups.map((g) => [g.label, g.items.map((i) => i.label)]);
+    expect(labels(RAIL_SHAPE)).toEqual(labels(home.rail));
+    for (const item of RAIL_SHAPE.groups.flatMap((g) => g.items)) expect(item.count).toBeNull();
+  });
+
+  test("the rail draws every destination before anything is counted", () => {
+    const markup = renderToStaticMarkup(
+      <AgentRail rail={RAIL_SHAPE} selected="Chat" onSelect={noop} theme="paper" onToggleTheme={noop} />,
+    );
+    for (const label of ["Chat", "Activity", "Calendar", "Reminders", "Things I know", "Recommendations", "Collections", "Workflows"]) {
+      expect(markup).toContain(label);
+    }
+  });
+
   test("the rail names the product and carries the derived counts", () => {
     const markup = renderToStaticMarkup(
       <AgentRail rail={home.rail} selected="Activity" onSelect={noop} theme="paper" onToggleTheme={noop} />,

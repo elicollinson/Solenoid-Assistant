@@ -11,7 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDb, runMigrations, type Db } from "../index";
 import { createUiRoutes } from "../../http/routes/ui";
-import { loadHome, type HomePayload } from "./home";
+import { loadHome, type HomeFeedItem, type HomePayload } from "./home";
+import { loadActivity, loadActivityToolCalls } from "./activity";
 import { proposeRecommendation } from "../mutations/recommendations";
 import { seedDesignFixtures } from "../seed/design";
 import { localTime, zonedTime } from "../seed/time";
@@ -19,6 +20,17 @@ import { localTime, zonedTime } from "../seed/time";
 let dir: string;
 let db: Db;
 let home: HomePayload;
+
+/** The feed as the screen groups it: entries under their day headings. */
+function sectionsAt(now: Date): { label: string; items: HomeFeedItem[] }[] {
+  const out: { label: string; items: HomeFeedItem[] }[] = [];
+  for (const entry of loadActivity(db, { now }).entries) {
+    const last = out.at(-1);
+    if (last?.label === entry.section) last.items.push(entry.item);
+    else out.push({ label: entry.section, items: [entry.item] });
+  }
+  return out;
+}
 
 // A fixed morning, so "this morning" and "good morning" are not a coin flip.
 // 2026-08-25 is a Tuesday; 09:20 in New York is EDT, four hours behind UTC.
@@ -56,6 +68,7 @@ describe("the header", () => {
 });
 
 describe("the feed", () => {
+  const home = { get sections() { return sectionsAt(MORNING); } };
   test("groups by day, newest first, in the design's words", () => {
     expect(home.sections.map((s) => s.label)).toEqual(["This morning", "Yesterday"]);
     expect(home.sections[0]?.items.map((i) => i.title)).toEqual([
@@ -79,20 +92,25 @@ describe("the feed", () => {
     expect(item?.actions.map((a) => a.label)).toEqual(["Send it", "Read the draft", "Not this one"]);
     expect(item?.actions[0]?.stance).toBe("affirm");
     expect(item?.toolSummary).toBe("4 tool calls · gmail.draft, memory.read ×2, calendar.check");
-    expect(item?.toolCalls).toEqual([
-      { name: "memory.read", arg: "okf:contact/ferris", duration: "0.4s" },
-      { name: "memory.read", arg: "okf:vendor/ferris-terms", duration: "0.3s" },
-      { name: "calendar.check", arg: "mar-01..mar-07", duration: "0.2s" },
-      { name: "gmail.draft", arg: "→ thread/1f8ac2", duration: "1.9s" },
-    ]);
+    // The calls themselves are read when the strip is opened, not sent with the feed.
+    expect(item).not.toHaveProperty("toolCalls");
+    expect(item?.hasToolCalls).toBe(true);
+    expect(loadActivityToolCalls(db, item!.id)).toEqual({
+      calls: [
+        { name: "memory.read", arg: "okf:contact/ferris", duration: "0.4s" },
+        { name: "memory.read", arg: "okf:vendor/ferris-terms", duration: "0.3s" },
+        { name: "calendar.check", arg: "mar-01..mar-07", duration: "0.2s" },
+        { name: "gmail.draft", arg: "→ thread/1f8ac2", duration: "1.9s" },
+      ],
+      more: 0,
+    });
   });
 
   test("a resolved approval ceases to be a gate and drops its buttons", () => {
     const item = home.sections[0]?.items[0];
     if (!item?.decisionId) throw new Error("expected an open decision on item 0");
     db.$client.exec(`UPDATE decisions SET state = 'resolved' WHERE id = '${item.decisionId}'`);
-    const after = loadHome(db, MORNING);
-    const resolvedItem = after.sections[0]?.items[0];
+    const resolvedItem = sectionsAt(MORNING)[0]?.items[0];
     expect(resolvedItem?.decisionId).toBeNull();
     expect(resolvedItem?.actions).toEqual([]);
     db.$client.exec(`UPDATE decisions SET state = 'open' WHERE id = '${item.decisionId}'`);
@@ -189,7 +207,7 @@ describe("seeding", () => {
   test("re-running rebuilds rather than doubling", () => {
     seedDesignFixtures(db, { now: MORNING });
     const again = loadHome(db, MORNING);
-    expect(again.sections.flatMap((s) => s.items).length).toBe(6);
+    expect(loadActivity(db, { now: MORNING }).entries.length).toBe(6);
     expect(again.aside.waiting.length).toBe(2);
   });
 
@@ -202,12 +220,21 @@ describe("seeding", () => {
 });
 
 describe("the route", () => {
-  test("GET /api/home answers with the payload", async () => {
+  test("GET /api/home answers with the shell and no feed", async () => {
     const app = new Elysia().use(createUiRoutes(() => db));
     const response = await app.handle(new Request("http://localhost/api/home"));
     expect(response.status).toBe(200);
     const body = (await response.json()) as HomePayload;
     expect(body.header.greeting).toStartWith("Good ");
-    expect(body.sections.flatMap((s) => s.items).length).toBe(6);
+    expect(body).not.toHaveProperty("sections");
+  });
+
+  test("GET /api/activity answers with the feed", async () => {
+    const app = new Elysia().use(createUiRoutes(() => db));
+    const response = await app.handle(new Request("http://localhost/api/activity"));
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { entries: unknown[]; next: string | null };
+    expect(body.entries.length).toBe(6);
+    expect(body.next).toBeNull();
   });
 });

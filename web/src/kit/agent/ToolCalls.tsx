@@ -12,11 +12,18 @@ export function ToolCalls({
   calls = [],
   summary,
   defaultOpen = false,
+  onOpenChange,
+  note,
   style,
 }: {
   calls?: readonly ToolCall[];
   summary?: string | null;
   defaultOpen?: boolean;
+  /** Told when the strip opens or closes — for a caller that reads the calls
+   *  only once someone asks to see them. */
+  onOpenChange?: (open: boolean) => void;
+  /** A line under the calls while open: still reading, or how many more there are. */
+  note?: string | null;
   style?: CSSProperties;
 }) {
   const [open, setOpen] = useState(defaultOpen);
@@ -37,7 +44,10 @@ export function ToolCalls({
     >
       <button
         type="button"
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          setOpen(!open);
+          onOpenChange?.(!open);
+        }}
         style={{ all: "unset", cursor: "pointer", display: "flex", alignItems: "center", gap: "var(--sp-3)", font: "inherit", color: "inherit" }}
       >
         <span style={{ color: "var(--accent)" }}>{open ? "▾" : "▸"}</span>
@@ -52,6 +62,7 @@ export function ToolCalls({
             </div>
           ))
         : null}
+      {open && note ? <div style={{ paddingLeft: 18, color: "var(--text-4)" }}>{note}</div> : null}
     </div>
   );
 }

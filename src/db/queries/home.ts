@@ -1,4 +1,4 @@
-// Everything the home surface draws, in one read.
+// The shell around every screen, in one small read: header, rail and aside.
 //
 // The design's fixtures store display strings — "Activity 12", "Two need a word
 // from you", "11:00  Marta, 30 min". Almost all of those are derivable, and a
@@ -6,10 +6,11 @@
 // derivable is the agent's own prose, and that comes out of `narratives` and
 // `surface_notes` exactly as it was written.
 import { and, asc, desc, eq, gt, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { countActivityEntries } from "./activity";
 import type { Db } from "../index";
 import * as s from "../schema";
-import type { HomePayload, HomeAction, HomeFeedItem, HomeSection, HomeStance, HomeToolCall } from "../../shared/home";
-import { capitalise, clock, dayKey, dayLabel, duration, localHour, spell } from "./_format";
+import type { HomePayload, HomeAction, HomeFeedItem, HomeStance } from "../../shared/home";
+import { capitalise, clock, dayKey, localHour, spell } from "./_format";
 import type { Surface } from "../../shared/surface";
 import { surfaceDayNote } from "./_surface";
 
@@ -21,33 +22,12 @@ export type * from "../../shared/home";
  * a vocabulary the payload has already committed to.
  */
 export type StanceIsCovered = (typeof s.ACTION_STANCE)[number] extends HomeStance ? true : never;
-export type StateIsCovered = (typeof s.STATE)[number] extends HomePayload["sections"][number]["items"][number]["state"] ? true : never;
-
-/** The design groups the feed by day, and calls today's early entries
- *  "this morning" rather than "today". */
-function sectionLabel(occurredAt: Date, now: Date): string {
-  const today = dayKey(now);
-  const yesterday = dayKey(new Date(now.getTime() - 86_400_000));
-  const key = dayKey(occurredAt);
-  if (key === today) return localHour(occurredAt) < 12 ? "This morning" : "Today";
-  if (key === yesterday) return "Yesterday";
-  return dayLabel(occurredAt);
-}
+export type StateIsCovered = (typeof s.STATE)[number] extends HomeFeedItem["state"] ? true : never;
 
 export function loadHome(db: Db, now: Date = new Date(), surface: Surface = "desktop"): HomePayload {
-  // ── the feed ──────────────────────────────────────────────────────────
-  const items = db
-    .select()
-    .from(s.activityItems)
-    .where(isNull(s.activityItems.dismissedAt))
-    .orderBy(desc(s.activityItems.occurredAt))
-    .all();
-
-  const ids = items.map((i) => i.id);
-  const accounts = new Map<string, string>();
-  const actionsBySubject = new Map<string, HomeAction[]>();
-  const callsByRun = new Map<string, HomeToolCall[]>();
-
+  // The feed is not read here any more: it is GET /api/activity, a page at a
+  // time. This read is the rail's counts, the header and the aside, so the
+  // shell can draw before a long feed has been looked at.
   const openDecisionIds = new Set(
     db
       .select({ id: s.decisions.id })
@@ -56,68 +36,6 @@ export function loadHome(db: Db, now: Date = new Date(), surface: Surface = "des
       .all()
       .map((d) => d.id),
   );
-
-  // Buttons are read whether or not the feed has anything in it: the aside's
-  // "worth a look" card is a recommendation, and its two words hang off the
-  // recommendation rather than off a feed row. Reading these inside the guard
-  // below meant a morning with no activity drew that card with nothing to press.
-  // Actions that have already been invoked or belong to a settled decision are omitted.
-  for (const a of db
-    .select()
-    .from(s.actions)
-    .where(isNull(s.actions.invokedAt))
-    .orderBy(asc(s.actions.ordinal))
-    .all()) {
-    if (a.decisionId && !openDecisionIds.has(a.decisionId)) continue;
-    const list = actionsBySubject.get(a.subjectId) ?? [];
-    list.push({ id: a.id, label: a.label, stance: a.stance, effectKind: a.effectKind, effect: a.effect, decisionId: a.decisionId });
-    actionsBySubject.set(a.subjectId, list);
-  }
-
-  // These two are only ever read through a feed row, so an empty feed skips them.
-  if (ids.length) {
-    for (const n of db.select().from(s.narratives).where(eq(s.narratives.slot, "account")).all()) {
-      accounts.set(n.subjectId, n.text);
-    }
-    for (const step of db
-      .select()
-      .from(s.runSteps)
-      .where(eq(s.runSteps.isTool, true))
-      .orderBy(asc(s.runSteps.runId), asc(s.runSteps.ordinal))
-      .all()) {
-      const list = callsByRun.get(step.runId) ?? [];
-      list.push({ name: step.name, arg: step.detail, duration: duration(step.durationMs) });
-      callsByRun.set(step.runId, list);
-    }
-  }
-
-  const sections: HomeSection[] = [];
-  for (const item of items) {
-    const isGate = item.decisionId != null && openDecisionIds.has(item.decisionId);
-    const entry: HomeFeedItem = {
-      id: item.id,
-      state: item.state,
-      title: item.title,
-      badge: item.badge,
-      // A running item is dated from when it started, not when it will end.
-      time: item.state === "running" ? `since ${clock(item.occurredAt)}` : clock(item.occurredAt),
-      framed: item.framed,
-      prominent: item.prominence === "prominent",
-      account: accounts.get(item.id) ?? null,
-      toolSummary: item.toolSummary,
-      toolCalls: item.runId ? (callsByRun.get(item.runId) ?? []) : [],
-      progress:
-        item.progressValue != null && item.progressTotal != null
-          ? { value: item.progressValue, total: item.progressTotal }
-          : null,
-      decisionId: isGate ? item.decisionId : null,
-      actions: isGate || !item.decisionId ? (actionsBySubject.get(item.id) ?? []) : [],
-    };
-    const label = sectionLabel(item.occurredAt, now);
-    const last = sections.at(-1);
-    if (last && last.label === label) last.items.push(entry);
-    else sections.push({ label, items: [entry] });
-  }
 
   // ── what is waiting on you ────────────────────────────────────────────
   // A recommendation is also an open decision, but the design gives it its own
@@ -166,16 +84,25 @@ export function loadHome(db: Db, now: Date = new Date(), surface: Surface = "des
     .limit(1)
     .all();
 
-  const worthALook = rec
-    ? { id: rec.id, body: rec.body ?? rec.title, actions: actionsBySubject.get(rec.id) ?? [] }
-    : null;
+  // The card's two words hang off the recommendation rather than a feed row.
+  // Actions already invoked, or belonging to a settled decision, are omitted.
+  const recActions: HomeAction[] = rec
+    ? db
+        .select()
+        .from(s.actions)
+        .where(and(isNull(s.actions.invokedAt), eq(s.actions.subjectId, rec.id)))
+        .orderBy(asc(s.actions.ordinal))
+        .all()
+        .filter((a) => !a.decisionId || openDecisionIds.has(a.decisionId))
+        .map((a) => ({ id: a.id, label: a.label, stance: a.stance, effectKind: a.effectKind, effect: a.effect, decisionId: a.decisionId }))
+    : [];
+  const worthALook = rec ? { id: rec.id, body: rec.body ?? rec.title, actions: recActions } : null;
 
   // ── the rail ──────────────────────────────────────────────────────────
   const count = (query: { all: () => { n: number }[] }) => query.all()[0]?.n ?? 0;
 
-  const activityCount = count(
-    db.select({ n: sql<number>`count(*)` }).from(s.activityItems).where(isNull(s.activityItems.dismissedAt)),
-  );
+  // Counted as the feed draws it: a run of the same message is one entry.
+  const activityCount = countActivityEntries(db);
   // Overdue or due today, and not closed out. A stored "Today" is wrong by
   // morning, so the bucket is a comparison rather than a column.
   const endOfToday = new Date(now.getTime());
@@ -282,7 +209,6 @@ export function loadHome(db: Db, now: Date = new Date(), surface: Surface = "des
       lede: [overnight, needsClause].filter(Boolean).join(" "),
     },
     rail,
-    sections,
     aside: { waiting, nextUp, worthALook },
   };
 }

@@ -4,6 +4,8 @@ import { isSurface, type Surface } from "../../shared/surface";
 import { getDb, type Db } from "../../db";
 import { loadCalendar, loadCalendarItem } from "../../db/queries/calendar";
 import { loadHome } from "../../db/queries/home";
+import { BadCursorError, loadActivity, loadActivityRepeat, loadActivityToolCalls } from "../../db/queries/activity";
+import { dismissActivityRepeat } from "../../db/mutations/dismissActivity";
 import { loadKnowledge, loadKnowledgeObject } from "../../db/queries/knowledge";
 import { loadRecommendation, loadRecommendations } from "../../db/queries/recommendations";
 import { loadReminder, loadReminders } from "../../db/queries/reminders";
@@ -84,8 +86,90 @@ export function createUiRoutes(
     .use(createCollectionRoutes(resolveDb))
     .get("/api/home", ({ query }) => loadHome(resolveDb(), new Date(), asked(query)), {
       query: surface,
-      detail: { summary: "Everything the home surface draws: header, rail, feed, aside" },
+      detail: { summary: "The shell every screen shares: header, rail counts, aside" },
     })
+    .get(
+      "/api/activity",
+      ({ query, set }) => {
+        try {
+          return loadActivity(resolveDb(), {
+            before: query.before,
+            limit: query.limit,
+            filter: query.filter,
+          });
+        } catch (error) {
+          if (error instanceof BadCursorError) {
+            set.status = 400;
+            return { error: error.message };
+          }
+          throw error;
+        }
+      },
+      {
+        query: t.Object({
+          before: t.Optional(t.String()),
+          limit: t.Optional(t.Numeric({ minimum: 1, maximum: 200 })),
+          filter: t.Optional(t.Union([t.Literal("all"), t.Literal("needs-you"), t.Literal("running")])),
+        }),
+        detail: { summary: "One page of the Activity feed, newest first, with repeated messages folded" },
+      },
+    )
+    .get(
+      "/api/activity/repeat",
+      ({ query, set }) => {
+        try {
+          return loadActivityRepeat(resolveDb(), query);
+        } catch (error) {
+          if (error instanceof BadCursorError) {
+            set.status = 400;
+            return { error: error.message };
+          }
+          throw error;
+        }
+      },
+      {
+        query: t.Object({
+          from: t.String(),
+          through: t.String(),
+          before: t.Optional(t.String()),
+          limit: t.Optional(t.Numeric({ minimum: 1, maximum: 200 })),
+        }),
+        detail: { summary: "One page of the entries a repeat folded together" },
+      },
+    )
+    .get(
+      "/api/activity/:id/tool-calls",
+      ({ params, set }) => {
+        const calls = loadActivityToolCalls(resolveDb(), params.id);
+        if (!calls) {
+          set.status = 404;
+          return { error: `No feed entry ${params.id}` };
+        }
+        return calls;
+      },
+      {
+        params: t.Object({ id: t.String() }),
+        detail: { summary: "The tool calls behind one feed entry, read when its strip is opened" },
+      },
+    )
+    .post(
+      "/api/activity/repeat/dismiss",
+      ({ body, set }) => {
+        try {
+          return { dismissed: dismissActivityRepeat(resolveDb(), body.from, body.through) };
+        } catch (error) {
+          if (error instanceof BadCursorError) {
+            set.status = 400;
+            return { error: error.message };
+          }
+          throw error;
+        }
+      },
+      {
+        body: t.Object({ from: t.String(), through: t.String() }),
+        detail: { summary: "Dismiss every entry a repeat folded together" },
+      },
+    )
     .get("/api/workflows", ({ query }) => loadWorkflows(resolveDb(), new Date(), asked(query)), {
       query: surface,
       detail: { summary: "The workflow table: state, cadence, last run and step for each" },

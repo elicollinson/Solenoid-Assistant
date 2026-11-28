@@ -17,6 +17,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createDb, runMigrations, type Db } from "../../../src/db";
 import { loadCalendar, loadCalendarItem, type CalendarPayload } from "../../../src/db/queries/calendar";
 import { loadHome, type HomePayload } from "../../../src/db/queries/home";
+import { loadActivity, type ActivityPage } from "../../../src/db/queries/activity";
 import { loadKnowledge, loadKnowledgeObject, type KnowledgePayload } from "../../../src/db/queries/knowledge";
 import { loadWorkflow, loadWorkflows, type WorkflowsPayload } from "../../../src/db/queries/workflows";
 import { reindexOkf } from "../../../src/db/okf/reindex";
@@ -39,6 +40,7 @@ import { BAR_OF, PhoneScreen, PHONE_TABS, phoneFrame } from "./phone/chrome";
 let dir: string;
 let db: Db;
 let home: HomePayload;
+let page: ActivityPage;
 let calendar: CalendarPayload;
 let knowledge: KnowledgePayload;
 let workflows: WorkflowsPayload;
@@ -70,6 +72,7 @@ beforeAll(async () => {
   seedDesignFixtures(db, { now: MORNING });
 
   home = loadHome(db, MORNING, "phone");
+  page = loadActivity(db, { now: MORNING });
   calendar = loadCalendar(db, MORNING, "phone");
   knowledge = loadKnowledge(db, MORNING, "phone");
   workflows = loadWorkflows(db, MORNING, "phone");
@@ -131,7 +134,15 @@ describe("frame", () => {
 
 describe("activity", () => {
   const markup = (resolved: ReadonlySet<string> = NOTHING) =>
-    inFrame(<ActivityPhone home={home} resolved={resolved} onInvoke={noop} />);
+    inFrame(
+      <ActivityPhone
+        home={home}
+        feed={{ status: "ready", message: "", entries: page.entries, hasMore: false, loadingMore: false, loadMore: noop }}
+        resolved={resolved}
+        onInvoke={noop}
+      />,
+    );
+  const items = () => page.entries.map((e) => e.item);
 
   test("says what I did overnight in the phone's words, not the desktop's", () => {
     expect(markup()).toContain("Nine things done overnight.");
@@ -145,21 +156,20 @@ describe("activity", () => {
 
   test("every entry the feed holds is drawn, grouped by day", () => {
     const drawn = markup();
-    for (const section of home.sections) {
-      expect(drawn).toContain(section.label);
-      for (const item of section.items) expect(drawn).toContain(esc(item.title));
+    for (const entry of page.entries) {
+      expect(drawn).toContain(entry.section);
+      expect(drawn).toContain(esc(entry.item.title));
     }
   });
 
   test("only what needs you carries buttons", () => {
     const drawn = markup();
-    const prominent = home.sections
-      .flatMap((s) => s.items)
+    const prominent = items()
       .filter((i) => i.prominent && i.actions.length && !(i.state === "running" && i.progress));
     expect(prominent.length).toBeGreaterThan(0);
     for (const item of prominent) for (const action of item.actions) expect(drawn).toContain(`>${action.label}<`);
 
-    const quiet = home.sections.flatMap((s) => s.items).find((i) => !i.prominent && i.actions.length);
+    const quiet = items().find((i) => !i.prominent && i.actions.length);
     if (quiet?.actions[0]) expect(drawn).not.toContain(`>${quiet.actions[0].label}<`);
   });
 
@@ -167,7 +177,7 @@ describe("activity", () => {
     // The seed marks the running entry prominent as well. The design draws it
     // as a quiet line with its meter, and Open / Pause / Trace at 390px is
     // three half-buttons — so the meter wins.
-    const running = home.sections.flatMap((s) => s.items).find((i) => i.state === "running" && i.progress);
+    const running = items().find((i) => i.state === "running" && i.progress);
     if (!running?.actions[0]) throw new Error("the fixtures no longer hold a running entry with actions");
     const drawn = markup();
     expect(drawn).not.toContain(`>${running.actions[0].label}<`);
@@ -175,7 +185,7 @@ describe("activity", () => {
   });
 
   test("settling one takes its buttons away and turns it done", () => {
-    const gated = home.sections.flatMap((s) => s.items).find((i) => i.decisionId && i.prominent && i.actions.length);
+    const gated = items().find((i) => i.decisionId && i.prominent && i.actions.length);
     if (!gated?.decisionId || !gated.actions[0]) throw new Error("the fixtures no longer hold a gated entry");
     const after = markup(new Set([gated.decisionId]));
     expect(after).toContain(esc(gated.title));

@@ -19,6 +19,7 @@ import { defineTool } from "../core/tools";
 import type { ChatMessage, ChatProvider } from "../core/providers";
 import { grantWorkflowPermission, readDeferredWrite, settleDeferredWrite } from "../db/mutations/workflows";
 import { loadHome } from "../db/queries/home";
+import { loadActivity, loadActivityToolCalls } from "../db/queries/activity";
 import { loadWorkflow } from "../db/queries/workflows";
 import { runDeferredWrite } from "./deferred";
 import { syncWorkflowCatalog } from "./sync";
@@ -288,7 +289,7 @@ describe("a deferred write is visible, which is the whole point of writing it do
     await turnUnderPermissions("Ferris pays on the 30th.");
 
     const home = loadHome(db);
-    const items = home.sections.flatMap((section) => section.items);
+    const items = loadActivity(db).entries.map((entry) => entry.item);
     const gate = items.find((item) => item.title.includes("memory_write"));
     expect(gate).toBeDefined();
     expect(gate!.actions.map((a) => a.effectKind)).toContain("tool_call");
@@ -429,14 +430,15 @@ describe("what the feed reads back once it is answered", () => {
 
   test("the feed draws the strip, with no prose account under the title", async () => {
     const entry = await settle();
-    const item = loadHome(db).sections.flatMap((section) => section.items).find((i) => i.id === entry.id)!;
+    const item = loadActivity(db).entries.map((entry) => entry.item).find((i) => i.id === entry.id)!;
 
     expect(item.title).toBe("memory_write ran and finished.");
     // Nothing lands in the prose slot: a serialised result is not prose, and
     // the two families are the one rule this kit does not bend.
     expect(item.account).toBeNull();
     expect(item.toolSummary).toContain("memory_write");
-    expect(item.toolCalls.some((c) => c.name === "memory_write")).toBe(true);
+    expect(item.hasToolCalls).toBe(true);
+    expect(loadActivityToolCalls(db, item.id)!.calls.some((c) => c.name === "memory_write")).toBe(true);
   });
 });
 

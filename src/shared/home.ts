@@ -1,4 +1,6 @@
-// The wire shape of GET /api/home.
+// The wire shape of GET /api/home: the rail, the header and the aside. The
+// feed's entries are typed here too, but arrive from GET /api/activity
+// (./activity.ts), a page at a time.
 //
 // Pure types and nothing else: both halves of the repo compile against this
 // file, and the browser half has no Bun types, so anything imported here would
@@ -36,15 +38,15 @@ export interface HomeFeedItem {
   prominent: boolean;
   account: string | null;
   toolSummary: string | null;
-  toolCalls: HomeToolCall[];
+  /** The run behind the entry, when there is one. Its calls are not sent with
+   *  the feed: GET /api/activity/:id/tool-calls reads them when the strip is
+   *  opened. One run can make a thousand calls and narrate each in its own
+   *  entry, and carrying every call on every entry made the feed grow with the
+   *  square of the run. */
+  hasToolCalls: boolean;
   progress: { value: number; total: number } | null;
   decisionId: string | null;
   actions: HomeAction[];
-}
-
-export interface HomeSection {
-  label: string;
-  items: HomeFeedItem[];
 }
 
 export interface HomeRailItem {
@@ -59,10 +61,16 @@ export interface HomePayload {
     groups: { label: string; items: HomeRailItem[] }[];
     agent: { line: string; running: number };
   };
-  sections: HomeSection[];
   aside: {
     waiting: { id: string; title: string }[];
     nextUp: { time: string; what: string }[];
     worthALook: { id: string; body: string; actions: HomeAction[] } | null;
   };
+}
+
+/** GET /api/activity/:id/tool-calls */
+export interface HomeToolCallsPayload {
+  calls: HomeToolCall[];
+  /** How many more the run made than are listed; read them in its trace. */
+  more: number;
 }

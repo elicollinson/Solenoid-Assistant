@@ -3,6 +3,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 export interface UseVoiceModeOptions {
   conversationId: string | null;
   onTurnComplete?: () => void;
+  /**
+   * Create the conversation when voice starts in a draft (nothing open yet).
+   * Answers with its id, or null if it could not be made.
+   */
+  ensureConversation?: () => Promise<string | null>;
 }
 
 export interface VoiceModeState {
@@ -20,7 +25,7 @@ export interface VoiceModeState {
   toggleMute: () => void;
 }
 
-export function useVoiceMode({ conversationId, onTurnComplete }: UseVoiceModeOptions): VoiceModeState {
+export function useVoiceMode({ conversationId, onTurnComplete, ensureConversation }: UseVoiceModeOptions): VoiceModeState {
   const [active, setActive] = useState(false);
   const [status, setStatus] = useState<"idle" | "connecting" | "open" | "error">("idle");
   const [isSpeaking, setIsSpeaking] = useState(false);
@@ -102,15 +107,28 @@ export function useVoiceMode({ conversationId, onTurnComplete }: UseVoiceModeOpt
     setAnalyserNode(null);
   }, []);
 
-  // Cleanup on unmount or when conversation changes
+  // Stop when you move to another conversation — but not when the move is the
+  // draft becoming the conversation this session just created for itself.
+  const adopting = useRef<string | null>(null);
+  const previousId = useRef(conversationId);
   useEffect(() => {
-    return () => {
-      cleanup();
-    };
+    if (previousId.current === conversationId) return;
+    const adopted = previousId.current == null && conversationId != null && conversationId === adopting.current;
+    previousId.current = conversationId;
+    adopting.current = null;
+    if (!adopted) cleanup();
   }, [conversationId, cleanup]);
 
+  // And on unmount.
+  useEffect(() => () => cleanup(), [cleanup]);
+
   const startVoice = useCallback(async () => {
-    if (!conversationId) return;
+    let targetId = conversationId;
+    if (!targetId) {
+      targetId = (await ensureConversation?.()) ?? null;
+      if (!targetId) return;
+      adopting.current = targetId;
+    }
 
     cleanup();
     const attempt = generation.current;
@@ -197,7 +215,6 @@ export function useVoiceMode({ conversationId, onTurnComplete }: UseVoiceModeOpt
 
       // 5. Connect WebSocket
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const targetId = conversationId ?? "latest";
       const wsUrl = `${proto}//${window.location.host}/api/chat/${encodeURIComponent(targetId)}/voice`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
@@ -280,7 +297,7 @@ export function useVoiceMode({ conversationId, onTurnComplete }: UseVoiceModeOpt
       cleanup();
       setStatus("error");
     }
-  }, [conversationId, cleanup, onTurnComplete]);
+  }, [conversationId, cleanup, onTurnComplete, ensureConversation]);
 
   const stopAudioPlayback = () => {
     for (const source of queuedSourcesRef.current) {

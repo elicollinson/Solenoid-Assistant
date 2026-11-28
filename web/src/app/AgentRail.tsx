@@ -1,6 +1,23 @@
 import { Button, MonoLabel, RailGroup, RailItem } from "../kit";
 import type { HomePayload } from "./api";
 
+/**
+ * Where you can go, before anything has been counted.
+ *
+ * The destinations never change, so the rail draws them on first paint and
+ * the counts fill in when /api/home answers. Waiting for the server to say
+ * which rooms exist is what left the rail blank for as long as the old,
+ * feed-sized home read took. A test holds this to the server's labels.
+ */
+export const RAIL_SHAPE: HomePayload["rail"] = {
+  groups: [
+    { label: "Today", items: ["Chat", "Activity", "Calendar", "Reminders"].map((label) => ({ label, count: null, dot: null })) },
+    { label: "Memory", items: ["Things I know", "Recommendations", "Collections"].map((label) => ({ label, count: null, dot: null })) },
+    { label: "Automation", items: [{ label: "Workflows", count: null, dot: null }] },
+  ],
+  agent: { line: "Nothing running", running: 0 },
+};
+
 /* The left rail: destinations, the agent's own state, the kill switch, and the
    theme toggle. Counts arrive already counted — a stored "Activity 12" is wrong
    by morning, so the server derives them. */

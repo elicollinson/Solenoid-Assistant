@@ -28,7 +28,7 @@ export function ChatPhone({ chat, voice, onTab }: { chat: ChatState; voice: Voic
   // way to say anything; here the thread has a composer and the list has "Start
   // a new one", and the floating disc lands on top of that button.
   const chrome = { tab: "Chat" as const, onTab };
-  return chat.openId ? <Thread chat={chat} voice={voice} chrome={chrome} /> : <List chat={chat} chrome={chrome} />;
+  return chat.openId || chat.drafting ? <Thread chat={chat} voice={voice} chrome={chrome} /> : <List chat={chat} chrome={chrome} />;
 }
 
 type Chrome = Parameters<typeof PhoneScreen>[0];
@@ -105,7 +105,7 @@ function List({ chat, chrome }: { chat: ChatState; chrome: Partial<Chrome> }) {
       </div>
 
       <div style={{ padding: "var(--sp-6) var(--gutter-phone)", borderTop: "var(--border)", flexShrink: 0 }}>
-        <Button variant="affirm" size="touch" onClick={chat.start} style={{ width: "100%" }}>
+        <Button variant="affirm" size="touch" onClick={chat.draft} style={{ width: "100%" }}>
           Start a new one
         </Button>
       </div>

@@ -33,6 +33,7 @@ import { DrizzleApprovalStore, DrizzleCheckpointStore } from "./chatCheckpoints"
 import { markConversationVoiceInvoked, startConversation } from "./mutations/chat";
 import { loadChat, loadConversations } from "./queries/chat";
 import { loadHome } from "./queries/home";
+import { loadActivity } from "./queries/activity";
 
 const DEVICE_A: DeviceConfig = { id: "dev-studio", name: "studio-mac" };
 const DEVICE_B: DeviceConfig = { id: "dev-laptop", name: "road-air" };
@@ -1077,7 +1078,7 @@ describe("checkpoint-backed surface hydration", () => {
     expect(chatRail).toMatchObject({ label: "Chat", count: 2, dot: "amber" });
 
     // Deferred approval also surfaces in the Activity feed with live choices.
-    const feedItems = home.sections.flatMap((sec) => sec.items);
+    const feedItems = loadActivity(db, { now }).entries.map((entry) => entry.item);
     const deferredCard = feedItems.find((item) => item.decisionId === deferred.id);
     expect(deferredCard).toBeDefined();
     expect(deferredCard?.actions.length).toBeGreaterThanOrEqual(2);

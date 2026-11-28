@@ -528,7 +528,17 @@ describe("useChat persistent SSE hook", () => {
     });
   }
 
+  /** Mount the hook, then open a conversation the way a first send does. */
   async function mountHook(): Promise<void> {
+    await mountDraft();
+    await act(async () => {
+      await latest.start();
+    });
+    await flush();
+  }
+
+  /** Mount the hook and nothing more: it opens on a draft. */
+  async function mountDraft(): Promise<void> {
     function Harness() {
       latest = useChat("desktop");
       return null;
@@ -671,7 +681,36 @@ describe("useChat persistent SSE hook", () => {
     for (const undo of restore.reverse()) undo();
   });
 
-  test("opens persistent GET /api/chat/:id/stream on mount and hydrates in-flight snapshot", async () => {
+  test("loading the page opens a draft and writes no conversation", async () => {
+    await mountDraft();
+    expect(latest.openId).toBeNull();
+    expect(latest.drafting).toBe(true);
+    expect(createdSeq).toBe(0);
+  });
+
+  test("the first message in a draft is what creates the conversation", async () => {
+    await mountDraft();
+    await act(async () => {
+      latest.send("hello");
+    });
+    await flush();
+    expect(createdSeq).toBe(1);
+    expect(latest.openId).toBe("conv-1");
+    expect(latest.drafting).toBe(false);
+    expect(postedMessages.map((m) => m.conversationId)).toEqual(["conv-1"]);
+  });
+
+  test("New opens another draft without writing one", async () => {
+    await mountHook();
+    await act(async () => {
+      latest.draft();
+    });
+    expect(latest.openId).toBeNull();
+    expect(latest.drafting).toBe(true);
+    expect(createdSeq).toBe(1);
+  });
+
+  test("opens persistent GET /api/chat/:id/stream once a conversation is open and hydrates in-flight snapshot", async () => {
     await mountHook();
     expect(latest.openId).toBe("conv-1");
 

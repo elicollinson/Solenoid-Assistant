@@ -119,10 +119,15 @@ describe("loadRuntimeConfig", () => {
 
 describe("credential proxy base URLs", () => {
   test("Tavily and Gemini keep their defaults unless overridden", () => {
-    expect(loadRuntimeConfig({}).tavily.mcpUrl).toBe("https://mcp.tavily.com/mcp");
+    expect(loadRuntimeConfig({}).tavily).toEqual({ baseUrl: "https://api.tavily.com", retiredMcpUrl: false });
     expect(loadRuntimeConfig({}).gemini.baseUrl).toBeUndefined();
-    const config = loadRuntimeConfig({ TAVILY_MCP_URL: "http://proxy.test:8787/tavily", GEMINI_BASE_URL: "http://proxy.test:8787/gemini" });
-    expect(config.tavily.mcpUrl).toBe("http://proxy.test:8787/tavily");
+    const config = loadRuntimeConfig({ TAVILY_BASE_URL: "http://proxy.test:8787/tavily/", GEMINI_BASE_URL: "http://proxy.test:8787/gemini" });
+    expect(config.tavily.baseUrl).toBe("http://proxy.test:8787/tavily");
     expect(config.gemini.baseUrl).toBe("http://proxy.test:8787/gemini");
+  });
+
+  test("the retired TAVILY_MCP_URL is flagged unless TAVILY_BASE_URL replaces it", () => {
+    expect(loadRuntimeConfig({ TAVILY_MCP_URL: "http://proxy.test:8787/tavily" }).tavily.retiredMcpUrl).toBe(true);
+    expect(loadRuntimeConfig({ TAVILY_MCP_URL: "http://proxy.test:8787/tavily", TAVILY_BASE_URL: "http://proxy.test:8787/tavily" }).tavily.retiredMcpUrl).toBe(false);
   });
 });

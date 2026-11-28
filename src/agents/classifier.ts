@@ -1,28 +1,23 @@
-// Screenshot classifier agent with web search capability via Tavily MCP.
+// Screenshot classifier agent with web search capability.
 //
-// Connects lazily through `@elicollinson/solenoid-engine`'s `McpManager` and
-// exposes filtered web search tools to the agent. The returned resource owns
-// the MCP pool; callers close it when finished.
+// Holds the two Tavily reads from ../tools/tavily.ts directly, with no loader
+// in front of them: looking things up is this agent's whole job. Nothing is
+// connected until a tool is called, so the resource has nothing to close.
 
 import type { ModelRouteChain } from "@elicollinson/solenoid-engine";
 import { loadRuntimeConfig, type RuntimeConfig } from "../core/config";
 import { AssistantAgent } from "../core/engine";
 import { createModelRoutes } from "../core/providerFactory";
-import type { ToolFilter } from "../mcp/adapter";
-import { connectTavilyTools, DEFAULT_TAVILY_TOOL_FILTER } from "../mcp/tavily";
 import {
   ClassificationResultSchema,
   classifierWithSearchPrompt,
   type ClassificationResult,
 } from "../prompts";
 import { createSecurityScreener } from "../safety/modelArmor";
+import { tavilyGroup } from "../tools/tavily";
 import { agentResource, type AgentResource } from "./resource";
 
-export { DEFAULT_TAVILY_TOOL_FILTER };
-
 export interface CreateClassifierAgentOptions {
-  /** Which Tavily tools to expose. Defaults to [tavily_search, tavily_extract]. */
-  toolFilter?: ToolFilter;
   /** Override the system prompt. */
   systemPrompt?: string;
   /** Override the model. */
@@ -34,29 +29,20 @@ export interface CreateClassifierAgentOptions {
 }
 
 /**
- * Creates a screenshot classifier agent with live web tools from Tavily MCP.
+ * Creates a screenshot classifier agent with Tavily's search and extract tools.
  */
 export async function createClassifierAgent(
   opts: CreateClassifierAgentOptions = {},
 ): Promise<AgentResource> {
   const config = opts.config ?? loadRuntimeConfig();
-  const tavily = await connectTavilyTools({
-    apiKey: config.tavily.apiKey,
-    toolFilter: opts.toolFilter ?? DEFAULT_TAVILY_TOOL_FILTER,
+  const agent = new AssistantAgent({
+    name: "screenshot-classifier",
+    routes: opts.routes ?? createModelRoutes(config, { primaryModel: opts.model }),
+    systemPrompt: opts.systemPrompt ?? classifierWithSearchPrompt,
+    tools: tavilyGroup().tools,
+    screen: createSecurityScreener(config),
   });
-  try {
-    const agent = new AssistantAgent({
-      name: "screenshot-classifier",
-      routes: opts.routes ?? createModelRoutes(config, { primaryModel: opts.model }),
-      systemPrompt: opts.systemPrompt ?? classifierWithSearchPrompt,
-      tools: tavily.tools,
-      screen: createSecurityScreener(config),
-    });
-    return agentResource(agent, () => tavily.close());
-  } catch (error) {
-    await tavily.close().catch(() => {});
-    throw error;
-  }
+  return agentResource(agent);
 }
 
 export { ClassificationResultSchema, type ClassificationResult };

@@ -80,8 +80,11 @@ const runtimeConfigSchema = z.object({
     z.coerce.number().int().min(100).max(60_000).default(5_000),
   ),
   TAVILY_API_KEY: optionalEnvString,
-  /** Tavily's MCP server; a credential proxy can stand in for it. */
-  TAVILY_MCP_URL: optionalEnvString.default("https://mcp.tavily.com/mcp"),
+  /** Tavily's REST API base; a credential proxy can stand in for it. */
+  TAVILY_BASE_URL: optionalEnvString,
+  /** Retired with the MCP client. Read only so a deployment that still sets it
+   *  is refused by name instead of quietly falling back to the public API. */
+  TAVILY_MCP_URL: optionalEnvString,
   GEMINI_API_KEY: optionalEnvString,
   /** Gemini API base URL, for a credential proxy; unset uses Google's. */
   GEMINI_BASE_URL: optionalEnvString,
@@ -150,8 +153,12 @@ export interface RuntimeConfig {
     };
   };
   tavily: {
+    /** A Tavily API key, or the caller token of the proxy at `baseUrl`. Sent
+     *  as a Bearer header, never in a URL. */
     apiKey?: string;
-    mcpUrl: string;
+    baseUrl: string;
+    /** TAVILY_MCP_URL is set and TAVILY_BASE_URL is not: see ../tools/tavily.ts. */
+    retiredMcpUrl: boolean;
   };
   gemini: {
     apiKey?: string;
@@ -269,7 +276,8 @@ export function loadRuntimeConfig(
     },
     tavily: {
       ...(parsed.TAVILY_API_KEY ? { apiKey: parsed.TAVILY_API_KEY } : {}),
-      mcpUrl: parsed.TAVILY_MCP_URL,
+      baseUrl: (parsed.TAVILY_BASE_URL ?? "https://api.tavily.com").replace(/\/+$/, ""),
+      retiredMcpUrl: !!parsed.TAVILY_MCP_URL && !parsed.TAVILY_BASE_URL,
     },
     gemini: {
       ...(parsed.GEMINI_API_KEY || process.env.GEMINI_API_KEY

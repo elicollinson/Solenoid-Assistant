@@ -33,6 +33,7 @@ import { githubGroup } from "./github";
 import { workflowsGroup } from "./workflows";
 import { pushoverGroup } from "./pushover";
 import { skillsGroup } from "./skills";
+import { tavilyGroup } from "./tavily";
 
 /**
  * How much of a group an agent may open.
@@ -116,6 +117,8 @@ export const TOOL_GROUP_CATALOG: Readonly<Record<string, ToolGroupFactory>> = {
   imessage: imessageGroup,
   photos: photosGroup,
   contacts: contactsGroup,
+  // The public web. Two reads and no write: a search changes nothing.
+  tavily: tavilyGroup,
   pushover: pushoverGroup,
   skills: skillsGroup,
 };

@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { createDb, runMigrations, type Db } from "../db";
 import * as s from "../db/schema";
+import { loadWorkflow } from "../db/queries/workflows";
 import { describeDrift, syncWorkflowCatalog } from "./sync";
 
 let dir: string;
@@ -119,6 +120,44 @@ describe("what a restart must not do", () => {
     expect(after?.enabled).toBe(false);
     expect(after?.args).toEqual({ city: "Lisbon" });
     expect(db.select().from(s.workflows).where(eq(s.workflows.id, id)).get()?.pausedAt).not.toBeNull();
+  });
+});
+
+// `tavily.write` shipped as a seeded allow on screenshot-ingestion until web
+// search became a read. Databases seeded before that still hold the rows, and
+// a sync that never deletes has to be at peace with a rule the catalog no
+// longer mentions.
+describe("a permission the catalog used to ship", () => {
+  const rules = () =>
+    db
+      .select({ capability: s.workflowPermissions.capability, mode: s.workflowPermissions.mode, retiredAt: s.workflowPermissions.retiredAt })
+      .from(s.workflowPermissions)
+      .where(eq(s.workflowPermissions.workflowId, idOf("screenshot-ingestion")))
+      .all();
+
+  test("is no longer seeded", () => {
+    syncWorkflowCatalog(db);
+    expect(rules().map((r) => r.capability)).toEqual(["collections.write"]);
+  });
+
+  test("is left exactly as it was when it is already there, live or retired", () => {
+    syncWorkflowCatalog(db);
+    const workflowId = idOf("screenshot-ingestion");
+    const retiredAt = new Date("2026-11-01T00:00:00Z");
+    db.insert(s.workflowPermissions)
+      .values([
+        { id: "old-tavily-retired", workflowId, capability: "tavily.write", mode: "ask", createdAt: retiredAt, createdBy: "user", retiredAt },
+        { id: "old-tavily-live", workflowId, capability: "tavily.write", mode: "allow", createdAt: retiredAt, createdBy: "agent" },
+      ])
+      .run();
+    const before = rules();
+
+    expect(syncWorkflowCatalog(db)).toEqual({ added: 0, updated: 0 });
+    expect(rules()).toEqual(before);
+
+    // And the screen still draws it, as a rule nothing in this build checks.
+    const drawn = loadWorkflow(db, "screenshot-ingestion")!.permissions.find((p) => p.capability === "tavily.write");
+    expect(drawn).toMatchObject({ label: "Tavily Write", tools: [], mode: "allow", scope: "workflow" });
   });
 });
 

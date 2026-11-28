@@ -93,12 +93,6 @@ export const KNOWN_WRITE_CAPABILITIES: readonly WriteCapabilityInfo[] = [
     ],
   },
   {
-    capability: "tavily.write",
-    label: "Tavily Search",
-    description: "Execute web search queries",
-    tools: ["tavily-search"],
-  },
-  {
     capability: "skills.write",
     label: "Reusable Skills",
     description: "Create, update, or remove reusable skills and slash commands",
@@ -225,11 +219,8 @@ export const WORKFLOW_CATALOG: readonly WorkflowCatalogEntry[] = [
     trigger: "on_demand",
     cadence: "On demand",
     rrule: null,
-    // Remote search tools use the MCP adapter's write permission gate.
-    permissions: [
-      { capability: "tavily.write", mode: "allow" },
-      { capability: "collections.write", mode: "allow" },
-    ],
+    // Web search is a read (../tools/tavily.ts) and is never gated.
+    permissions: [{ capability: "collections.write", mode: "allow" }],
     inputs: [
       field("start", "From", {
         kind: "datetime",

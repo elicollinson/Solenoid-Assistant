@@ -41,7 +41,7 @@ describe("the catalog", () => {
   test("offers the ten groups this service was built for", () => {
     expect(NAMES).toEqual([
       "recommendations", "reminders", "calendar", "workflows", "logs", "github", "knowledge",
-      "activity", "okf", "imessage", "photos", "contacts", "pushover", "skills",
+      "activity", "okf", "imessage", "photos", "contacts", "tavily", "pushover", "skills",
     ]);
   });
 
@@ -88,8 +88,8 @@ describe("all ten together", () => {
   // of each. It said "none of the sources has a write tool", which was wrong
   // about okf — it has four — for as long as okf has been in that block. A
   // sentence in a comment is not enforceable; this is.
-  test("the three source groups this app only reads through hold no writes", () => {
-    for (const name of ["imessage", "photos", "contacts"]) {
+  test("the source groups this app only reads through hold no writes", () => {
+    for (const name of ["imessage", "photos", "contacts", "tavily"]) {
       const [group] = buildToolGroups(context, [name], { trust: "full" });
       expect(group!.tools.filter((tool) => tool.kind === "write")).toEqual([]);
     }

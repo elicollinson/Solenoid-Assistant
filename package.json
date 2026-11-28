@@ -14,7 +14,6 @@
     "eval:notinject": "bun run scripts/eval-pint-benchmark.ts",
     "smoke:model-armor": "bun run scripts/model-armor-smoke.ts",
     "verify:model-armor": "bun run scripts/verify-model-armor.ts",
-    "connect:tavily": "bun run scripts/tavily-mcp-connect.ts",
     "smoke:imessage": "bun run scripts/imessage-smoke.ts",
     "check:pushover": "bun run scripts/pushover-validate.ts",
     "db:generate": "bun run scripts/db-generate.ts",

@@ -28,6 +28,13 @@ export function records(kind: SourceKind, db = getDb()): SourceRecord[] {
       .all(kind) as Array<Omit<SourceRecord, "payload"> & { payload: string }>
   ).map((r) => ({ ...r, payload: JSON.parse(r.payload) }));
 }
+/** One live record by id, without reading the rest of its kind. */
+export function record(kind: SourceKind, id: string, db = getDb()): SourceRecord | null {
+  const row = db.$client
+    .query("SELECT * FROM source_records WHERE kind=? AND id=? AND deleted=0")
+    .get(kind, id) as (Omit<SourceRecord, "payload"> & { payload: string }) | null;
+  return row ? { ...row, payload: JSON.parse(row.payload) } : null;
+}
 export function putRecord(
   kind: SourceKind,
   id: string,

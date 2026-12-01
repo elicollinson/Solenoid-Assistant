@@ -3,6 +3,7 @@ import {
   Badge,
   Button,
   Chip,
+  EvidenceSection,
   LogStream,
   Meter,
   MonoLabel,
@@ -11,13 +12,22 @@ import {
   Tabs,
   ToolCalls,
   TraceTree,
+  type EvidenceItem,
   type LogLine,
   type TraceNode,
 } from "../kit";
+import { WorkflowSkillTree } from "./WorkflowSkillTree";
 import { WorkflowRunForm } from "./WorkflowRunForm";
 import { WorkflowPermissions } from "./WorkflowPermissions";
 import { useRunLogs } from "./api";
-import type { HomeAction, WorkflowDetailPayload, WorkflowExecution, WorkflowLogLine, WorkflowTraceNode } from "./api";
+import type {
+  HomeAction,
+  WorkflowDetailPayload,
+  WorkflowExecution,
+  WorkflowLogLine,
+  WorkflowReference,
+  WorkflowTraceNode,
+} from "./api";
 
 /**
  * Starting a run, from the surface's point of view.
@@ -56,6 +66,10 @@ export interface WorkflowEdits {
   onInstructions: (text: string) => void;
   /** Set permission mode for a write capability. */
   onPermission: (capability: string, mode: "allow" | "ask" | "deny") => void;
+  /** Continue a stopped run. Only offered while the latest run is stopped. */
+  onContinue: () => void;
+  /** Approve the workflow's skill tree as it stands. */
+  onApprove: () => void;
 }
 
 const TABS = ["Summary", "Executions", "Trace", "Logs"] as const;
@@ -101,8 +115,13 @@ const COLUMN = { display: "flex", flexDirection: "column", gap: "var(--sp-4)" } 
  * not stop this one, and the button that does — and the re-read that watches
  * it — have to go by the run itself.
  */
-export function runGoing(workflow: Pick<WorkflowDetailPayload, "executions">): boolean {
-  return workflow.executions[0]?.state === "running";
+export function runGoing(workflow: Pick<WorkflowDetailPayload, "executions"> & Partial<Pick<WorkflowDetailPayload, "skill">>): boolean {
+  const latest = workflow.executions[0];
+  if (latest?.state === "running") return true;
+  // A skill's run is also still open while it waits: queued for the worker,
+  // paused on a write, or stopped until it is continued. All three can be
+  // killed, and all three change under the page.
+  return Boolean(workflow.skill) && (latest?.badge === "queued" || latest?.badge === "needs you");
 }
 
 export function ranAs(run: WorkflowExecution): string {
@@ -213,11 +232,18 @@ export function WorkflowDetail({
                 run is the half that is still unbuilt. */}
             <Button
               variant="affirm"
-              disabled={!workflow.runnable || paused || trigger.pending || state === "running"}
+              disabled={!workflow.runnable || paused || trigger.pending || runGoing(workflow)}
               onClick={press}
             >
               {trigger.pending ? "Starting…" : state === "running" ? "Running" : "Run"}
             </Button>
+            {/* Beside Run, and only for a run that stopped where it can be
+                carried on from: its subagents are held, not lost. */}
+            {workflow.stopped ? (
+              <Button variant="affirm" disabled={edits.busy} onClick={edits.onContinue}>
+                Continue
+              </Button>
+            ) : null}
             {runGoing(workflow) ? (
               <Button variant="danger" size="sm" disabled={edits.busy} onClick={edits.onStop}>
                 {edits.busy ? "Stopping…" : "Kill run"}
@@ -309,8 +335,12 @@ function SummaryPane({
           {stale ? (
             <p style={{ ...PROSE, color: "var(--text-3)" }}>That was {accounted?.label}, {accounted?.when.toLowerCase()}.</p>
           ) : null}
-          {workflow.progress && state === "running" ? (
+          {workflow.progress && (state === "running" || workflow.subagents) ? (
             <Meter value={workflow.progress.value} total={workflow.progress.total} style={{ maxWidth: 420 }} />
+          ) : null}
+          {/* Machine output, so mono: how the run's subagents stand, counted. */}
+          {workflow.subagents ? (
+            <span style={{ font: "var(--text-mono)", color: "var(--text-3)" }}>{workflow.subagents.line}</span>
           ) : null}
           {state === "running" ? (
             <p style={{ ...PROSE, color: "var(--text-3)" }}>
@@ -356,6 +386,28 @@ function SummaryPane({
           </Panel>
         ) : null}
 
+        {workflow.stopped ? (
+          <Panel tone="alert" style={{ maxWidth: 560 }}>
+            <span style={{ font: "var(--text-title)", color: "var(--text-1)" }}>This run stopped: {workflow.stopped}.</span>
+            <span style={{ font: "var(--text-body)", color: "var(--text-2)" }}>
+              Subagents that were running stopped at their next step and the rest are held. Nothing they finished is
+              lost. Continue carries on from there; killing the run ends it.
+            </span>
+            <div style={{ display: "flex", gap: "var(--sp-3)", paddingTop: "var(--sp-2)" }}>
+              <Button variant="affirm" disabled={edits.busy} onClick={edits.onContinue}>
+                Continue
+              </Button>
+              <Button variant="quiet" disabled={edits.busy} onClick={edits.onStop}>
+                Kill run
+              </Button>
+            </div>
+          </Panel>
+        ) : null}
+
+        {workflow.skill && workflow.skill.blockers.length ? (
+          <WorkflowSkillTree tree={workflow.skill} busy={edits.busy} onApprove={edits.onApprove} />
+        ) : null}
+
         {workflow.gate ? (
           <Panel tone="alert" style={{ maxWidth: 560 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -388,6 +440,9 @@ function SummaryPane({
             ))}
           </div>
         </div>
+        {workflow.skill && workflow.skill.blockers.length === 0 ? (
+          <WorkflowSkillTree tree={workflow.skill} busy={edits.busy} onApprove={edits.onApprove} />
+        ) : null}
         <WorkflowPermissions permissions={workflow.permissions} busy={edits.busy} onChange={edits.onPermission} />
         <Instructions
           key={workflow.instructions ?? ""}
@@ -723,8 +778,31 @@ export function TracePane({ workflow, run }: { workflow: WorkflowDetailPayload; 
       <p style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--text-3)", maxWidth: "var(--measure)" }}>
         Amber steps are held on purpose, not broken. Grey steps are waiting on something above them.
       </p>
+      <EvidenceSection items={(run.detail?.references ?? []).map(toEvidence)} label="What its subagents were given" />
     </div>
   );
+}
+
+/** "sha256 3fa9c1d2e4b7" — enough of a hash to tell two apart, in mono. */
+const shortHash = (hash: string | null) => (hash ? ` · sha256 ${hash.slice(0, 12)}` : "");
+
+/**
+ * A reference as a row of evidence: what kind it is, its id and its hash on
+ * the mono line, and the image itself where it names one. Text content is not
+ * loaded here: the row says which subagent got it and how that ended.
+ */
+function toEvidence(reference: WorkflowReference): EvidenceItem {
+  const line = `${reference.kind} · ${reference.ref}${shortHash(reference.hash)}`;
+  return {
+    id: reference.id,
+    kind: reference.image ? "image" : reference.kind,
+    title: reference.ref,
+    who: `given to ${reference.skill}`,
+    when: reference.state,
+    support: line,
+    ref: line,
+    ...(reference.image ? { image: { src: reference.image, caption: line, alt: `The image ${reference.skill} was given` } } : {}),
+  };
 }
 
 /** The wire spells every field out; the kit's node keeps them optional. */

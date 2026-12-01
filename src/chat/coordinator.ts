@@ -43,6 +43,7 @@ import { privateSourceContext } from "../core/privateSourceContext";
 import { createModelRoutes } from "../core/providerFactory";
 import { getDb, ulid, type Db } from "../db";
 import { DrizzleApprovalStore, DrizzleCheckpointStore } from "../db/chatCheckpoints";
+import { holdForChat, releaseForChat } from "../workflows/inferenceHold";
 import { NoSuchDecisionError } from "../db/mutations/chat";
 import { clock } from "../db/queries/_format";
 import * as s from "../db/schema";
@@ -826,6 +827,9 @@ export class SessionCoordinator {
     const abort = new AbortController();
     entry.activeAborts.add(abort);
     entry.inFlightCount++;
+    // Chat goes first: while a turn runs here, the worker's workflow queue
+    // claims nothing new. Never allowed to fail the turn it is making room for.
+    this.chatHold(entry.conversationId, true);
 
     const bufferedTerminal: ChatEvent[] = [];
 
@@ -889,11 +893,24 @@ export class SessionCoordinator {
       .finally(() => {
         entry.activeAborts.delete(abort);
         entry.inFlightCount--;
+        if (entry.inFlightCount <= 0) this.chatHold(entry.conversationId, false);
         if (!entry.closed && bufferedTerminal.length) {
           this.broadcast(entry.conversationId, bufferedTerminal);
         }
         this.scheduleIdleEvictIfReady(entry);
       });
+  }
+
+  private chatHold(conversationId: string, hold: boolean): void {
+    try {
+      if (hold) holdForChat(this.db, conversationId);
+      else releaseForChat(this.db, conversationId);
+    } catch (error) {
+      log.warn("could not mark the chat turn for the workflow queue", {
+        conversationId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   private trackSubagentLifecycle(entry: ConversationEntry, event: AGUIEvent): void {

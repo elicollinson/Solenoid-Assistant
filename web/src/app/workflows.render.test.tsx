@@ -30,7 +30,7 @@ const detail = (slug: string): WorkflowDetailPayload => {
 
 /** Nothing started, nothing refused — the state every one of these renders in. */
 const IDLE: WorkflowTrigger = { pending: false, error: null, started: null, onRun: noop, onClear: noop };
-const SETTLED: WorkflowEdits = { busy: false, error: null, onStop: noop, onInstructions: noop, onPermission: noop };
+const SETTLED: WorkflowEdits = { busy: false, error: null, onStop: noop, onInstructions: noop, onPermission: noop, onContinue: noop, onApprove: noop };
 
 const drawn = (workflow: WorkflowDetailPayload, tab: string, trigger: WorkflowTrigger = IDLE, askOnOpen = false) =>
   renderToStaticMarkup(

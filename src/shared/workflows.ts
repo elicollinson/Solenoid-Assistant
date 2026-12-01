@@ -144,6 +144,58 @@ export interface WorkflowRunLogsPayload {
   lines: WorkflowLogLine[];
 }
 
+/** One skill in a workflow's tree, as the approval shows it. */
+export interface WorkflowTreeSkill {
+  slug: string;
+  title: string;
+  description: string;
+  /** The parent skill, or one it may queue as a subagent. */
+  role: "parent" | "subagent";
+  /** The tool groups it holds when it runs. Its whole tool set. */
+  toolGroups: string[];
+  /** The writes it declares, each with the person's answer. `answered` is false until there is an allow or a deny. */
+  capabilities: { capability: string; label: string; mode: "allow" | "ask" | "deny"; answered: boolean }[];
+  /** True when it was edited after the tree was last approved, or was never approved here. */
+  changed: boolean;
+}
+
+/**
+ * The skills behind a workflow whose work is a skill rather than code.
+ *
+ * What a person approves is this whole tree. `blockers` is why it cannot run
+ * as it stands, in sentences; `approvable` says whether Approve would clear
+ * them, which it will not while a capability has no answer.
+ */
+export interface WorkflowSkillTree {
+  skills: WorkflowTreeSkill[];
+  blockers: string[];
+  approvable: boolean;
+}
+
+/** Where the subagents of the latest run stand. */
+export interface WorkflowSubagents {
+  /** "done 12 · failed 2 · running 2 · queued 4", the mono line under the meter. */
+  line: string;
+  /** How many are paused on a write that needs an answer. */
+  waiting: number;
+}
+
+/** A piece of content a subagent was given, by the reference that named it. Never the content. */
+export interface WorkflowReference {
+  id: string;
+  /** "photo", "scratch", "subagent_output". */
+  kind: string;
+  /** The reference's own id: a Photos uuid, a content hash. */
+  ref: string;
+  /** The hash it was at when it was referenced, when the reference carried one. */
+  hash: string | null;
+  /** The subagent it went to, and how that subagent ended. */
+  skill: string;
+  state: string;
+  /** Where the image can be loaded from, for a reference that is one. */
+  image: string | null;
+}
+
 export interface WorkflowTurn {
   who: "you" | "agent";
   text: string;
@@ -159,6 +211,8 @@ export interface WorkflowRunDetail {
   trace: WorkflowTraceNode[];
   logs: WorkflowLogLine[];
   transcript: WorkflowTurn[];
+  /** What the run's subagents were given, by reference. Empty for a run with none. */
+  references: WorkflowReference[];
 }
 
 export interface WorkflowExecution {
@@ -218,6 +272,12 @@ export interface WorkflowDetailPayload {
   progress: { value: number; total: number } | null;
   /** Newest first. */
   executions: WorkflowExecution[];
+  /** The skill tree behind it. Null for a workflow still run by code. */
+  skill: WorkflowSkillTree | null;
+  /** The latest run's subagents, counted. Null when it has none. */
+  subagents: WorkflowSubagents | null;
+  /** Set when the latest run is stopped and can be continued: why it stopped. */
+  stopped: string | null;
 }
 
 /** What POST /api/workflows/:slug/run answers with. The run is under way by

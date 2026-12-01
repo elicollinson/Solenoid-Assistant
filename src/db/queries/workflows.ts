@@ -33,6 +33,7 @@ import { resolvePermission } from "../../workflows/permissions";
 import { capitalise, clock, duration, logStamp, minutesAgo, shortDay, spell, stamp, stampLong } from "./_format";
 import { narrativeBySubject, narrativeFor } from "./_narrative";
 import { surfaceNote } from "./_surface";
+import { agentRunsOf, runReferences, runTrace, skillTreeOf, subagentCounts } from "./workflowRuns";
 
 export type * from "../../shared/workflows";
 
@@ -300,6 +301,14 @@ export function loadWorkflow(
       .map((r) => r.capability),
   ]);
 
+  // A workflow whose work is a skill: the tree a person approves, and where
+  // the latest run's subagents stand.
+  const skill = skillTreeOf(db, workflow);
+  for (const item of skill?.skills ?? []) {
+    for (const declared of item.capabilities) capabilities.add(declared.capability);
+  }
+  const agents = latest ? agentRunsOf(db, latest.id) : undefined;
+
   const permissions: WorkflowPermissionItem[] = [...capabilities].map((cap) => {
     const info = writeCapabilityInfo(cap);
     const resolved = resolvePermission(db, workflow.id, cap);
@@ -332,10 +341,14 @@ export function loadWorkflow(
     runnable: catalogued != null,
     inputs: catalogued ? [...catalogued.inputs] : [],
     progress:
-      latest?.state === "running" && latest.stepIndex != null && latest.stepTotal != null
+      // A run waiting on you is still part-way through its subagents.
+      (latest?.state === "running" || (latest?.state === "attention" && agents)) && latest.stepIndex != null && latest.stepTotal != null
         ? { value: latest.stepIndex, total: latest.stepTotal }
         : null,
     executions: runs.map((run) => execution(db, run, now)),
+    skill,
+    subagents: agents ? subagentCounts(agents.children) : null,
+    stopped: agents?.parent.state === "stopped" ? (agents.parent.error ?? "it stopped") : null,
   };
 }
 
@@ -438,6 +451,22 @@ function detailFor(db: Db, run: Run): WorkflowRunDetail | null {
         .map((m) => ({ who: (m.sentBy === "user" ? "you" : "agent") as "you" | "agent", text: m.body }))
     : [];
 
+  // A skill's run keeps its parent and subagents as agent runs, not as steps:
+  // the tree, the result and the references are read off those.
+  const agents = agentRunsOf(db, run.id);
+  if (agents) {
+    const output = agents.parent.output;
+    return {
+      prose,
+      output: output === undefined || output === null ? null : typeof output === "string" ? output : JSON.stringify(output, null, 2),
+      calls: [],
+      trace: runTrace(agents.parent, agents.children),
+      logs,
+      transcript,
+      references: runReferences(agents.children),
+    };
+  }
+
   if (steps.length === 0 && prose.length === 0 && logs.length === 0 && transcript.length === 0) return null;
 
   // What the workflow handed back. The runner keeps it on the run's top-level
@@ -480,6 +509,7 @@ function detailFor(db: Db, run: Run): WorkflowRunDetail | null {
     trace: byParent.get(null) ?? [],
     logs,
     transcript,
+    references: [],
   };
 }
 

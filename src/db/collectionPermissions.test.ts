@@ -20,9 +20,16 @@ for (const scope of ["workflow", "global"] as const) {
         writeFileSync(join(dir, "meta/_journal.json"), JSON.stringify(journal));
         for (const entry of journal.entries) copyFileSync(`drizzle/${entry.tag}.sql`, join(dir, `${entry.tag}.sql`));
         runMigrations(db, dir);
-        syncWorkflowCatalog(db, new Date(), { registerOnly: true });
-        const workflowId = db.select().from(s.workflows).where(eq(s.workflows.slug, "screenshot-ingestion")).get()!.id;
+        // The workflow as the schema of the time had it. Today's catalog sync
+        // names columns this database does not have until the later migrations run.
+        const workflowId = "wf-screenshot-ingestion";
         const now = new Date();
+        db.$client
+          .query("INSERT INTO entities (id, kind, created_at, updated_at) VALUES (?1, 'workflow', ?2, ?2)")
+          .run(workflowId, now.getTime());
+        db.$client
+          .query("INSERT INTO workflows (id, slug, name, trigger_kind, enabled, created_at) VALUES (?1, 'screenshot-ingestion', 'Screenshot ingestion', 'on_demand', 1, ?2)")
+          .run(workflowId, now.getTime());
         const rule = { workflowId: scope === "global" ? null : workflowId, capability: "notion.write", createdAt: now, createdBy: "user" as const };
         db.insert(s.workflowPermissions).values([
           { ...rule, id: "old-history", mode: "allow", retiredAt: now },

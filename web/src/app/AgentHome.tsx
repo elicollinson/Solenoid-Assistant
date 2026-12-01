@@ -16,6 +16,7 @@ import { ReminderDetail } from "./ReminderDetail";
 import { RemindersView, type LocalMark } from "./RemindersView";
 import { ThingsIKnowView } from "./ThingsIKnowView";
 import { WorkflowDetail, runGoing, type WorkflowEdits, type WorkflowTrigger } from "./WorkflowDetail";
+import { isRunPermission } from "./settle";
 import { WorkflowsView } from "./WorkflowsView";
 import { useChat } from "./chat";
 import { useVoiceMode } from "./useVoiceMode";
@@ -30,6 +31,8 @@ import {
   useKnowledge,
   useKnowledgeObject,
   answerDeferredWrite as writeDeferred,
+  approveWorkflow,
+  continueWorkflow,
   answerRecommendation as writeAnswer,
   useRecommendation,
   useRecommendations,
@@ -214,6 +217,13 @@ function DesktopHome() {
         answerDeferred(action.id, decisionId);
         return;
       }
+    }
+    // An answer to a paused write in a workflow run. It releases subagents on
+    // the server, or fails them, so like a deferred write it waits for the
+    // server rather than settling here.
+    if (decisionId && isRunPermission(action)) {
+      answerDeferred(action.id, decisionId);
+      return;
     }
     if (decisionId) setResolved((current) => new Set(current).add(decisionId));
   };
@@ -677,6 +687,8 @@ function One({
     onPermission: (capability, mode) => {
       writes.run(() => saveWorkflowPermission(slug, capability, mode));
     },
+    onContinue: () => writes.run(() => continueWorkflow(slug)),
+    onApprove: () => writes.run(() => approveWorkflow(slug)),
   };
 
   return (

@@ -1,0 +1,298 @@
+// The workflow runtime: the engine's subagent queue, bound to this app.
+//
+// Everything the queue needs from the app is handed to it here and nowhere
+// else: where runs are kept, what a reference resolves to, the profile a skill
+// runs with, the person's answer for a capability, and what gets written down
+// when a run changes state.
+//
+// Two processes build one. The worker builds it to run work: it is the only
+// place a session is opened, so its two child slots and one parent slot are
+// the one limit on what reaches the model from workflows. The server builds it
+// to give commands (cancel, continue, an answer), which are changes to rows the
+// worker then acts on.
+import {
+  AppSettingsSchema,
+  SubagentQueue,
+  createHarness,
+  headlessSystemPrompt,
+  type AgentProfile,
+  type AgentTool,
+  type Harness,
+  type HeadlessRun,
+  type ModelRouteChain,
+  type PermissionMode,
+  type ResolvedItem,
+  type RunSurroundings,
+  type Screener,
+  type Skill,
+} from "@elicollinson/solenoid-engine";
+import { eq } from "drizzle-orm";
+import { today } from "../../agents/chat";
+import { loadRuntimeConfig, type RuntimeConfig } from "../../core/config";
+import { createEngineLogger } from "../../core/engine";
+import { log as baseLog, withLogContext } from "../../core/logger";
+import { privateSourceContext } from "../../core/privateSourceContext";
+import { createModelRoutes } from "../../core/providerFactory";
+import { SemanticConventions, safeJson, withSpanKind, withTraceSession } from "../../core/tracing";
+import type { Db } from "../../db";
+import { DrizzleCheckpointStore } from "../../db/chatCheckpoints";
+import * as s from "../../db/schema";
+import { workflowSkillSource } from "../../db/skills";
+import { sendPush } from "../../pushover/delivery";
+import { createSecurityScreener } from "../../safety/modelArmor";
+import { compileToolCatalog, type ToolGroupName } from "../../tools/groupAdapter";
+import { chatBusy, inferenceHeld } from "../inferenceHold";
+import { resolvePermission } from "../permissions";
+import { PAUSE_TIMEOUT_MS, openPermissionQuestions, recordRunChange } from "./record";
+import { createReferences } from "./references";
+import { DrizzleIdempotencyStore, DrizzleListStore, DrizzleQueueStore, DrizzleScratchStore, runGrants } from "./store";
+
+const log = baseLog.child("workflow");
+
+/** Text of a resolved reference kept on its span. Image and audio bytes are never kept. */
+const RESOLVED_TEXT_CHARS = 16_000;
+
+export interface WorkflowRuntimeOptions {
+  /**
+   * True where sessions are run (the worker). False where only commands are
+   * given (the server): no model routes are built and no session can open.
+   */
+  execute: boolean;
+  config?: RuntimeConfig;
+  /** Model routes, in place of the configured ones. For tests. */
+  routes?: ModelRouteChain;
+  /** The injection screen, or null for none, in place of the configured one. For tests. */
+  screener?: Screener | null;
+  /** Tell a person's phone that a run is waiting on them. The push service, unless a test says otherwise. */
+  notify?: (question: { id: string; title: string }) => Promise<void>;
+  now?: () => Date;
+}
+
+export interface WorkflowRuntime {
+  queue: SubagentQueue;
+  store: DrizzleQueueStore;
+  lists: DrizzleListStore;
+  /** Stop the loop and anything in flight, leaving runs where the next start can take them back. */
+  close(): Promise<void>;
+}
+
+/** The workflow a run belongs to, for a log line and a span name. */
+function slugOf(db: Db, workflowId: string): string {
+  return db.select({ slug: s.workflows.slug }).from(s.workflows).where(eq(s.workflows.id, workflowId)).get()?.slug ?? workflowId;
+}
+
+/** What a resolved reference leaves on its span: everything but the bytes. */
+function resolvedForTrace(items: readonly ResolvedItem[]) {
+  return items.map(({ key, ref, resolved }) => ({
+    key,
+    ref,
+    mediaType: resolved.mediaType,
+    size: resolved.size,
+    hash: resolved.hash,
+    ...(resolved.label ? { label: resolved.label } : {}),
+    ...(resolved.text !== undefined
+      ? {
+          text: resolved.text.length > RESOLVED_TEXT_CHARS
+            ? `${resolved.text.slice(0, RESOLVED_TEXT_CHARS)}… [truncated ${resolved.text.length - RESOLVED_TEXT_CHARS} chars]`
+            : resolved.text,
+        }
+      : {}),
+    ...(resolved.bytes ? { bytes: `[omitted ${resolved.bytes.length} bytes]` } : {}),
+  }));
+}
+
+export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOptions): Promise<WorkflowRuntime> {
+  const now = options.now ?? (() => new Date());
+  const store = new DrizzleQueueStore(db, now);
+  const lists = new DrizzleListStore(db);
+  const scratch = new DrizzleScratchStore(db);
+  const references = createReferences(db, { queue: store, scratch });
+  const checkpoints = new DrizzleCheckpointStore(db);
+
+  let harness: Pick<Harness, "checkpoints" | "createSession" | "resumeSession">;
+  let closeHarness: () => Promise<void> = async () => {};
+  if (options.execute) {
+    const config = options.config ?? loadRuntimeConfig();
+    const built = await createHarness(
+      AppSettingsSchema.parse({
+        // The screen is passed in below; the engine builds none of its own.
+        screening: { enabled: false },
+        checkpoints: { enabled: true },
+        device: { id: "solenoid-worker", name: "solenoid-worker" },
+      }),
+      {
+        checkpointStore: checkpoints,
+        routes: options.routes ?? createModelRoutes(config),
+        screener: options.screener === undefined ? (createSecurityScreener(config) ?? null) : options.screener,
+        baseTools: [],
+        logger: createEngineLogger("workflow"),
+        shouldTrace: () => !privateSourceContext.getStore(),
+        references,
+      },
+    );
+    harness = built;
+    closeHarness = () => built.close();
+  } else {
+    const unavailable = () => {
+      throw new Error("This process gives workflow commands and does not run sessions");
+    };
+    harness = { checkpoints, createSession: unavailable, resumeSession: unavailable };
+  }
+
+  /**
+   * The profile a skill runs with: its tool groups held open from the start,
+   * and nothing else. In chat a skill adds its groups to what chat already
+   * has; unattended, they are its whole tool set.
+   */
+  const profileFor = (skill: Skill, run: HeadlessRun): AgentProfile => {
+    const groups = compileToolCatalog(
+      { db, lists, runId: run.rootId },
+      { groups: (skill.toolGroups ?? []) as ToolGroupName[] },
+    );
+    const held = new Map<string, AgentTool>();
+    for (const group of groups) {
+      for (const tool of group.tools) held.set(tool.definition.function.name, tool);
+    }
+    return {
+      name: `workflow/${skill.name}`,
+      // The same for every child of a batch, so the model server's cache holds across them.
+      systemPrompt: headlessSystemPrompt(skill, groups),
+      tools: [...held.values()],
+      abortOnWriteQuarantine: true,
+      shouldTrace: () => !privateSourceContext.getStore(),
+      turnContext: () => today(now()),
+    };
+  };
+
+  /**
+   * The person's answer for a capability in this run: one given for this run
+   * alone, else the workflow's rule, else the global one. No rule, or a rule
+   * of `ask`, is no answer, and the write pauses.
+   */
+  const grant = (run: HeadlessRun, capability: string): PermissionMode | undefined => {
+    const own = runGrants(db, run.rootId)[capability];
+    if (own) return own;
+    const resolved = resolvePermission(db, run.scope, capability);
+    return resolved.scope === "default" ? undefined : resolved.mode;
+  };
+
+  /**
+   * Run one agent run as itself: its log lines carry the workflow run's id, and
+   * every span carries it as `session.id`, so the parent's trace and each
+   * child's read as one session. A run holding private content makes no spans
+   * at all; its row is the only record.
+   */
+  const around = <T>(run: HeadlessRun, surroundings: RunSurroundings, fn: () => Promise<T>): Promise<T> => {
+    const slug = slugOf(db, run.scope);
+    const traced = () =>
+      withLogContext({ component: "workflow", run_id: run.rootId, workflow: slug }, () =>
+        withTraceSession(run.rootId, () =>
+          withSpanKind(
+            "CHAIN",
+            `workflow:${slug}:${run.skill}`,
+            {
+              [SemanticConventions.INPUT_VALUE]: safeJson({ params: run.params, items: run.items }),
+              [SemanticConventions.INPUT_MIME_TYPE]: "application/json",
+              "workflow.run_id": run.rootId,
+              "workflow.role": run.role,
+              "workflow.skill": run.skill,
+              "workflow.key": run.key,
+              ...(run.batchId ? { "workflow.batch_id": run.batchId } : {}),
+            },
+            async (span) => {
+              const { traceId, spanId } = span.spanContext();
+              if (traceId && !/^0+$/.test(traceId)) {
+                db.update(s.agentRuns).set({ traceId, spanId }).where(eq(s.agentRuns.id, run.id)).run();
+                if (run.role === "parent") {
+                  db.update(s.workflowRuns).set({ traceId, spanId }).where(eq(s.workflowRuns.id, run.id)).run();
+                }
+              }
+              if (surroundings.resolved.length) {
+                // What the child was given, beside the reference that named it.
+                await withSpanKind(
+                  "RETRIEVER",
+                  "resolve references",
+                  {
+                    [SemanticConventions.INPUT_VALUE]: safeJson(run.items),
+                    [SemanticConventions.INPUT_MIME_TYPE]: "application/json",
+                    [SemanticConventions.OUTPUT_VALUE]: safeJson(resolvedForTrace(surroundings.resolved)),
+                    [SemanticConventions.OUTPUT_MIME_TYPE]: "application/json",
+                  },
+                  async () => {},
+                );
+              }
+              return fn();
+            },
+          ),
+        ),
+      );
+    return surroundings.private ? privateSourceContext.run(true, traced) : traced();
+  };
+
+  const notify = options.notify ?? (async (question: { id: string; title: string }) => {
+    // A request id that names this asking of the question, so a reopened one is told again.
+    const requestId = `wf-${Bun.hash(`${question.id}:${now().toISOString().slice(0, 13)}`).toString(36)}`.padEnd(8, "0");
+    await sendPush(db, requestId, {
+      title: "Solenoid needs an answer",
+      message: `${question.title}. Open Workflows to allow or deny it; unanswered, it fails in ${Math.round(PAUSE_TIMEOUT_MS / 60_000)} minutes.`,
+    });
+  });
+
+  const queue = new SubagentQueue({
+    harness,
+    store,
+    skills: workflowSkillSource(db),
+    references,
+    lists,
+    scratch,
+    idempotency: new DrizzleIdempotencyStore(db),
+    profileFor,
+    grant,
+    around,
+    // What a person approved is each skill at a revision. A skill edited since
+    // is not queued under that approval, even by a run already going: the
+    // parent is told, and the workflow is run again once it is approved.
+    mayQueue: (parent, skill) => {
+      const approved = db
+        .select({ tree: s.workflows.approvedTree })
+        .from(s.workflows)
+        .where(eq(s.workflows.id, parent.scope))
+        .get()?.tree;
+      return approved?.[skill.name] === (skill.revision ?? 1)
+        ? undefined
+        : `The skill "${skill.name}" has changed since this workflow was approved, so it cannot be queued. Do not retry: finish, and say that the workflow needs approving again before the rest can run.`;
+    },
+    // Chat goes first, and so does anything the model host has been lent to.
+    held: () => inferenceHeld(db, now()) || chatBusy(db, now()),
+    pauseTimeoutMs: PAUSE_TIMEOUT_MS,
+    worker: options.execute ? "solenoid-worker" : "solenoid-server",
+    // The server changes rows and claims nothing: the worker is the one limit on model use.
+    commandOnly: !options.execute,
+    now,
+    logger: createEngineLogger("workflow"),
+    onChange: async (run, previous) => {
+      const before = run.state === "paused" && previous !== "paused" ? new Set(openPermissionQuestions(db, run.rootId).map((q) => q.id)) : undefined;
+      await recordRunChange(db, run, previous);
+      if (!before) return;
+      // Told once per question: the first paused write opens it, the rest only raise its count.
+      for (const question of openPermissionQuestions(db, run.rootId)) {
+        if (before.has(question.id)) continue;
+        notify(question).catch((error: unknown) =>
+          log.warn("Could not send the push for a waiting workflow", {
+            run_id: run.rootId,
+            error: error instanceof Error ? error.message : String(error),
+          }));
+      }
+    },
+  });
+
+  return {
+    queue,
+    store,
+    lists,
+    close: async () => {
+      await queue.stopLoop();
+      await closeHarness();
+    },
+  };
+}

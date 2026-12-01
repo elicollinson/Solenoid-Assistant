@@ -141,6 +141,13 @@ export interface WorkflowCatalogEntry {
    */
   permissions?: readonly { capability: string; mode: "allow" | "ask" | "deny" }[];
   inputs: readonly WorkflowInputField[];
+  /**
+   * The skill a run of this workflow is a run of, once it has moved off the
+   * code in ./registry.ts. Its row is linked to that skill when the built-in
+   * skills are seeded (see ../workflows/v2/link.ts), and from then on a run is
+   * a parent agent queueing subagents rather than a function call.
+   */
+  skill?: string;
 }
 
 /** A field with the nulls filled in, so an entry below reads as its own shape. */
@@ -221,6 +228,7 @@ export const WORKFLOW_CATALOG: readonly WorkflowCatalogEntry[] = [
     rrule: null,
     // Web search is a read (../tools/tavily.ts) and is never gated.
     permissions: [{ capability: "collections.write", mode: "allow" }],
+    skill: "screenshot-ingestion",
     inputs: [
       field("start", "From", {
         kind: "datetime",

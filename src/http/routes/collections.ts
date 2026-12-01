@@ -6,6 +6,7 @@ import { COLLECTIONS } from "../../shared/collections";
 import { assetPath, candidate } from "../../sources/assets";
 import { eq } from "drizzle-orm";
 import { collectionSources } from "../../db/schema";
+import { collectedPhoto } from "../../workflows/v2/references";
 
 export function createCollectionRoutes(resolveDb: () => Db = getDb) {
   return new Elysia({ name: "routes.collections" })
@@ -43,6 +44,15 @@ export function createCollectionRoutes(resolveDb: () => Db = getDb) {
       const row = candidate(source.assetHash, db);
       if (!row || row.status !== "accepted") return new Response("Screenshot unavailable", { status: 404 });
       const file = Bun.file(assetPath(row.hash, row.extension));
+      if (!await file.exists()) return new Response("Screenshot unavailable", { status: 404 });
+      return new Response(file, { headers: { "cache-control": "private, no-store", "x-content-type-options": "nosniff" } });
+    })
+    // A collected screenshot by its Photos uuid: what a workflow's subagent was
+    // given by reference, for the run view. Only screenshots the collector kept.
+    .get("/api/photos/:uuid/image", async ({ params }) => {
+      const photo = collectedPhoto(resolveDb(), params.uuid);
+      if (!photo || !/^\.(png|jpg|webp|heic)$/.test(photo.extension)) return new Response("Screenshot unavailable", { status: 404 });
+      const file = Bun.file(assetPath(photo.hash, photo.extension));
       if (!await file.exists()) return new Response("Screenshot unavailable", { status: 404 });
       return new Response(file, { headers: { "cache-control": "private, no-store", "x-content-type-options": "nosniff" } });
     });

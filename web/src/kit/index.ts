@@ -39,6 +39,7 @@ export {
   EvidenceViewer,
   type EvidenceArticleBody,
   type EvidenceEmailBody,
+  type EvidenceImageBody,
   type EvidenceItem,
   type EvidenceShotBody,
   type EvidenceTurn,

@@ -16,6 +16,7 @@ import { ReminderDetail } from "./ReminderDetail";
 import { RemindersView, type LocalMark } from "./RemindersView";
 import { ThingsIKnowView } from "./ThingsIKnowView";
 import { WorkflowDetail, runGoing, type WorkflowEdits, type WorkflowTrigger } from "./WorkflowDetail";
+import { isRunPermission } from "./settle";
 import { WorkflowsView } from "./WorkflowsView";
 import { useChat } from "./chat";
 import { useVoiceMode } from "./useVoiceMode";
@@ -30,6 +31,8 @@ import {
   useKnowledge,
   useKnowledgeObject,
   answerDeferredWrite as writeDeferred,
+  approveWorkflow,
+  continueWorkflow,
   answerRecommendation as writeAnswer,
   useRecommendation,
   useRecommendations,
@@ -194,7 +197,9 @@ function DesktopHome() {
   const [recommendationsCleared, setRecommendationsCleared] = useState(0);
   const [homeNonce, setHomeNonce] = useState(0);
 
-  const home = useHome("desktop", homeNonce);
+  // On the table's slow timer too: the rail's "Nothing running" otherwise
+  // holds from page load through a whole workflow run.
+  const home = useHome("desktop", homeNonce + useTick(TABLE_TICK_MS));
 
   const invoke = (action: HomeAction, item?: HomeFeedItem) => {
     const effect = action.effect as { view?: string; id?: string; tab?: string } | null;
@@ -214,6 +219,13 @@ function DesktopHome() {
         answerDeferred(action.id, decisionId);
         return;
       }
+    }
+    // An answer to a paused write in a workflow run. It releases subagents on
+    // the server, or fails them, so like a deferred write it waits for the
+    // server rather than settling here.
+    if (decisionId && isRunPermission(action)) {
+      answerDeferred(action.id, decisionId);
+      return;
     }
     if (decisionId) setResolved((current) => new Set(current).add(decisionId));
   };
@@ -648,7 +660,11 @@ function One({
         setOpened(accepted);
         writes.reread();
       })
-      .catch((error: unknown) => setRefused(error instanceof Error ? error.message : String(error)))
+      .catch((error: unknown) => {
+        setRefused(error instanceof Error ? error.message : String(error));
+        // What refused it may have changed since this page last read: show it.
+        writes.reread();
+      })
       .finally(() => setStarting(false));
   };
 
@@ -674,8 +690,15 @@ function One({
     error: writes.error,
     onStop: () => writes.run(() => stopWorkflow(slug)),
     onInstructions: (text) => writes.run(() => saveInstructions(slug, text)),
+    // Either can clear what refused the last Run, so that refusal goes with it.
     onPermission: (capability, mode) => {
+      setRefused(null);
       writes.run(() => saveWorkflowPermission(slug, capability, mode));
+    },
+    onContinue: () => writes.run(() => continueWorkflow(slug)),
+    onApprove: () => {
+      setRefused(null);
+      writes.run(() => approveWorkflow(slug));
     },
   };
 

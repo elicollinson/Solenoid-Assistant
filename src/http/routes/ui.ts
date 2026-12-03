@@ -30,9 +30,13 @@ import {
   NotRunnableError,
   NotRunningError,
   UnknownWorkflowError,
+  continueWorkflow,
   requestWorkflowRun,
-  stopCurrentRun,
+  stopWorkflow,
 } from "../../workflows/runner";
+import { workflowCommands } from "../../workflows/v2/commands";
+import { NotApprovableError, approveWorkflowTree } from "../../workflows/v2/link";
+import { answerRunPermission, readRunPermission } from "../../workflows/v2/runs";
 
 /**
  * The web app's own routes. Everything here answers "what does this screen
@@ -222,7 +226,9 @@ export function createUiRoutes(
         body: t.Optional(t.Object({ args: t.Optional(t.Record(t.String(), t.Unknown())) })),
         detail: { summary: "Start a run of one workflow and answer with the run it opened" },
         response: {
-          202: t.Object({ runId: t.String(), ordinal: t.Number(), label: t.String() }),
+          // `queued` was computed and then dropped by this schema, so the
+          // screen was never told a run was waiting rather than going.
+          202: t.Object({ runId: t.String(), ordinal: t.Number(), label: t.String(), queued: t.Boolean() }),
           400: t.Object({ error: t.String() }),
           404: t.Object({ error: t.String() }),
           409: t.Object({ error: t.String() }),
@@ -232,9 +238,9 @@ export function createUiRoutes(
     )
     .post(
       "/api/workflows/:slug/stop",
-      ({ params, set }) => {
+      async ({ params, set }) => {
         try {
-          return { runId: stopCurrentRun(resolveDb(), params.slug) };
+          return { runId: await stopWorkflow(resolveDb(), params.slug) };
         } catch (error) {
           if (error instanceof UnknownWorkflowError) {
             set.status = 404;
@@ -254,6 +260,66 @@ export function createUiRoutes(
         response: {
           200: t.Object({ runId: t.String() }),
           404: t.Object({ error: t.String() }),
+          409: t.Object({ error: t.String() }),
+          500: t.Object({ error: t.String() }),
+        },
+      },
+    )
+    .post(
+      "/api/workflows/:slug/continue",
+      async ({ params, set }) => {
+        try {
+          return { runId: await continueWorkflow(resolveDb(), params.slug) };
+        } catch (error) {
+          if (error instanceof UnknownWorkflowError) {
+            set.status = 404;
+            return { error: error.message };
+          }
+          if (error instanceof NotRunningError) {
+            set.status = 409;
+            return { error: error.message };
+          }
+          set.status = 500;
+          return { error: error instanceof Error ? error.message : "Could not continue the run" };
+        }
+      },
+      {
+        params: t.Object({ slug: t.String() }),
+        detail: {
+          summary:
+            "Continue this workflow's stopped run: subagents held at a checkpoint are released and the parent gets a fresh budget of steps",
+        },
+        response: {
+          200: t.Object({ runId: t.String() }),
+          404: t.Object({ error: t.String() }),
+          409: t.Object({ error: t.String() }),
+          500: t.Object({ error: t.String() }),
+        },
+      },
+    )
+    .post(
+      "/api/workflows/:slug/approve",
+      ({ params, set }) => {
+        try {
+          const tree = approveWorkflowTree(resolveDb(), params.slug);
+          return { approved: tree.skills.map((skill) => ({ slug: skill.slug, revision: skill.revision })) };
+        } catch (error) {
+          if (error instanceof NotApprovableError) {
+            set.status = 409;
+            return { error: error.message };
+          }
+          set.status = 500;
+          return { error: error instanceof Error ? error.message : "Could not approve it" };
+        }
+      },
+      {
+        params: t.Object({ slug: t.String() }),
+        detail: {
+          summary:
+            "Approve the workflow's skill tree as it stands: every skill at its current revision. Refused while a capability in the tree has no allow or deny.",
+        },
+        response: {
+          200: t.Object({ approved: t.Array(t.Object({ slug: t.String(), revision: t.Number() })) }),
           409: t.Object({ error: t.String() }),
           500: t.Object({ error: t.String() }),
         },
@@ -390,6 +456,27 @@ export function createUiRoutes(
       "/api/workflows/decisions",
       async ({ body, set }) => {
         const db = resolveDb();
+        // One of the three answers to a paused write in a skill-run workflow.
+        // Nothing is run here: the answer is written down and the subagents
+        // waiting on it are released to the worker, or failed.
+        const permission = readRunPermission(db, body.actionId);
+        if (permission) {
+          if (!permission.open) {
+            set.status = 409;
+            return { error: "That has already been answered. Re-read; the workflow says what was chosen." };
+          }
+          if (answering.has(`${permission.runId}:${permission.capability}`)) {
+            set.status = 409;
+            return { error: "That is being answered right now. Re-read in a moment." };
+          }
+          answering.add(`${permission.runId}:${permission.capability}`);
+          try {
+            const answered = await answerRunPermission(await workflowCommands(db), db, body.actionId);
+            return { ran: permission.choice !== "deny", outcome: answered.outcome };
+          } finally {
+            answering.delete(`${permission.runId}:${permission.capability}`);
+          }
+        }
         const call = readDeferredWrite(db, body.actionId);
         if (!call) {
           set.status = 404;

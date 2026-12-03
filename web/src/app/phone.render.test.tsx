@@ -295,7 +295,7 @@ describe("things I know", () => {
 
 describe("workflows", () => {
   const idle: WorkflowTrigger = { pending: false, error: null, started: null, onRun: noop, onClear: noop };
-  const quiet: WorkflowEdits = { busy: false, error: null, onStop: noop, onInstructions: noop, onPermission: noop };
+  const quiet: WorkflowEdits = { busy: false, error: null, onStop: noop, onInstructions: noop, onPermission: noop, onContinue: noop, onApprove: noop };
   const markup = (payload: WorkflowsPayload = workflows) =>
     inFrame(
       <WorkflowsPhone

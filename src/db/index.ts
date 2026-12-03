@@ -39,7 +39,16 @@ export function createDb(path: string = DEFAULT_DB_PATH): Db {
 
 /** Apply every pending migration. Safe to call on every boot. */
 export function runMigrations(db: Db, folder: string = MIGRATIONS_FOLDER): void {
-  migrate(db, { migrationsFolder: folder });
+  try {
+    migrate(db, { migrationsFolder: folder });
+  } catch {
+    // The server and the worker boot together and both migrate. Drizzle reads
+    // which migrations are applied before it takes the write lock, so the
+    // slower one replays what the faster one just committed and fails (its
+    // transaction rolls back). Reading again sees them applied; a migration
+    // that is really broken fails again here.
+    migrate(db, { migrationsFolder: folder });
+  }
 }
 
 /** A migrated database, ready to use. The normal entry point. */

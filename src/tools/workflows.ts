@@ -669,6 +669,10 @@ export function workflowsGroup(
         currentVersionId: null,
         lastRunId: "The run started most recently. A pointer for matching up, not a way to read a run — workflows_read_runs does that.",
         createdAt: "When this row was written, which is when the catalog was first synced rather than when anybody thought of the workflow.",
+        skillId: "The skill a run of this workflow is a run of: its parent skill, which may queue others as subagents. Null for a workflow still run by code rather than by a skill.",
+        params: "Parameters bound to the skill for every run, under any a trigger passes.",
+        approvedTree: "The skills in its tree and the revision of each that a person approved. A skill at another revision means it needs approving again before it runs.",
+        approvedAt: "When the tree was last approved.",
       }),
       related: [
         {

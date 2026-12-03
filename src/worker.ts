@@ -31,10 +31,18 @@ import { initTracing, shutdownTracing } from "./core/tracing";
 initTracing();
 
 import { Cron } from "croner";
+import { eq } from "drizzle-orm";
 import { getDb } from "./db";
+import * as s from "./db/schema";
+import { recordSkippedFiring } from "./workflows/v2/runs";
 import { flushLogs, log, shutdownLogging, withLogContext } from "./core/logger";
 import { installShutdownHandler } from "./core/shutdown";
-import { hasRunInFlight, nextQueuedRun, queueWorkflowRun, startQueuedRun, startWorkflowRun } from "./workflows/runner";
+import { NotRunnableError, hasRunInFlight, isSkillRun, nextQueuedRun, queueWorkflowRun, requestIfSkillRun, startQueuedRun, startWorkflowRun } from "./workflows/runner";
+import { ensureBuiltinSkills } from "./db/skills";
+import { useWorkflowRuntime } from "./workflows/v2/commands";
+import { linkCatalogSkills } from "./workflows/v2/link";
+import { sweepExpiredRuns } from "./workflows/v2/retention";
+import { createWorkflowRuntime, type WorkflowRuntime } from "./workflows/v2/runtime";
 import { inferenceHeld, inferenceStatus } from "./workflows/inferenceHold";
 import {
   noteFiring,
@@ -57,6 +65,49 @@ const stopEmbeddings = startEmbeddingWorker(knowledgeIndex(undefined, () => db),
   state => scheduler.warn(`Knowledge embedding worker: ${state}`));
 let jobs: Cron[] = [];
 let fingerprint = "";
+
+// Workflows whose work is a skill.
+//
+// The skills they are defined by ship with the code, so they are seeded here:
+// additive, never overwriting a row that exists, and a workflow already linked
+// to a skill is left alone. This is the process that runs them, so it is the
+// one that must find them there.
+const seeded = ensureBuiltinSkills(db);
+const linked = linkCatalogSkills(db);
+if (seeded.added || linked.linked.length) {
+  scheduler.info(`Seeded ${seeded.added} built-in skill(s); linked ${linked.linked.length} workflow(s) to their skill`, {
+    linked: linked.linked.join(","),
+  });
+}
+
+// The one place a workflow's agent sessions are opened: two subagents at a
+// time and one parent, whoever asked for the run.
+//
+// Guarded, because everything else this process does (schedules for the
+// workflows still run by code, reminders, the source consumer) must not go
+// down with it: a model route that cannot be built leaves skill-run workflows
+// queued and says so, loudly, rather than restarting the worker in a loop.
+let workflows: WorkflowRuntime | undefined;
+try {
+  workflows = await createWorkflowRuntime(db, { execute: true });
+  useWorkflowRuntime(db, workflows);
+  // Before anything is claimed: what the last process left running is put
+  // back, to carry on from its last checkpoint.
+  const recovered = await workflows.queue.recover();
+  if (recovered.requeued || recovered.failed) {
+    scheduler.warn(
+      `Took back ${recovered.requeued} workflow run(s) left running by the last worker; ` +
+        `${recovered.failed} subagent(s) had made a change and were failed rather than carried on`,
+      recovered,
+    );
+  }
+  workflows.queue.startLoop();
+} catch (error) {
+  workflows = undefined;
+  scheduler.error(
+    `The workflow queue did not start, so skill-run workflows will stay queued: ${error instanceof Error ? error.message : String(error)}`,
+  );
+}
 
 /**
  * Build one croner job from one row.
@@ -89,6 +140,22 @@ function schedule(entry: DueSchedule): Cron {
       // workflow from here, which is what makes `workflow:message-extraction` a
       // useful thing to type into the Logs tab.
       await withLogContext({ component: "task", workflow: entry.slug }, async () => {
+        // A workflow whose work is a skill is queued for the subagent queue
+        // above, which holds for chat and for a lent host on its own. One run
+        // at a time: a firing that finds one still going is refused and noted
+        // on that run.
+        if (isSkillRun(db, entry.slug)) {
+          try {
+            const queued = requestIfSkillRun(db, entry.slug, entry.args, { trigger: "schedule" });
+            noteFiring(db, entry.scheduleId, new Date(), self.nextRun());
+            scheduler.info(`[${entry.slug}] queued run ${queued?.ordinal}`, { workflow: entry.slug, run_id: queued?.runId });
+          } catch (error) {
+            if (!(error instanceof NotRunnableError)) throw error;
+            skippedFiring(entry.slug);
+            scheduler.warn(`[${entry.slug}] firing skipped: ${error.message}`, { workflow: entry.slug });
+          }
+          return;
+        }
         // The inference host is lent out (see inferenceHold.ts). The firing is
         // kept, not skipped: it waits in the queue and runs when the hold lifts.
         if (inferenceHeld(db)) {
@@ -122,6 +189,12 @@ function schedule(entry: DueSchedule): Cron {
       });
     },
   );
+}
+
+/** Note a skipped firing on the run that was in its way, so the skip is on the record. */
+function skippedFiring(slug: string): void {
+  const [workflow] = db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
+  if (workflow) recordSkippedFiring(db, workflow);
 }
 
 /** Tear down what is running and build what the database now says. */
@@ -184,6 +257,9 @@ const poll = setInterval(() => {
 }, RELOAD_MS);
 
 installShutdownHandler(async () => {
+  // First: turns in flight save where they got to, and the next worker carries them on.
+  await workflows?.close();
+  clearInterval(retentionTimer);
   await stopEmbeddings();
   clearInterval(poll);
   clearInterval(drainTimer);
@@ -232,6 +308,20 @@ const drainTimer = setInterval(() => {
     scheduler.error(`could not drain the run queue: ${error instanceof Error ? error.message : String(error)}`));
 }, DRAIN_MS);
 drainTimer.unref();
+
+// What finished workflow runs left behind expires thirty days after they came
+// to rest (./workflows/v2/retention.ts). Once at start and then daily.
+function sweep(): void {
+  try {
+    const cleared = sweepExpiredRuns(db);
+    if (cleared) scheduler.info(`Cleared what ${cleared} finished workflow run(s) left behind`, { cleared });
+  } catch (error) {
+    scheduler.warn(`could not clear expired workflow runs: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+sweep();
+const retentionTimer = setInterval(sweep, 24 * 3600_000);
+retentionTimer.unref();
 
 // Source classification is independent of user workflow schedules.
 let sourceBusy = false;

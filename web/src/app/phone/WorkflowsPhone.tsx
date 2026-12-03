@@ -30,6 +30,7 @@ import {
 } from "../WorkflowDetail";
 import { WorkflowPermissions } from "../WorkflowPermissions";
 import { WorkflowRunForm } from "../WorkflowRunForm";
+import { WorkflowSkillTree } from "../WorkflowSkillTree";
 import { PhoneBody, PhoneRestraint, PhoneTitle } from "./chrome";
 
 export type { WorkflowEdits, WorkflowTrigger };
@@ -457,7 +458,29 @@ function Summary({
         <p style={{ ...PROSE, font: "var(--text-phone-lede)" }}>{loaded.summary}</p>
       ) : null}
 
-      {loaded?.progress && going ? <Meter value={loaded.progress.value} total={loaded.progress.total} /> : null}
+      {loaded?.progress && (going || loaded.subagents) ? <Meter value={loaded.progress.value} total={loaded.progress.total} /> : null}
+
+      {/* The same counts line the desktop draws under its meter, and how many of them are waiting on an answer. */}
+      {loaded?.subagents ? (
+        <div style={{ display: "flex", alignItems: "center", gap: "var(--sp-3)", flexWrap: "wrap" }}>
+          <span style={{ font: "var(--text-mono)", color: "var(--text-3)" }}>{loaded.subagents.line}</span>
+          {loaded.subagents.waiting ? <Badge tone="attention">{`${loaded.subagents.waiting} waiting`}</Badge> : null}
+        </div>
+      ) : null}
+
+      {loaded?.stopped ? (
+        <div style={ALERT}>
+          <span style={{ font: "var(--text-title)", color: "var(--text-1)" }}>This run stopped: {loaded.stopped}.</span>
+          <span style={PROSE}>Its subagents are held where they were. Continue carries on from there.</span>
+          <Button variant="affirm" size="touch" disabled={edits.busy} onClick={edits.onContinue}>
+            Continue
+          </Button>
+        </div>
+      ) : null}
+
+      {loaded?.skill && loaded.skill.blockers.length ? (
+        <WorkflowSkillTree touch tree={loaded.skill} busy={edits.busy} onApprove={edits.onApprove} />
+      ) : null}
 
       {going ? (
         <p style={{ margin: 0, font: "var(--text-phone-note)", color: "var(--text-3)", textWrap: "pretty" }}>

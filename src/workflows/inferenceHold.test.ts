@@ -11,7 +11,7 @@ import { z } from "zod";
 import { createDb, runMigrations, type Db } from "../db";
 import * as s from "../db/schema";
 import { createInferenceRoutes } from "../http/routes/inference";
-import { holdInference, inferenceHeld, inferenceStatus, releaseInference, type InferenceHoldStatus } from "./inferenceHold";
+import { chatBusy, holdForChat, holdInference, inferenceHeld, inferenceStatus, releaseForChat, releaseInference, type InferenceHoldStatus } from "./inferenceHold";
 import { applyRunGuidance } from "../core/runGuidance";
 import type { RunnableWorkflow } from "./registry";
 import { cancelWorkflowRun, nextQueuedRun, queueWorkflowRun, requestWorkflowRun, startQueuedRun } from "./runner";
@@ -79,6 +79,30 @@ describe("holds", () => {
 
   test("refuse a holder name that could not be released safely", () => {
     expect(() => holdInference(db, { holder: "evals; drop" })).toThrow();
+  });
+});
+
+describe("a chat turn's own hold", () => {
+  test("is seen by the workflow queue and not by anything that queues a run a person asked for", () => {
+    const now = new Date("2026-11-30T12:00:00Z");
+    holdForChat(db, "conversation-1", now);
+    expect(chatBusy(db, now)).toBe(true);
+    // Not a hold in the other sense: a run asked for from chat still starts, and an eval script's status is unchanged.
+    expect(inferenceHeld(db, now)).toBe(false);
+    expect(inferenceStatus(db, now).holds).toEqual([]);
+
+    holdForChat(db, "conversation-2", now);
+    releaseForChat(db, "conversation-1", now);
+    expect(chatBusy(db, now)).toBe(true);
+    releaseForChat(db, "conversation-2", now);
+    expect(chatBusy(db, now)).toBe(false);
+  });
+
+  test("runs out on its own, so a server that died mid-turn does not hold the queue for long", () => {
+    const now = new Date("2026-11-30T12:00:00Z");
+    holdForChat(db, "conversation-1", now);
+    expect(chatBusy(db, new Date(now.getTime() + 9 * 60_000))).toBe(true);
+    expect(chatBusy(db, new Date(now.getTime() + 11 * 60_000))).toBe(false);
   });
 });
 

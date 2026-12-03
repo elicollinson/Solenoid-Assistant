@@ -17,10 +17,12 @@
 //
 // Nothing else changes: the tools themselves stay ordinary `defineTool` calls
 // and keep working if handed to an agent directly.
+import type { ListStore } from "@elicollinson/solenoid-engine";
 import { readOnly, type ToolGroup } from "../core/toolGroups";
 import type { Db } from "../db";
 import { activityGroup } from "./activity";
 import { calendarGroup } from "./calendar";
+import { collectionsGroup } from "./collections";
 import { contactsGroup } from "./contacts";
 import { imessageGroup, type ReadWindow } from "./imessage";
 import { knowledgeGroup } from "./knowledge";
@@ -65,6 +67,14 @@ export interface ToolGroupContext {
   };
   /** The window the iMessage group may read. Absent means its own default. */
   imessage?: ReadWindow;
+  /**
+   * Where a fetch tool keeps the list it answers with. Present in a workflow
+   * run, which is the only place a list can be handed on; absent in chat, so
+   * the fetch tools are not there either.
+   */
+  lists?: ListStore;
+  /** The workflow run the group is built for, so what it makes expires with that run. */
+  runId?: string;
 }
 
 export interface ToolGroupOptions {
@@ -117,6 +127,8 @@ export const TOOL_GROUP_CATALOG: Readonly<Record<string, ToolGroupFactory>> = {
   imessage: imessageGroup,
   photos: photosGroup,
   contacts: contactsGroup,
+  // What has been saved out of screenshots, and the write that saves another.
+  collections: collectionsGroup,
   // The public web. Two reads and no write: a search changes nothing.
   tavily: tavilyGroup,
   pushover: pushoverGroup,

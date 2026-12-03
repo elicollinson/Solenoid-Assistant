@@ -2,6 +2,7 @@
 // Apply every pending migration to the database named by DATABASE_URL.
 import { DEFAULT_DB_PATH, createDb, runMigrations } from "../src/db";
 import { ensureBuiltinSkills } from "../src/db/skills";
+import { linkCatalogSkills } from "../src/workflows/v2/link";
 import { configureLogging, flushLogs, log, shutdownLogging } from "../src/core/logger";
 
 // A one-shot compose service is still a service, and the run that failed to
@@ -14,6 +15,9 @@ const db = createDb(path);
 
 runMigrations(db);
 const seededSkills = ensureBuiltinSkills(db);
+// A catalogued workflow whose work is a skill is pointed at it, where its row
+// exists. Additive: one already linked is left alone.
+linkCatalogSkills(db);
 
 const tables = db.$client
   .query<{ n: number }, []>(

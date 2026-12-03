@@ -13,7 +13,8 @@ import {
   type FieldDoc,
   type ToolGroup,
 } from "../core/toolGroups";
-import type { Agent } from "@elicollinson/solenoid-engine";
+import type { Agent, ListStore } from "@elicollinson/solenoid-engine";
+import { collectionSourceExists } from "../db/mutations/collections";
 import type { Db } from "../db";
 import * as s from "../db/schema";
 import { describeTable } from "../db/schemaDoc";
@@ -1088,6 +1089,74 @@ door — the ingestion workflow owns all three.
  * is itself — but the filtering still belongs to `readOnly` in
  * ../core/toolGroups.ts rather than to anything here.
  */
+/** Screenshots named in a fetch's answer, so a reader can see what the list holds without its content. */
+const FETCH_SAMPLE = 3;
+
+/**
+ * Fetch a window of screenshots as a LIST REFERENCE.
+ *
+ * The fan-out half of a workflow: the parent asks for the window and is
+ * handed a list it can queue subagents over. It gets the count and a small
+ * sample of names, never an image and never the ids to copy. Each item's key
+ * is the Photos uuid, and its version the hash of the image, so a screenshot
+ * replaced after the fetch is caught when its subagent starts.
+ */
+function createFetchScreenshotsTool(db: Db, lists: ListStore, runId: string | undefined): AgentTool {
+  return defineTool({
+    name: "photos_fetch_screenshots",
+    kind: "read",
+    description:
+      "Fetch the screenshots captured in a time window as a list reference, oldest first, to hand to subagents_queue. Answers with the list, how many screenshots are in the window, how many were left out because they are already in Collections, and the names of the first few. It never returns an image: each subagent is given its own screenshot. Leave both times out for the last 24 hours.",
+    schema: z.strictObject({
+      start: z.string().optional().describe("Start of the window as an ISO 8601 date-time. Defaults to 24 hours before the end."),
+      end: z.string().optional().describe("End of the window as an ISO 8601 date-time. Defaults to now."),
+      skipCollected: z
+        .boolean()
+        .default(true)
+        .describe("Leave out screenshots already saved to Collections. True unless you mean to go over them again."),
+    }),
+    execute: async ({ start, end, skipCollected }) => {
+      const windowEnd = end ? new Date(end) : new Date();
+      const windowStart = start ? new Date(start) : new Date(windowEnd.getTime() - 24 * 3600_000);
+      if (Number.isNaN(windowEnd.getTime()) || Number.isNaN(windowStart.getTime())) {
+        throw new Error("start and end must be ISO 8601 date-times, such as 2026-11-30T09:00:00-05:00");
+      }
+      if (windowStart > windowEnd) throw new Error("start is after end");
+      // Read through the handle this group was bound to, not the process-wide one.
+      const photos = (await queryScreenshots({ fromDate: windowStart.toISOString(), toDate: windowEnd.toISOString() }, db))
+        .sort((a, b) => a.date.localeCompare(b.date) || a.uuid.localeCompare(b.uuid));
+      // Receipts from before Collections existed count as already done, as they do for the code workflow.
+      const processed = new Set(
+        skipCollected
+          ? (db.$client.query("SELECT id FROM source_processed").all() as { id: string }[]).map((row) => row.id)
+          : [],
+      );
+      const fresh = skipCollected
+        ? photos.filter((photo) => !collectionSourceExists(db, photo.uuid) && !processed.has(photo.uuid))
+        : photos;
+      const hashes = new Map(sourceRecords("photos", db).map((row) => [row.id, String(row.payload?.hash ?? "")]));
+      const list = await lists.create({
+        items: fresh.map((photo) => ({
+          key: photo.uuid,
+          ref: { kind: "photo", id: photo.uuid, ...(hashes.get(photo.uuid) ? { version: hashes.get(photo.uuid) } : {}) },
+        })),
+        ...(runId ? { rootId: runId } : {}),
+      });
+      return {
+        list,
+        window: { start: windowStart.toISOString(), end: windowEnd.toISOString() },
+        inWindow: photos.length,
+        alreadyInCollections: photos.length - fresh.length,
+        sample: fresh.slice(0, FETCH_SAMPLE).map((photo) => ({
+          key: photo.uuid,
+          filename: photo.original_filename || photo.filename,
+          captured: photo.date,
+        })),
+      };
+    },
+  });
+}
+
 export function photosGroup(context: ToolGroupContext): ToolGroup {
   return defineToolGroup({
     name: "photos",
@@ -1109,6 +1178,11 @@ export function photosGroup(context: ToolGroupContext): ToolGroup {
         { label: "The regions that analysis marked, in reading order", fields: REGIONS },
       ],
     },
-    tools: [getRecentScreenshotsTool, createPhotosReadTool(context.db)],
+    tools: [
+      getRecentScreenshotsTool,
+      createPhotosReadTool(context.db),
+      // Only where there is somewhere to keep a list: a workflow run.
+      ...(context.lists ? [createFetchScreenshotsTool(context.db, context.lists, context.runId)] : []),
+    ],
   });
 }

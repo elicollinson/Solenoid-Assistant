@@ -3,8 +3,13 @@
 // Stored inside the app's own SQLite database as STRICT tables so chat session
 // recovery, voice/text unification, and relational approvals share a single
 // ACID database with foreign-key cascading on session delete.
-import type { Message } from "@ag-ui/core";
-import type { ChatMessage, PendingCheckpointState } from "@elicollinson/solenoid-engine";
+//
+// A checkpoint row is a record of how the session's two lists changed since
+// the row before it ("keep the first N, then add these"), not a copy of them.
+// A session is read by folding its rows in `seq` order: see ../chatCheckpoints.ts.
+// A workflow's parent and child sessions are kept here too, a child under its
+// parent's id.
+import type { ListDelta, PendingCheckpointState } from "@elicollinson/solenoid-engine";
 import { check, index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { inList, json } from "./_shared";
 
@@ -52,8 +57,10 @@ export const chatCheckpoints = sqliteTable("chat_checkpoints", {
   deviceName: text().notNull(),
   committed: integer({ mode: "boolean" }).notNull().default(false),
   turnStartSeq: integer().notNull(),
-  transcript: json<ChatMessage[]>().notNull(),
-  thread: json<Message[]>().notNull(),
+  /** How the model's transcript changed: `{ keep, add }`. */
+  transcript: json<ListDelta>().notNull(),
+  /** How the AG-UI thread changed: `{ keep, add }`. */
+  thread: json<ListDelta>().notNull(),
   pending: json<PendingCheckpointState | Record<string, unknown>>(),
   createdAt: text().notNull(),
 }, (t) => [

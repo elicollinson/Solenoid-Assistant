@@ -21,6 +21,7 @@ import { createDb, runMigrations, type Db } from "./index";
 import { startConversation } from "./mutations/chat";
 import {
   DrizzleSkillStore,
+  InvalidSkillError,
   InvalidSkillSlugError,
   NoSuchSkillError,
   SkillAlreadyExistsError,
@@ -30,6 +31,7 @@ import {
   getSkillBySlug,
   listSkills,
   updateSkill,
+  workflowSkillSource,
 } from "./skills";
 import { createChatRoutes } from "../http/routes/chat";
 import type { ChatEvent } from "../shared/chat";
@@ -117,13 +119,15 @@ afterEach(() => {
 });
 
 describe("SQLite skills store and built-in seeding", () => {
-  test("ensureBuiltinSkills seeds intro and create-skill once without overwriting user edits", () => {
+  test("ensureBuiltinSkills seeds the built-ins once without overwriting user edits", () => {
     const first = ensureBuiltinSkills(db);
-    expect(first.added).toBe(2);
+    expect(first.added).toBe(4);
 
     const listed = listSkills(db);
-    expect(listed.map((s) => s.slug)).toEqual(["create-skill", "intro"]);
-    expect(listed.every((s) => s.source === "builtin" && s.enabled && s.slashCommand)).toBe(true);
+    expect(listed.map((s) => s.slug)).toEqual(["create-skill", "ingest-screenshot", "intro", "screenshot-ingestion"]);
+    expect(listed.every((s) => s.source === "builtin" && s.enabled)).toBe(true);
+    // The two chat can open are slash commands; the two a workflow runs are not.
+    expect(listed.filter((s) => s.slashCommand).map((s) => s.slug)).toEqual(["create-skill", "intro"]);
     expect(getSkillBySlug(db, "create-skill")?.toolGroups).toEqual(["skills"]);
     expect(getSkillBySlug(db, "intro")?.toolGroups).toEqual(["workflows", "skills"]);
 
@@ -133,6 +137,56 @@ describe("SQLite skills store and built-in seeding", () => {
     expect(second.added).toBe(0);
     expect(getSkillBySlug(db, "intro")?.title).toBe("My custom intro");
     expect(getSkillBySlug(db, "intro")?.description).toBe("Custom intro description.");
+  });
+
+  test("a skill only a workflow can run is seeded with its declaration and is not offered to chat", () => {
+    ensureBuiltinSkills(db);
+    const child = getSkillBySlug(db, "ingest-screenshot")!;
+    expect(child.capabilities).toEqual(["collections.write"]);
+    expect(child.inputs).toEqual([{ name: "screenshot", label: "Screenshot", kind: "ref", accepts: ["image"], required: true }]);
+    expect(child.output?.[0]).toMatchObject({ name: "outcome", kind: "enum", values: ["saved", "rejected"] });
+    expect(child.revision).toBe(1);
+    expect(getSkillBySlug(db, "screenshot-ingestion")!.subagentSkills).toEqual(["ingest-screenshot"]);
+
+    // It takes content by reference, or queues subagents: chat has neither.
+    const chat = new DrizzleSkillStore(db);
+    expect(chat.list().map((s) => s.slug)).toEqual(["create-skill", "intro"]);
+    expect(chat.get("ingest-screenshot")).toBeUndefined();
+    expect(chat.listSlashCommands().map((s) => s.name)).toEqual(["create-skill", "intro"]);
+    // The workflow runtime sees them, switched off or not.
+    updateSkill(db, "ingest-screenshot", { enabled: false });
+    expect(workflowSkillSource(db).get("ingest-screenshot")?.enabled).toBe(false);
+  });
+
+  test("an edit to what a skill is or does bumps its revision; switching it off does not", () => {
+    ensureBuiltinSkills(db);
+    expect(updateSkill(db, "intro", { enabled: false }).revision).toBe(1);
+    expect(updateSkill(db, "intro", { slashCommand: false }).revision).toBe(1);
+    expect(updateSkill(db, "intro", { instructions: "Say hello, briefly." }).revision).toBe(2);
+    // Saving the same thing again is not an edit.
+    expect(updateSkill(db, "intro", { instructions: "Say hello, briefly." }).revision).toBe(2);
+    expect(updateSkill(db, "intro", { capabilities: ["reminders.write"] }).revision).toBe(3);
+    expect(updateSkill(db, "intro", { maxSteps: 10 }).revision).toBe(4);
+  });
+
+  test("a declaration that is not sound never reaches a row", () => {
+    ensureBuiltinSkills(db);
+    expect(() => updateSkill(db, "intro", { capabilities: ["reminders"] })).toThrow(InvalidSkillError);
+    expect(() => updateSkill(db, "intro", { maxSteps: 0 })).toThrow(/maxSteps/);
+    expect(() =>
+      createSkill(db, {
+        slug: "two-refs",
+        title: "Two refs",
+        description: "Takes content through two fields, which a skill may not.",
+        instructions: "Do something with both.",
+        inputs: [
+          { name: "a", label: "A", kind: "ref", accepts: ["text"] },
+          { name: "b", label: "B", kind: "ref", accepts: ["image"] },
+        ],
+      }),
+    ).toThrow(/at most one input/);
+    expect(getSkillBySlug(db, "two-refs")).toBeUndefined();
+    expect(getSkillBySlug(db, "intro")?.capabilities).toEqual([]);
   });
 
   test("CRUD mutations validate slugs, guard built-ins from deletion, and update live DrizzleSkillStore", () => {
@@ -221,7 +275,7 @@ describe("skills tool group & GET /api/chat/skills route", () => {
     const initialList = (await listTool.execute({}, toolCtx)) as {
       skills: Array<{ slug: string }>;
     };
-    expect(initialList.skills.map((s) => s.slug)).toEqual(["create-skill", "intro"]);
+    expect(initialList.skills.map((s) => s.slug)).toEqual(["create-skill", "ingest-screenshot", "intro", "screenshot-ingestion"]);
 
     const created = (await createTool.execute(
       {

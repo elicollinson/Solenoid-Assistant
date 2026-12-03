@@ -14,6 +14,8 @@ import { useEffect, useReducer, useRef, useState } from "react";
 import { usePrefersDusk } from "../frame";
 import {
   answerDeferredWrite as writeDeferred,
+  approveWorkflow,
+  continueWorkflow,
   answerRecommendation as writeAnswer,
   pauseWorkflow,
   runWorkflow,
@@ -36,7 +38,7 @@ import {
   type HomeFeedItem,
   type HomePayload,
 } from "../api";
-import { isDeferredWrite, pendingDecisionFor, withoutResolved } from "../settle";
+import { isDeferredWrite, isRunPermission, pendingDecisionFor, withoutResolved } from "../settle";
 import type { LocalStance } from "../RecommendationsView";
 import type { LocalMark } from "../RemindersView";
 import { ActivityPhone } from "./ActivityPhone";
@@ -367,7 +369,7 @@ function Activity({
     }
     const shell = home.status === "ready" ? home.data : null;
     const decisionId = action.decisionId ?? pendingDecisionFor(shell, action.id, item);
-    if (decisionId && (action.effectKind === "tool_call" || isDeferredWrite(shell, action.id, item))) {
+    if (decisionId && (action.effectKind === "tool_call" || isDeferredWrite(shell, action.id, item) || isRunPermission(action))) {
       onDeferred(action.id, decisionId);
       return;
     }
@@ -662,6 +664,12 @@ function Workflows({
     onPermission: (capability, mode) => {
       if (openSlug) write(() => saveWorkflowPermission(openSlug, capability, mode));
     },
+    onContinue: () => {
+      if (openSlug) write(() => continueWorkflow(openSlug));
+    },
+    onApprove: () => {
+      if (openSlug) write(() => approveWorkflow(openSlug));
+    },
   };
 
   // A gate's button closes the gate as well as doing whatever it says, so the
@@ -677,6 +685,12 @@ function Workflows({
     const decisionId = action.decisionId ?? gate?.id ?? null;
     const deferred = Boolean(gate?.actions.some((a) => a.effectKind === "tool_call"));
     if (decisionId && deferred && (action.effectKind === "tool_call" || action.effectKind === "resolve")) {
+      onDeferred(action.id, decisionId);
+      return;
+    }
+    // An answer to a paused write in a workflow run: the server releases the
+    // subagents waiting on it, so it waits for the server too.
+    if (decisionId && isRunPermission(action)) {
       onDeferred(action.id, decisionId);
       return;
     }

@@ -1,0 +1,257 @@
+// A skill-run workflow through the same routes the Workflows screen uses.
+//
+// The routes speak for the server, which gives commands; the test's runtime
+// stands in for the worker, which does the work. What these guard: Run queues
+// rather than runs; the three answers to a paused write reach the subagents
+// waiting on it; a run can be killed and a stopped one continued; and the
+// detail the screen draws says where the subagents stand.
+import { afterEach, describe, expect, test } from "bun:test";
+import { Elysia } from "elysia";
+import { and, eq, isNull } from "drizzle-orm";
+import * as s from "../../db/schema";
+import { updateSkill } from "../../db/skills";
+import { createUiRoutes } from "../../http/routes/ui";
+import type { WorkflowDetailPayload } from "../../shared/workflows";
+import { NOW, call, childScript, parentScript, say, testWorld, type TestWorld } from "./testing";
+import { requestSkillRun } from "./runs";
+
+let w: TestWorld;
+let app: Elysia;
+afterEach(async () => {
+  await w?.close();
+});
+
+async function world(): Promise<void> {
+  w = await testWorld();
+  w.model.scripts.set("screenshot-ingestion", parentScript);
+  w.model.scripts.set("ingest-screenshot", childScript);
+  app = new Elysia().use(createUiRoutes(() => w.db)) as unknown as Elysia;
+}
+
+const post = (path: string, body?: unknown) =>
+  app.handle(new Request(`http://localhost${path}`, {
+    method: "POST",
+    ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+  }));
+const detail = async (): Promise<WorkflowDetailPayload> =>
+  (await app.handle(new Request("http://localhost/api/workflows/screenshot-ingestion"))).json() as Promise<WorkflowDetailPayload>;
+/** A refusal or an answer, read as the two fields these tests look at. */
+const read = async (response: Response) => (await response.json()) as { error: string; outcome: string };
+const WINDOW = { start: new Date(NOW.getTime() - 24 * 3600_000).toISOString(), end: NOW.toISOString() };
+const revoke = () =>
+  w.db.update(s.workflowPermissions).set({ retiredAt: NOW })
+    .where(and(eq(s.workflowPermissions.capability, "collections.write"), isNull(s.workflowPermissions.retiredAt))).run();
+
+/** A run admitted under the rule, which is then revoked before the worker starts it. */
+function admittedThenRevoked(): string {
+  const { runId } = requestSkillRun(w.db, w.workflow, WINDOW, { now: NOW });
+  revoke();
+  return runId;
+}
+
+describe("Run", () => {
+  test("queues the run for the worker and answers at once", async () => {
+    await world();
+    w.addScreenshot("shot-1");
+    const response = await post("/api/workflows/screenshot-ingestion/run", { args: WINDOW });
+    expect(response.status).toBe(202);
+    expect(await response.json()).toMatchObject({ ordinal: 1, label: "Run 1", queued: true });
+    expect((await detail()).executions[0]).toMatchObject({ badge: "queued" });
+
+    await w.runtime.queue.idle();
+    const after = await detail();
+    expect(after.executions[0]).toMatchObject({ badge: "done" });
+    expect(after.subagents).toEqual({ line: "done 1", waiting: 0 });
+    expect(after.changed).toEqual(["ingest-screenshot: done 1.", "ingest-screenshot outcome: saved 1."]);
+  });
+
+  test("says why when the workflow cannot run", async () => {
+    await world();
+    const first = await post("/api/workflows/screenshot-ingestion/run", { args: {} });
+    expect(first.status).toBe(202);
+    const second = await post("/api/workflows/screenshot-ingestion/run", { args: {} });
+    expect(second.status).toBe(409);
+    expect((await read(second)).error).toContain("Run 1 is still going");
+
+    const bad = await post("/api/workflows/screenshot-ingestion/run", { args: { hoursBack: 4 } });
+    expect(bad.status).toBe(409);
+  });
+
+  test("refuses an argument the skill does not take with a 400", async () => {
+    await world();
+    const response = await post("/api/workflows/screenshot-ingestion/run", { args: { hoursBack: 4 } });
+    expect(response.status).toBe(400);
+    expect((await read(response)).error).toContain("takes no parameter called hoursBack");
+  });
+});
+
+describe("the run view's payload", () => {
+  test("draws the parent, its batch and its subagents folded by how they ended", async () => {
+    await world();
+    w.addScreenshot("shot-1", 3);
+    w.addScreenshot("shot-2", 2);
+    w.addScreenshot("shot-3", 1);
+    w.model.scripts.set("ingest-screenshot", (turn) =>
+      /uuid: shot-3/.test(turn.opening.content) ? call("submit_result", { outcome: "rejected", reason: "a settings screen" }) : childScript(turn));
+    await post("/api/workflows/screenshot-ingestion/run", { args: WINDOW });
+    await w.runtime.queue.idle();
+
+    const run = (await detail()).executions[0]!;
+    const [root] = run.detail!.trace;
+    expect(root).toMatchObject({ name: "screenshot-ingestion", detail: "done", state: "ok" });
+    const [batch] = root!.children;
+    expect(batch).toMatchObject({ name: "batch 1 · ingest-screenshot", detail: "done 3", state: "ok" });
+    expect(batch!.children.map((node) => [node.name, node.detail])).toEqual([
+      ["2 × ingest-screenshot", "saved"],
+      ["shot-3", "rejected"],
+    ]);
+    expect(run.detail!.output).toBe("Went through the window. Everything that could be saved was.");
+    expect(run.detail!.references.map((r) => [r.kind, r.ref, r.state, r.image])).toEqual([
+      ["photo", "shot-1", "saved", "/api/photos/shot-1/image"],
+      ["photo", "shot-2", "saved", "/api/photos/shot-2/image"],
+      ["photo", "shot-3", "rejected", "/api/photos/shot-3/image"],
+    ]);
+    expect(run.detail!.references[0]!.hash).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  test("serves the image a reference names, and nothing for one it does not hold", async () => {
+    await world();
+    w.addScreenshot("shot-1");
+    const image = await app.handle(new Request("http://localhost/api/photos/shot-1/image"));
+    expect(image.status).toBe(200);
+    expect((await image.arrayBuffer()).byteLength).toBeGreaterThan(60);
+    expect((await app.handle(new Request("http://localhost/api/photos/nope/image"))).status).toBe(404);
+  });
+
+  test("shows the skill tree, and what stands between it and a run", async () => {
+    await world();
+    const approved = (await detail()).skill!;
+    expect(approved.blockers).toEqual([]);
+    expect(approved.skills.map((skill) => [skill.slug, skill.role, skill.toolGroups, skill.changed])).toEqual([
+      ["screenshot-ingestion", "parent", ["photos"], false],
+      ["ingest-screenshot", "subagent", ["tavily", "collections"], false],
+    ]);
+    expect(approved.skills[1]!.capabilities).toEqual([
+      { capability: "collections.write", label: "Collections", mode: "allow", answered: true },
+    ]);
+
+    updateSkill(w.db, "ingest-screenshot", { instructions: "Look twice, then save it." });
+    const edited = (await detail()).skill!;
+    expect(edited.skills[1]!.changed).toBe(true);
+    expect(edited.approvable).toBe(true);
+    expect(edited.blockers).toEqual(["the skill ingest-screenshot has changed since it was approved"]);
+
+    revoke();
+    const unanswered = (await detail()).skill!;
+    expect(unanswered.approvable).toBe(false);
+    expect(unanswered.skills[1]!.capabilities[0]).toMatchObject({ answered: false });
+  });
+});
+
+describe("approving", () => {
+  test("is refused while a write is unanswered, and clears the edit once each has an answer", async () => {
+    await world();
+    updateSkill(w.db, "ingest-screenshot", { instructions: "Look twice, then save it." });
+    revoke();
+    const refused = await post("/api/workflows/screenshot-ingestion/approve");
+    expect(refused.status).toBe(409);
+    expect((await read(refused)).error).toContain("has no allow or deny yet");
+
+    const allowed = await app.handle(new Request("http://localhost/api/workflows/screenshot-ingestion/permissions", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ capability: "collections.write", mode: "allow" }),
+    }));
+    expect(allowed.status).toBe(200);
+    const approved = await post("/api/workflows/screenshot-ingestion/approve");
+    expect(approved.status).toBe(200);
+    expect(await approved.json()).toEqual({
+      approved: [
+        { slug: "screenshot-ingestion", revision: 1 },
+        { slug: "ingest-screenshot", revision: 2 },
+      ],
+    });
+    expect((await detail()).skill!.blockers).toEqual([]);
+  });
+});
+
+describe("a paused write, answered from the screen", () => {
+  test("the gate's first button releases every subagent waiting on it", async () => {
+    await world();
+    w.addScreenshot("shot-1");
+    w.addScreenshot("shot-2");
+    admittedThenRevoked();
+    await w.runtime.queue.idle();
+
+    const waiting = await detail();
+    expect(waiting.badge).toBe("needs you");
+    expect(waiting.subagents).toEqual({ line: "paused 2", waiting: 2 });
+    expect(waiting.progress).toEqual({ value: 0, total: 2 });
+    const [allow] = waiting.gate!.actions;
+    expect(allow).toMatchObject({ label: "Allow for this run", effectKind: "set_policy" });
+
+    const answered = await post("/api/workflows/decisions", { actionId: allow!.id });
+    expect(answered.status).toBe(200);
+    expect((await read(answered)).outcome).toContain("2 waiting subagents carry on");
+    // Pressed again, in another tab: it was already answered.
+    expect((await post("/api/workflows/decisions", { actionId: allow!.id })).status).toBe(409);
+
+    await w.runtime.queue.idle();
+    const after = await detail();
+    expect(after.badge).toBe("done");
+    expect(after.gate).toBeNull();
+    expect(after.subagents).toEqual({ line: "done 2", waiting: 0 });
+  });
+
+  test("the third button fails them, and nothing is saved", async () => {
+    await world();
+    w.addScreenshot("shot-1");
+    admittedThenRevoked();
+    await w.runtime.queue.idle();
+    const deny = (await detail()).gate!.actions[2]!;
+    const answered = await post("/api/workflows/decisions", { actionId: deny.id });
+    expect((await answered.json())).toMatchObject({ ran: false });
+    await w.runtime.queue.idle();
+    const run = (await detail()).executions[0]!;
+    expect(run.detail!.trace[0]!.children[0]!.children[0]).toMatchObject({ name: "shot-1", detail: "failed", note: "not approved", state: "failed" });
+    expect(w.db.select().from(s.collectionSources).all()).toEqual([]);
+  });
+});
+
+describe("killing and continuing", () => {
+  test("Kill run cancels a run that is waiting on an answer", async () => {
+    await world();
+    w.addScreenshot("shot-1");
+    const runId = admittedThenRevoked();
+    await w.runtime.queue.idle();
+    const stopped = await post("/api/workflows/screenshot-ingestion/stop");
+    expect(await stopped.json()).toEqual({ runId });
+    await w.runtime.queue.idle();
+    const after = await detail();
+    expect(after.badge).toBe("stopped");
+    expect(after.gate).toBeNull();
+    expect((await post("/api/workflows/screenshot-ingestion/stop")).status).toBe(409);
+  });
+
+  test("a stopped run says why, and Continue carries it on", async () => {
+    await world();
+    updateSkill(w.db, "screenshot-ingestion", { maxSteps: 2 });
+    await post("/api/workflows/screenshot-ingestion/approve");
+    w.model.scripts.set("screenshot-ingestion", (turn) => {
+      if (turn.said.startsWith("This run was stopped")) return say("Carried on and finished.");
+      return turn.messages.at(-1)!.content.startsWith("This is your last turn") ? say("Out of steps.") : call("photos_fetch_screenshots", {});
+    });
+    await post("/api/workflows/screenshot-ingestion/run", { args: WINDOW });
+    await w.runtime.queue.idle();
+    expect((await detail()).stopped).toBe("it ran out of steps before finishing");
+
+    const continued = await post("/api/workflows/screenshot-ingestion/continue");
+    expect(continued.status).toBe(200);
+    await w.runtime.queue.idle();
+    const after = await detail();
+    expect(after.stopped).toBeNull();
+    expect(after.badge).toBe("done");
+    // Nothing stopped is left to continue.
+    expect((await post("/api/workflows/screenshot-ingestion/continue")).status).toBe(409);
+  });
+});

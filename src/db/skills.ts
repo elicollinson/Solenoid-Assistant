@@ -1,5 +1,15 @@
 // Durable SQLite-backed `SkillStore` and CRUD mutations for first-class skills.
-import { SKILL_NAME_RE, type Skill, type SkillStore } from "@elicollinson/solenoid-engine";
+import {
+  DEFAULT_SKILL_MAX_STEPS,
+  SKILL_NAME_RE,
+  skillDefinitionProblems,
+  skillRefField,
+  type HeadlessSkillSource,
+  type Skill,
+  type SkillInputField,
+  type SkillOutputField,
+  type SkillStore,
+} from "@elicollinson/solenoid-engine";
 import { asc, eq } from "drizzle-orm";
 import { ulid, type Db } from "./index";
 import * as s from "./schema";
@@ -13,8 +23,30 @@ export interface SkillRecord extends Skill {
   slashCommand: boolean;
   enabled: boolean;
   source: s.SkillSource;
+  capabilities: string[];
+  inputs: SkillInputField[];
+  output?: SkillOutputField[];
+  maxSteps: number;
+  subagentSkills: string[];
+  revision: number;
   createdAt: Date;
   updatedAt: Date;
+}
+
+/** A skill's declaration is not sound: a field name, a capability or a limit is wrong. */
+export class InvalidSkillError extends Error {
+  constructor(slug: string, problems: readonly string[]) {
+    super(`Skill "${slug}" is not valid: ${problems.join("; ")}.`);
+    this.name = "InvalidSkillError";
+  }
+}
+
+/**
+ * Whether a skill can only run as a workflow: it queues subagents, or takes
+ * content by reference. Chat has neither, so it is not offered such a skill.
+ */
+export function isWorkflowOnly(skill: Skill): boolean {
+  return Boolean(skill.subagentSkills?.length) || skillRefField(skill) !== undefined;
 }
 
 export class SkillAlreadyExistsError extends Error {
@@ -60,9 +92,34 @@ function rowToRecord(row: typeof s.skills.$inferSelect): SkillRecord {
     slashCommand: Boolean(row.slashCommand),
     enabled: Boolean(row.enabled),
     source: row.source,
+    capabilities: Array.isArray(row.capabilities) ? row.capabilities : [],
+    inputs: Array.isArray(row.inputs) ? row.inputs : [],
+    ...(Array.isArray(row.output) && row.output.length ? { output: row.output } : {}),
+    maxSteps: row.maxSteps,
+    subagentSkills: Array.isArray(row.subagentSkills) ? row.subagentSkills : [],
+    revision: row.revision,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
+}
+
+/** The unattended fields of a skill, as columns. */
+function declaration(skill: Partial<Skill>) {
+  return {
+    ...(skill.capabilities !== undefined ? { capabilities: unique(skill.capabilities) } : {}),
+    ...(skill.inputs !== undefined ? { inputs: [...skill.inputs] } : {}),
+    ...(skill.output !== undefined ? { output: skill.output.length ? [...skill.output] : null } : {}),
+    ...(skill.maxSteps !== undefined ? { maxSteps: skill.maxSteps } : {}),
+    ...(skill.subagentSkills !== undefined ? { subagentSkills: unique(skill.subagentSkills) } : {}),
+  };
+}
+
+const unique = (values: readonly string[]) => [...new Set(values.map((v) => v.trim()).filter(Boolean))];
+
+/** Refuse a declaration that is not sound, before it reaches a row. */
+function assertSound(skill: Skill): void {
+  const problems = skillDefinitionProblems(skill);
+  if (problems.length) throw new InvalidSkillError(skill.name, problems);
 }
 
 /**
@@ -92,6 +149,7 @@ export function ensureBuiltinSkills(db: Db, now: Date = new Date()): { added: nu
           slashCommand: skill.slashCommand ?? true,
           enabled: skill.enabled ?? true,
           source: "builtin",
+          ...declaration(skill),
           createdAt: now,
           updatedAt: now,
         })
@@ -142,6 +200,11 @@ export interface CreateSkillInput {
   slashCommand?: boolean;
   enabled?: boolean;
   source?: s.SkillSource;
+  capabilities?: readonly string[];
+  inputs?: readonly SkillInputField[];
+  output?: readonly SkillOutputField[];
+  maxSteps?: number;
+  subagentSkills?: readonly string[];
 }
 
 export function createSkill(
@@ -161,7 +224,8 @@ export function createSkill(
   if (existing) throw new SkillAlreadyExistsError(slug);
 
   const id = ulid(now.getTime());
-  const toolGroups = [...new Set((input.toolGroups ?? []).map((g) => g.trim()).filter(Boolean))];
+  const toolGroups = unique(input.toolGroups ?? []);
+  assertSound({ ...input, name: slug, description, instructions });
   db.insert(s.skills)
     .values({
       id,
@@ -173,6 +237,7 @@ export function createSkill(
       slashCommand: input.slashCommand ?? true,
       enabled: input.enabled ?? true,
       source: input.source ?? "user",
+      ...declaration(input),
       createdAt: now,
       updatedAt: now,
     })
@@ -188,8 +253,19 @@ export interface UpdateSkillPatch {
   toolGroups?: readonly string[];
   slashCommand?: boolean;
   enabled?: boolean;
+  capabilities?: readonly string[];
+  inputs?: readonly SkillInputField[];
+  output?: readonly SkillOutputField[];
+  maxSteps?: number;
+  subagentSkills?: readonly string[];
 }
 
+/**
+ * Change a skill. Every edit that changes what the skill is or does bumps its
+ * `revision`: work queued against the old one is not run against the new, and
+ * a workflow with this skill in its tree needs approving again. Switching it
+ * on or off, or changing its slash command, does not.
+ */
 export function updateSkill(
   db: Db,
   rawSlug: string,
@@ -217,13 +293,24 @@ export function updateSkill(
     updates.instructions = instructions;
   }
   if (patch.toolGroups !== undefined) {
-    updates.toolGroups = [...new Set(patch.toolGroups.map((g) => g.trim()).filter(Boolean))];
+    updates.toolGroups = unique(patch.toolGroups);
   }
   if (patch.slashCommand !== undefined) {
     updates.slashCommand = patch.slashCommand;
   }
   if (patch.enabled !== undefined) {
     updates.enabled = patch.enabled;
+  }
+  Object.assign(updates, declaration(patch));
+
+  const before = rowToRecord(existing);
+  const after = rowToRecord({ ...existing, ...updates } as typeof s.skills.$inferSelect);
+  assertSound(after);
+  const SUBSTANCE = [
+    "title", "description", "instructions", "toolGroups", "capabilities", "inputs", "output", "maxSteps", "subagentSkills",
+  ] as const;
+  if (SUBSTANCE.some((field) => JSON.stringify(before[field] ?? null) !== JSON.stringify(after[field] ?? null))) {
+    updates.revision = existing.revision + 1;
   }
 
   db.update(s.skills).set(updates).where(eq(s.skills.id, existing.id)).run();
@@ -251,12 +338,14 @@ export function deleteSkill(db: Db, rawSlug: string): { slug: string; deleted: t
 export class DrizzleSkillStore implements SkillStore {
   constructor(private readonly db: Db) {}
 
-  list(): readonly Skill[] {
-    return listSkills(this.db, { includeDisabled: false });
+  /** The skills chat can open: enabled, and not ones only a workflow can run. */
+  list(): readonly SkillRecord[] {
+    return listSkills(this.db, { includeDisabled: false }).filter((skill) => !isWorkflowOnly(skill));
   }
 
-  get(name: string): Skill | undefined {
-    return getSkillBySlug(this.db, name, { includeDisabled: false });
+  get(name: string): SkillRecord | undefined {
+    const skill = getSkillBySlug(this.db, name, { includeDisabled: false });
+    return skill && !isWorkflowOnly(skill) ? skill : undefined;
   }
 
   listSlashCommands(): Array<{
@@ -265,8 +354,8 @@ export class DrizzleSkillStore implements SkillStore {
     description: string;
     source: s.SkillSource;
   }> {
-    return listSkills(this.db, { includeDisabled: false })
-      .filter((skill) => skill.slashCommand)
+    return this.list()
+      .filter((skill) => skill.slashCommand !== false)
       .map((skill) => ({
         name: skill.slug,
         title: skill.title,
@@ -275,3 +364,15 @@ export class DrizzleSkillStore implements SkillStore {
       }));
   }
 }
+
+/**
+ * The skills a workflow run is defined by, read live. Unlike the chat store it
+ * answers for a disabled skill too, so the queue can tell "switched off" from
+ * "gone", and for skills only a workflow can run.
+ */
+export function workflowSkillSource(db: Db): { get(name: string): SkillRecord | undefined } {
+  const source = { get: (name: string) => getSkillBySlug(db, name, { includeDisabled: true }) };
+  return source satisfies HeadlessSkillSource;
+}
+
+export { DEFAULT_SKILL_MAX_STEPS };

@@ -14,6 +14,16 @@ export {
 } from "./spans";
 export type { SpanKind, Attributes, Span } from "./spans";
 export { tracedChat, traceProvider, TracedChatProvider } from "./tracedProvider";
-// Session propagation affordance for later (multi-turn conversations):
-// wrap a call in `context.with(setSession(context.active(), {sessionId}), ...)`.
-export { setSession } from "@arizeai/openinference-core";
+import { setSession } from "@arizeai/openinference-core";
+import { context } from "@opentelemetry/api";
+
+export { setSession };
+
+/**
+ * Run `fn` with every span it starts carrying `session.id`, so traces that
+ * belong together (a workflow run's parent and each of its subagents) can be
+ * read as one session in Phoenix. See `ContextAttributesProcessor` in ./init.ts.
+ */
+export function withTraceSession<T>(sessionId: string, fn: () => T): T {
+  return context.with(setSession(context.active(), { sessionId }), fn);
+}

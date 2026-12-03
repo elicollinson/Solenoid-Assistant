@@ -440,6 +440,72 @@ describe("DrizzleCheckpointStore", () => {
     await store.close();
   });
 
+  test("reconcileOrphaned leaves a workflow agent run's running session to the worker", async () => {
+    const store = new DrizzleCheckpointStore(db);
+    const now = new Date("2026-12-01T16:00:00Z");
+    const wfId = ulid();
+    const runId = ulid();
+    const transcriptId = ulid();
+    db.insert(s.entities)
+      .values([
+        { id: wfId, kind: "workflow", createdAt: now, updatedAt: now },
+        { id: runId, kind: "workflow_run", createdAt: now, updatedAt: now },
+        { id: transcriptId, kind: "conversation", createdAt: now, updatedAt: now },
+      ])
+      .run();
+    db.insert(s.workflows)
+      .values({ id: wfId, slug: "drill-wf", name: "Drill WF", triggerKind: "on_demand", createdAt: now })
+      .run();
+    db.insert(s.conversations)
+      .values({ id: transcriptId, channel: "agent_chat", title: "drill-wf · run 1", startedAt: now, lastMessageAt: now })
+      .run();
+    db.insert(s.workflowRuns)
+      .values({ id: runId, workflowId: wfId, ordinal: 1, trigger: "manual", state: "running", startedAt: now, transcriptConversationId: transcriptId })
+      .run();
+
+    // A child killed after its write committed: the worker must see it still running.
+    await store.save({
+      sessionId: "child-committed",
+      status: "running",
+      kind: "step_tools",
+      device: DEVICE_A,
+      committed: true,
+      transcript: [{ role: "user", content: "Saved, then killed" }],
+      thread: [],
+    });
+    db.insert(s.agentRuns)
+      .values({
+        id: ulid(),
+        role: "child",
+        rootId: runId,
+        workflowId: wfId,
+        skill: "ingest-screenshot",
+        skillRevision: 1,
+        key: "drill-001",
+        state: "running",
+        sessionId: "child-committed",
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run();
+    await store.save({
+      sessionId: "chat-orphan",
+      status: "running",
+      kind: "turn_start",
+      device: DEVICE_A,
+      committed: false,
+      transcript: [{ role: "user", content: "A chat turn" }],
+      thread: [],
+    });
+
+    const reconciled = await store.reconcileOrphaned();
+    expect(reconciled.map((r) => r.sessionId)).toEqual(["chat-orphan"]);
+    expect((await store.load("child-committed"))?.session.status).toBe("running");
+    expect((await store.load("chat-orphan"))?.session.status).toBe("idle");
+
+    await store.close();
+  });
+
   test("delete removes the session and cascades all of its chat_checkpoints rows", async () => {
     const store = new DrizzleCheckpointStore(db);
     const sessionId = "cascade-delete-sess";

@@ -31,7 +31,12 @@ bun run scripts/workflow-drill.ts setup 6     # a fresh database with 6 screensh
 Open the app at `http://localhost:3000`, go to Workflows, and open
 **Screenshot ingestion**. The page re-reads itself while a run is going.
 
-Two things to know before you start:
+Three things to know before you start:
+
+- **Build the web app first.** Port 3000 serves `web/dist`, which is not
+  rebuilt by `bun start`: run `bun run build:web` after checking out this
+  branch, or the Workflows screen is an older one that does not re-read itself.
+  (Vite on port 5173 serves the source as it is.)
 
 - **`setup` wipes the drill database.** Stop `bun start` first, run `setup`,
   then start it again. A server left running keeps writing to the deleted file.
@@ -103,7 +108,7 @@ with "That has already been answered."
 |---|---|
 | **Cause** | Add `WORKFLOW_PAUSE_MINUTES=2` to the environment and restart `bun start`. Cause a pause as in mode 1, then wait. |
 | **See** | After two minutes status shows each subagent `failed` with `not approved: nobody answered within 2 minutes`. The panel is gone. No answer counts as a no for the rest of the run: the parent's one retry is refused the save at once, without a second question, and those subagents answer `rejected`. The run finishes `done`. |
-| **Recover** | Set the permission under "Default tool permissions", approve, then run again. The screenshots are picked up because they were never saved. |
+| **Recover** | Set the permission under "Default tool permissions" (that answers it; there is no separate approve), then run again. The screenshots are picked up because they were never saved. |
 
 Without the variable the wait is one hour.
 
@@ -125,7 +130,7 @@ checkpoints after `set ok`.
 |---|---|
 | **Cause** | `set slow`, press **Run**, wait until status shows two subagents `running`, then kill the worker hard: `pkill -9 -f src/worker.ts`. |
 | **See** | Status still shows the two as `running`. Nothing is moving. |
-| **Recover** | `set ok`, then start the worker again with `bun run start:worker`. Its log says `Took back 2 workflow run(s) left running by the last worker`. Both carry on, the queued ones follow, and the run finishes `done` with every attempt at 0 and no duplicate in Collections. |
+| **Recover** | `set ok`, then `bun start` again: `bun start` brings the whole stack down when the worker dies, so it restarts the server too. Its log says `Took back 2 workflow run(s) left running by the last worker`. Both carry on, the queued ones follow, and the run finishes `done` with every attempt at 0 and no duplicate in Collections. |
 
 ### 5. The worker is killed after a subagent has saved
 
@@ -134,7 +139,7 @@ This is the case that could write twice, so check the count.
 | | |
 |---|---|
 | **Cause** | `set slow`, press **Run**. Watch terminal 1. About 20 seconds in, the first two subagents log `step 0 -> collections_save_screenshot`: they save at that moment and then spend 20 seconds in their second call. Kill the worker inside that window: `pkill -9 -f src/worker.ts`. Status should show the two still `running` and "Saved to Collections: 2". |
-| **See** | After `set ok` and `bun run start:worker`, the log says `Took back … ; 2 subagent(s) had made a change and were failed rather than carried on`. Status shows those two `failed` with "The worker restarted after this run had made a change." |
+| **See** | After `set ok` and `bun start`, the log says `Took back … ; 2 subagent(s) had made a change and were failed rather than carried on`. Status shows those two `failed` with "The worker restarted after this run had made a change." |
 | **Recover** | The parent is woken, sees a failed list and queues it once more. The retried subagents ask for the same save and get the kept result back. Collections holds each screenshot exactly once. |
 
 ### 6. The worker is stopped cleanly
@@ -211,7 +216,7 @@ question is closed as "The run was cancelled before this was answered."
 
 | | |
 |---|---|
-| **Cause** | `set slow`, press **Run**, then press **Run** again or call the API a second time. |
+| **Cause** | `set slow`, press **Run**, then call the API a second time: `curl -XPOST localhost:3000/api/workflows/screenshot-ingestion/run -H 'content-type: application/json' -d '{}'`. The screen greys **Run** out while a run is going. |
 | **See** | The second is refused: "Run 1 is still going, and it runs one at a time". A scheduled firing in the same position is skipped and noted in the run's log. |
 
 ### 14. Chat goes first
@@ -219,12 +224,21 @@ question is closed as "The run was cancelled before this was answered."
 | | |
 |---|---|
 | **Cause** | `set slow`, send any message in Chat, then press **Run** straight away. |
-| **See** | The run stays `queued` for as long as the chat reply takes, about 20 seconds in `slow` mode, and starts when the reply arrives. Sent while a run is going, a chat message holds the next claims the same way: subagents in flight finish their call and the rest wait. |
+| **See** | The run stays `queued` for as long as the chat reply takes, about 20 seconds in `slow` mode, and starts when the reply arrives. Sent while a run is going, a chat message holds the next claims the same way: subagents in flight carry on to the end of their turn and queued ones are not claimed until the reply arrives. |
 
 ## Checkpoints
 
 The checkpoint change is separate from workflows and affects chat. Check it
-with the real app, not the drill.
+with the real app, not the drill. To try it without touching your own
+database, run it on a copy with its schedules off:
+
+```sh
+sqlite3 -readonly data/solenoid.db ".backup /tmp/solenoid-copy.db"
+sqlite3 /tmp/solenoid-copy.db "update workflow_schedules set enabled = 0"
+DATABASE_URL=/tmp/solenoid-copy.db PUSHOVER_ENABLED=false bun start
+```
+
+and use `/tmp/solenoid-copy.db` in place of `data/solenoid.db` below.
 
 | Check | Expected |
 |---|---|

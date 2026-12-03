@@ -437,11 +437,23 @@ export class DrizzleCheckpointStore implements CheckpointStore {
   reconcileOrphaned(): Promise<ReconciledSession[]> {
     const now = new Date().toISOString();
 
+    // Immediate: this reads then writes, and a deferred transaction's upgrade
+    // to a write lock fails with SQLITE_BUSY at once instead of waiting out
+    // busy_timeout while the worker takes back its own runs at the same boot.
     const reconciled = this.db.transaction((tx): ReconciledSession[] => {
+      // Sessions of workflow agent runs are the worker's: its take-back reads
+      // their status and checkpoint to decide whether a child that already
+      // wrote is failed rather than carried on. Rewriting them here first
+      // would turn that guard off.
       const running = tx
         .select({ id: s.chatSessions.id, status: s.chatSessions.status })
         .from(s.chatSessions)
-        .where(eq(s.chatSessions.status, "running"))
+        .where(
+          and(
+            eq(s.chatSessions.status, "running"),
+            sql`not exists (select 1 from ${s.agentRuns} where ${s.agentRuns.sessionId} = ${s.chatSessions.id})`,
+          ),
+        )
         .all();
 
       const results: ReconciledSession[] = [];
@@ -475,7 +487,7 @@ export class DrizzleCheckpointStore implements CheckpointStore {
       }
 
       return results;
-    });
+    }, { behavior: "immediate" });
 
     return Promise.resolve(reconciled);
   }

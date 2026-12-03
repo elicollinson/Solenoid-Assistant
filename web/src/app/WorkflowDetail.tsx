@@ -328,7 +328,10 @@ function SummaryPane({
         <div style={COLUMN}>
           <MonoLabel>Where this stands</MonoLabel>
           <p style={stands ? PROSE : { ...PROSE, color: "var(--text-3)" }}>
-            {stands ?? "This one hasn't run yet, so there is nothing to account for."}
+            {stands ??
+              (latest
+                ? "No run has written an account yet."
+                : "This one hasn't run yet, so there is nothing to account for.")}
           </p>
           {/* Said out loud when the account is not the newest run's, so a
               write-up from two runs ago is never read as this one's. */}

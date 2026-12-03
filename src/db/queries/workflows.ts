@@ -8,7 +8,7 @@
 // What is not derivable is the agent's prose (the summary, the write-up, the
 // standing instruction) and the lifetime tallies, which count runs the database
 // keeps no rows for. Those are read as written.
-import { and, asc, desc, eq, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "../index";
 import * as s from "../schema";
 import type {
@@ -370,12 +370,30 @@ function statsFor(db: Db, workflow: Workflow, latest: Run | undefined, gateOpene
 
   if (stats.length === 0) {
     const runs = db
-      .select({ state: s.workflowRuns.state })
+      .select({ id: s.workflowRuns.id, state: s.workflowRuns.state })
       .from(s.workflowRuns)
       .where(eq(s.workflowRuns.workflowId, workflow.id))
       .all();
+    // A skill-run is `done` once its parent has heard every subagent, however
+    // they ended, so a done run is clean only if no subagent's key was left
+    // failed: one that failed and was retried to done still counts.
+    const unclean = new Set(
+      db
+        .select({ rootId: s.agentRuns.rootId })
+        .from(s.agentRuns)
+        .where(
+          and(
+            eq(s.agentRuns.workflowId, workflow.id),
+            eq(s.agentRuns.role, "child"),
+            inArray(s.agentRuns.state, ["failed", "dead"]),
+            sql`not exists (select 1 from ${s.agentRuns} b where b.root_id = ${s.agentRuns.rootId} and b.key = ${s.agentRuns.key} and b.role = 'child' and b.state = 'done')`,
+          ),
+        )
+        .all()
+        .map((r) => r.rootId),
+    );
     stats.push({ label: "Runs", value: String(runs.length) });
-    stats.push({ label: "Clean runs", value: String(runs.filter((r) => r.state === "done").length) });
+    stats.push({ label: "Clean runs", value: String(runs.filter((r) => r.state === "done" && !unclean.has(r.id)).length) });
   }
 
   const [median] = db

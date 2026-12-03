@@ -197,7 +197,9 @@ function DesktopHome() {
   const [recommendationsCleared, setRecommendationsCleared] = useState(0);
   const [homeNonce, setHomeNonce] = useState(0);
 
-  const home = useHome("desktop", homeNonce);
+  // On the table's slow timer too: the rail's "Nothing running" otherwise
+  // holds from page load through a whole workflow run.
+  const home = useHome("desktop", homeNonce + useTick(TABLE_TICK_MS));
 
   const invoke = (action: HomeAction, item?: HomeFeedItem) => {
     const effect = action.effect as { view?: string; id?: string; tab?: string } | null;
@@ -658,7 +660,11 @@ function One({
         setOpened(accepted);
         writes.reread();
       })
-      .catch((error: unknown) => setRefused(error instanceof Error ? error.message : String(error)))
+      .catch((error: unknown) => {
+        setRefused(error instanceof Error ? error.message : String(error));
+        // What refused it may have changed since this page last read: show it.
+        writes.reread();
+      })
       .finally(() => setStarting(false));
   };
 
@@ -684,11 +690,16 @@ function One({
     error: writes.error,
     onStop: () => writes.run(() => stopWorkflow(slug)),
     onInstructions: (text) => writes.run(() => saveInstructions(slug, text)),
+    // Either can clear what refused the last Run, so that refusal goes with it.
     onPermission: (capability, mode) => {
+      setRefused(null);
       writes.run(() => saveWorkflowPermission(slug, capability, mode));
     },
     onContinue: () => writes.run(() => continueWorkflow(slug)),
-    onApprove: () => writes.run(() => approveWorkflow(slug)),
+    onApprove: () => {
+      setRefused(null);
+      writes.run(() => approveWorkflow(slug));
+    },
   };
 
   return (

@@ -80,7 +80,7 @@ export function requestSkillRun(
 
   const tree = workflowTree(db, workflow)!;
   if (tree.blockers.length) {
-    throw new SkillRunRefused(workflow.slug, `it needs approving first: ${tree.blockers.join("; ")}`);
+    throw new SkillRunRefused(workflow.slug, tree.blockers.join("; "));
   }
 
   const args = rawArgs && typeof rawArgs === "object" ? (rawArgs as Record<string, unknown>) : {};

@@ -74,6 +74,22 @@ describe("a run of screenshot ingestion", () => {
     expect(w.db.select({ text: s.narratives.text }).from(s.narratives).where(eq(s.narratives.subjectId, runId)).all().map((n) => n.text)).toEqual([
       "Went through the window. Everything that could be saved was.",
     ]);
+    expect(loadWorkflow(w.db, "screenshot-ingestion", NOW)!.stats.find((s) => s.label === "Clean runs")?.value).toBe("1");
+  });
+
+  test("a run is clean only if no subagent's key was left failed", async () => {
+    await world();
+    w.addScreenshot("shot-1");
+    w.addScreenshot("shot-2");
+    const cleanRuns = () => loadWorkflow(w.db, "screenshot-ingestion", NOW)!.stats.find((s) => s.label === "Clean runs")?.value;
+    // shot-2's answer never fits the skill, so it ends failed.
+    w.model.scripts.set("ingest-screenshot", (turn) =>
+      uuidOf(turn.opening) === "shot-2" && turn.step > 0 ? call("submit_result", { outcome: "lost" }) : childScript(turn),
+    );
+    const runId = await w.run();
+    expect(w.runRow(runId).state).toBe("done");
+    expect(children(runId).filter((c) => c.key === "shot-2").map((c) => c.state)).toEqual(["failed"]);
+    expect(cleanRuns()).toBe("0");
   });
 
   test("each subagent is given one image and its uuid; the parent is given a list and no image", async () => {
@@ -303,7 +319,7 @@ describe("asking for a run", () => {
   test("is refused while the tree has an unanswered capability, and says which", async () => {
     await world();
     revokeCollections();
-    expect(() => requestSkillRun(w.db, w.workflow, {}, { now: NOW })).toThrow(/needs approving first: "collections.write" \(declared by ingest-screenshot\) has no allow or deny yet/);
+    expect(() => requestSkillRun(w.db, w.workflow, {}, { now: NOW })).toThrow(/can't be run: "collections.write" \(declared by ingest-screenshot\) has no allow or deny yet/);
   });
 
   test("is refused after a skill in the tree is edited, until the tree is approved again", async () => {

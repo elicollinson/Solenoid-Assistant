@@ -69,8 +69,9 @@ let fingerprint = "";
 // Workflows whose work is a skill.
 //
 // The skills they are defined by ship with the code, so they are seeded here:
-// additive, never overwriting a row that exists, and a workflow already linked
-// to a skill is left alone. This is the process that runs them, so it is the
+// additive, never overwriting a row a person has edited, and a workflow already
+// linked to a skill is left alone. A workflow skill nobody has edited is brought
+// up to the text this build ships. This is the process that runs them, so it is the
 // one that must find them there.
 const seeded = ensureBuiltinSkills(db);
 const linked = linkCatalogSkills(db);
@@ -78,6 +79,9 @@ if (seeded.added || linked.linked.length) {
   scheduler.info(`Seeded ${seeded.added} built-in skill(s); linked ${linked.linked.length} workflow(s) to their skill`, {
     linked: linked.linked.join(","),
   });
+}
+if (seeded.refreshed) {
+  scheduler.info(`Refreshed ${seeded.refreshed} unedited workflow skill(s) to this build's instructions`);
 }
 
 // The one place a workflow's agent sessions are opened: two subagents at a

@@ -24,7 +24,9 @@ import { activityGroup } from "./activity";
 import { calendarGroup } from "./calendar";
 import { collectionsGroup } from "./collections";
 import { contactsGroup } from "./contacts";
+import { conversationsGroup, type ReadMessages } from "./conversations";
 import { imessageGroup, type ReadWindow } from "./imessage";
+import { reflectionGroup, synthesisGroup, type ReflectionDeps } from "./reflection";
 import { knowledgeGroup } from "./knowledge";
 import { okfGroup } from "./okf";
 import { photosGroup } from "./photos";
@@ -78,6 +80,10 @@ export interface ToolGroupContext {
   runId?: string;
   /** Stand-ins for the log scan's services. For tests. */
   logScan?: LogScanDeps;
+  /** A stand-in for the collected messages. For tests. */
+  messages?: ReadMessages;
+  /** Stand-ins for the memory bundle and its neighbour index. For tests. */
+  reflection?: ReflectionDeps;
 }
 
 export interface ToolGroupOptions {
@@ -115,6 +121,10 @@ export const TOOL_GROUP_CATALOG: Readonly<Record<string, ToolGroupFactory>> = {
   logs: logsGroup,
   // One scan of every service's logs, for the log-monitoring skill. Not `logs`: that is chat's on-demand query.
   logscan: logScanGroup,
+  // What the parents of message extraction and memory reflection fetch, and what a reflection subagent saves with.
+  conversations: conversationsGroup,
+  reflection: reflectionGroup,
+  synthesis: synthesisGroup,
   github: githubGroup,
   knowledge: knowledgeGroup,
   activity: activityGroup,

@@ -8,7 +8,8 @@
 //   scratch           text a parent wrote (reference_create)
 //   subagent_output   a finished child's answer
 //
-// `message_range` and `memory` arrive with the workflows that read them.
+//   message_range     part of one iMessage conversation, as text (private)
+//   memory_group      a set of related memories to synthesize, as JSON (private)
 import { readFile } from "node:fs/promises";
 import {
   ReferenceRegistry,
@@ -28,7 +29,20 @@ import type { Db } from "../../db";
 import { resolveAsset } from "../../sources/assets";
 import { photoSchema } from "../../sources/schema";
 import { record } from "../../sources/store";
+import { DEFAULT_OKF_ROOT } from "../../okf/bundle";
+import {
+  MESSAGE_RANGE_KIND,
+  parseRangeId,
+  rangeHash,
+  rangeMessages,
+  renderRange,
+  type ReadMessages,
+} from "../../tools/conversations";
+import { readAllTrustedMessageWindow } from "../../tools/imessage";
+import { MEMORY_GROUP_KIND, type ReflectionDeps } from "../../tools/reflection";
 import { visionImage } from "../../utils/visionImage";
+import { loadMemories, parseGroupRefId, prepareGroup } from "../dream";
+import { canonicalBundleRoot } from "../../okf/bundle";
 
 export const PHOTO_KIND = "photo";
 
@@ -108,10 +122,85 @@ export function photoResolver(db: Db): ResolverRegistration {
   };
 }
 
+/**
+ * Part of one conversation, as the lines the subagent reads.
+ *
+ * Private: these are other people's messages, so the subagent that takes one
+ * makes no trace spans and what it leaves behind is marked private.
+ */
+export function messageRangeResolver(read: ReadMessages = readAllTrustedMessageWindow): ResolverRegistration {
+  const find = (ref: Reference) => {
+    const range = parseRangeId(ref.id);
+    const messages = range ? rangeMessages(read, range) : [];
+    return range && messages.length ? { range, messages } : undefined;
+  };
+  return {
+    media: ["text"],
+    exists: (ref) => find(ref) !== undefined,
+    resolve: async (ref): Promise<Resolved> => {
+      const found = find(ref);
+      if (!found) {
+        throw new ReferenceResolutionError("missing", ref, `${describeReference(ref)} has no messages in the collected store any more`);
+      }
+      const text = renderRange(found.range, found.messages);
+      return {
+        mediaType: "text/plain",
+        text,
+        hash: rangeHash(found.messages),
+        size: text.length,
+        private: true,
+        label: `conversation · ${found.messages.length} messages`,
+      };
+    },
+  };
+}
+
+/** The most text one synthesis is given. The code workflow's limit. */
+export const MAX_MEMORY_GROUP_CHARS = 32_000;
+
+/**
+ * A group of related memories, as the JSON the synthesis is written from. The
+ * group's id travels in the text, because the save tool is told which group it
+ * is saving by the subagent.
+ */
+export function memoryGroupResolver(root: string): ResolverRegistration {
+  const find = async (ref: Reference) => {
+    const ids = parseGroupRefId(ref.id);
+    if (!ids) return undefined;
+    const prepared = prepareGroup(await loadMemories(root), ids);
+    return prepared.status === "ready" ? prepared.group : undefined;
+  };
+  return {
+    media: ["text"],
+    exists: async (ref) => (await find(ref)) !== undefined,
+    resolve: async (ref): Promise<Resolved> => {
+      const group = await find(ref);
+      if (!group) {
+        throw new ReferenceResolutionError("missing", ref, `${describeReference(ref)} can no longer be synthesized: a memory changed, or its overview is already current`);
+      }
+      const text = JSON.stringify({
+        group: ref.id,
+        requestedOverview: group.title,
+        sources: group.sources.map(({ id, title, body }) => ({ id, title, body })),
+      });
+      if (text.length > MAX_MEMORY_GROUP_CHARS) {
+        throw new ReferenceResolutionError("too_large", ref, `${describeReference(ref)} is ${text.length} characters; a group may be at most ${MAX_MEMORY_GROUP_CHARS}`);
+      }
+      return { mediaType: "application/json", text, hash: group.evidenceKey, size: text.length, private: true, label: group.title };
+    },
+  };
+}
+
 /** Every resolver this app has, over one database. */
-export function createReferences(db: Db, stores: { queue: QueueStore; scratch: ScratchStore }): ReferenceRegistry {
+export function createReferences(
+  db: Db,
+  stores: { queue: QueueStore; scratch: ScratchStore },
+  sources: { messages?: ReadMessages; reflection?: ReflectionDeps } = {},
+): ReferenceRegistry {
   return new ReferenceRegistry()
     .register(PHOTO_KIND, photoResolver(db))
+    .register(MESSAGE_RANGE_KIND, messageRangeResolver(sources.messages))
+    .register(MEMORY_GROUP_KIND, memoryGroupResolver(canonicalBundleRoot(sources.reflection?.root ?? DEFAULT_OKF_ROOT)))
     .register(SCRATCH_KIND, scratchResolver(stores.scratch))
     .register(SUBAGENT_OUTPUT_KIND, subagentOutputResolver(stores.queue));
 }

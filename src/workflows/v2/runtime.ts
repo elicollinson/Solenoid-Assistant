@@ -42,7 +42,9 @@ import { sendPush } from "../../pushover/delivery";
 import { createSecurityScreener } from "../../safety/modelArmor";
 import { withScreeningScope } from "../../safety/screeningRecord";
 import type { AppSkill } from "../../skills/builtins";
+import type { ReadMessages } from "../../tools/conversations";
 import type { LogScanDeps } from "../../tools/logScan";
+import type { ReflectionDeps } from "../../tools/reflection";
 import { compileToolCatalog, type ToolGroupName } from "../../tools/groupAdapter";
 import { chatBusy, inferenceHeld } from "../inferenceHold";
 import { resolvePermission } from "../permissions";
@@ -71,6 +73,12 @@ export interface WorkflowRuntimeOptions {
   now?: () => Date;
   /** Stand-ins for the log scan's services. For tests. */
   logScan?: LogScanDeps;
+  /** Where the memory tools write, when not the default bundle. For tests. */
+  okf?: { root: string; actor: string };
+  /** A stand-in for the collected messages. For tests. */
+  messages?: ReadMessages;
+  /** Stand-ins for the memory bundle and its neighbour index. For tests. */
+  reflection?: ReflectionDeps;
 }
 
 export interface WorkflowRuntime {
@@ -111,7 +119,7 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
   const store = new DrizzleQueueStore(db, now);
   const lists = new DrizzleListStore(db);
   const scratch = new DrizzleScratchStore(db);
-  const references = createReferences(db, { queue: store, scratch });
+  const references = createReferences(db, { queue: store, scratch }, { messages: options.messages, reflection: options.reflection });
   const checkpoints = new DrizzleCheckpointStore(db);
 
   let harness: Pick<Harness, "checkpoints" | "createSession" | "resumeSession">;
@@ -151,7 +159,7 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
    */
   const profileFor = (skill: Skill, run: HeadlessRun): AgentProfile => {
     const groups = compileToolCatalog(
-      { db, lists, runId: run.rootId, logScan: options.logScan },
+      { db, lists, runId: run.rootId, okf: options.okf, logScan: options.logScan, messages: options.messages, reflection: options.reflection },
       { groups: (skill.toolGroups ?? []) as ToolGroupName[] },
     );
     const held = new Map<string, AgentTool>();

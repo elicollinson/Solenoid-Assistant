@@ -43,7 +43,7 @@ export class InvalidSkillError extends Error {
 }
 
 /** Tool groups that only work inside a workflow run: they keep their state against the run. */
-const WORKFLOW_ONLY_GROUPS: ReadonlySet<string> = new Set(["logscan"]);
+const WORKFLOW_ONLY_GROUPS: ReadonlySet<string> = new Set(["logscan", "conversations", "reflection", "synthesis"]);
 
 /**
  * Whether a skill can only run as a workflow: it queues subagents, takes

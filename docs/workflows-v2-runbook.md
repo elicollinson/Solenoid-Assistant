@@ -256,6 +256,19 @@ Stopping on a flagged result is the skill's `onFlaggedOutput` setting
 (`stop`). Set to `withhold`, the flagged result is kept from the model and
 the run carries on, as screenshot ingestion does.
 
+## iMessage extraction and memory reflection
+
+Both run as a parent that fetches a list and queues one subagent per item,
+like screenshot ingestion, and both are checked by tests
+(`src/workflows/v2/messageExtraction.test.ts`,
+`src/workflows/v2/memoryReflection.test.ts`). Neither has been run against the
+real model yet; start with a narrow window.
+
+| Workflow | What you should see | Notes |
+|---|---|---|
+| iMessage extraction | One `extract-conversation` subagent per conversation (or per fifty messages of a long one), then one `digest-conversations` subagent per twenty answers. The digest's answer on the run holds the action items and summaries. | Subagents are private: no trace spans. A failed subagent is not retried. Memory writes appear in Things I know with an "iMessage conversation with …" source. |
+| Memory reflection | Up to five `reflect-memories` subagents, each ending `saved` or `kept_separate`. A saved one adds an overview under `overviews/` and a link in each source. | A save is refused if any quote is not verbatim from its source. Each run starts where the last one stopped. |
+
 ## The Screening page
 
 **Screening**, under Automation, lists every time prompt-injection screening

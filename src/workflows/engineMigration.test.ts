@@ -427,11 +427,10 @@ describe("architectural & dependency cleanliness", () => {
 // ============================================================================
 
 describe("GraderReviewer and weather-briefing on solenoid-engine", () => {
-  test("WORKFLOW_CATALOG registers all 7 workflows with runnable implementations", () => {
+  test("WORKFLOW_CATALOG registers all 6 workflows with runnable implementations", () => {
     const expectedSlugs = [
       "weather-briefing",
       "message-extraction",
-      "screenshot-classification",
       "screenshot-ingestion",
       "safety-classification",
       "log-monitoring",

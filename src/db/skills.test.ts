@@ -2,6 +2,7 @@
 // `GET /api/chat/skills` route, and end-to-end `SessionCoordinator` integration
 // (direct `/<slug>` invocation + autonomous `open_skill` discovery).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { eq } from "drizzle-orm";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +19,7 @@ import { createChatProfile } from "../agents/chat";
 import { SessionCoordinator } from "../chat/coordinator";
 import { DrizzleCheckpointStore } from "./chatCheckpoints";
 import { createDb, runMigrations, type Db } from "./index";
+import * as s from "./schema";
 import { startConversation } from "./mutations/chat";
 import {
   DrizzleSkillStore,
@@ -472,5 +474,40 @@ describe("SessionCoordinator end-to-end skill invocation & autonomous open_skill
       unsub();
       await coordinator.close();
     }
+  });
+});
+
+describe("refreshing a shipped workflow skill", () => {
+  const stale = (slug: string) =>
+    db.update(s.skills).set({ instructions: "An earlier build's instructions.", maxSteps: 12 }).where(eq(s.skills.slug, slug)).run();
+
+  test("an unedited workflow skill is brought up to the shipped text, at the same revision", () => {
+    ensureBuiltinSkills(db);
+    stale("ingest-screenshot");
+
+    expect(ensureBuiltinSkills(db)).toEqual({ added: 0, refreshed: 1 });
+    const child = getSkillBySlug(db, "ingest-screenshot")!;
+    expect(child.instructions).toContain("budget of six searches");
+    expect(child.maxSteps).toBe(20);
+    // Still the revision the worker marks approved, so no second approval is asked for.
+    expect(child.revision).toBe(1);
+    // And nothing to do the next time.
+    expect(ensureBuiltinSkills(db)).toEqual({ added: 0, refreshed: 0 });
+  });
+
+  test("one a person has edited is left alone", () => {
+    ensureBuiltinSkills(db);
+    updateSkill(db, "ingest-screenshot", { instructions: "Mine now." });
+
+    expect(ensureBuiltinSkills(db).refreshed).toBe(0);
+    expect(getSkillBySlug(db, "ingest-screenshot")?.instructions).toBe("Mine now.");
+  });
+
+  test("a chat skill is never refreshed", () => {
+    ensureBuiltinSkills(db);
+    stale("intro");
+
+    expect(ensureBuiltinSkills(db).refreshed).toBe(0);
+    expect(getSkillBySlug(db, "intro")?.instructions).toBe("An earlier build's instructions.");
   });
 });

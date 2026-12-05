@@ -13,7 +13,7 @@ import {
 import { asc, eq } from "drizzle-orm";
 import { ulid, type Db } from "./index";
 import * as s from "./schema";
-import { BUILTIN_SKILLS } from "../skills/builtins";
+import { BUILTIN_SKILLS, BUILTIN_WORKFLOW_SKILLS } from "../skills/builtins";
 
 export interface SkillRecord extends Skill {
   id: string;
@@ -123,20 +123,45 @@ function assertSound(skill: Skill): void {
 }
 
 /**
- * Seed any missing built-in skills (`intro`, `create-skill`) into SQLite.
- * Strictly additive (`onConflictDoNothing` by slug) — existing user edits are
- * never overwritten on restart or migration.
+ * Seed any missing built-in skills into SQLite, and bring an untouched
+ * workflow skill up to the text this build ships.
+ *
+ * Seeding is additive (`onConflictDoNothing` by slug): a skill a person has
+ * edited is never overwritten on restart or migration.
+ *
+ * The two workflow skills are also refreshed, while they are still at
+ * revision 1. An edit by a person bumps the revision, so revision 1 means the
+ * row is still exactly what an earlier build seeded, and without this a fix to
+ * a shipped skill's instructions would reach new databases only. The revision
+ * stays 1: the shipped text at revision 1 is what the worker marks approved,
+ * so deploying the build is the approval and no second one is asked for.
+ * The chat skills are left out because their rows are older than revisions,
+ * and one edited back then still reads as revision 1.
  */
-export function ensureBuiltinSkills(db: Db, now: Date = new Date()): { added: number } {
+export function ensureBuiltinSkills(db: Db, now: Date = new Date()): { added: number; refreshed: number } {
   let added = 0;
+  let refreshed = 0;
   db.transaction((tx) => {
     for (const skill of BUILTIN_SKILLS) {
-      const existing = tx
-        .select({ id: s.skills.id })
-        .from(s.skills)
-        .where(eq(s.skills.slug, skill.name))
-        .get();
-      if (existing) continue;
+      const existing = tx.select().from(s.skills).where(eq(s.skills.slug, skill.name)).get();
+      if (existing) {
+        if (!BUILTIN_WORKFLOW_SKILLS.includes(skill) || existing.source !== "builtin" || existing.revision !== 1) continue;
+        const shipped = {
+          title: skill.title ?? skill.name,
+          description: skill.description,
+          instructions: skill.instructions,
+          toolGroups: [...(skill.toolGroups ?? [])],
+          ...declaration(skill),
+        };
+        const stored = rowToRecord(existing) as unknown as Record<string, unknown>;
+        const same = Object.entries(shipped).every(
+          ([field, value]) => JSON.stringify(stored[field] ?? null) === JSON.stringify(value ?? null),
+        );
+        if (same) continue;
+        tx.update(s.skills).set({ ...shipped, updatedAt: now }).where(eq(s.skills.id, existing.id)).run();
+        refreshed += 1;
+        continue;
+      }
 
       tx.insert(s.skills)
         .values({
@@ -158,7 +183,7 @@ export function ensureBuiltinSkills(db: Db, now: Date = new Date()): { added: nu
       added += 1;
     }
   });
-  return { added };
+  return { added, refreshed };
 }
 
 /** List all skills (optionally including disabled rows), ordered alphabetically by slug. */

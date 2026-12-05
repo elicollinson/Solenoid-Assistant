@@ -9,7 +9,7 @@ import { OkfStore } from "../okf/store";
 import { serializeConcept } from "../okf/concept";
 
 let dir = "", db: Db, root: string, now = 1_800_000_000_000;
-const config: EmbeddingConfig = { enabled: true, project: "synthetic", location: "global", model: "gemini-embedding-2", dimensions: 3, dailyTokens: 100_000 };
+const config: EmbeddingConfig = { enabled: true, provider: "google", project: "synthetic", location: "global", model: "gemini-embedding-2", dimensions: 3, dailyTokens: 100_000 };
 let calls: string[] = [];
 const provider: EmbeddingProvider = { async embed(input) {
   calls.push(input);
@@ -39,6 +39,20 @@ test("initial existing corpus is lexical only until intentional backfill; unchan
   const previous = calls.length; index.reconcile(); await drain(index);
   expect(calls.length).toBe(previous);
   expect(index.plan().estimatedOnlineCostUpperUsd).toBeGreaterThan(0);
+});
+
+test("a local provider indexes the existing corpus without enrolment, and has no daily ceiling", async () => {
+  // A ceiling of zero would stop a paid provider at its first request.
+  const index = setup({ ...config, provider: "omlx", project: undefined, baseUrl: "http://proxy.test/omlx", dailyTokens: 0 });
+  write("Dad", "He enjoys movies."); write("Mom", "She gardens.");
+  expect(index.reconcile()).toMatchObject({ unindexed: 0, pending: 2 });
+  await drain(index);
+  expect(index.status()).toMatchObject({ ready: 2, pending: 0, failed: 0 });
+  const dad = db.$client.query("SELECT source_hash AS h FROM okf_search_documents WHERE concept_id='Dad'").get() as { h: string };
+  expect(index.neighbors("Dad", dad.h).status).toBe("ready");
+  // Without its endpoint it waits, and says what it is waiting for.
+  const waiting = new KnowledgeIndex(() => db, root, { ...config, provider: "omlx", project: undefined, dailyTokens: 0 }, provider, () => now);
+  expect(await waiting.processOne()).toBe("missing_endpoint");
 });
 
 test("reconciliation recovers a crash between file save and post-write enqueue", async () => {

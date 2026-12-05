@@ -363,7 +363,9 @@ export const EXTRACT_CONVERSATION_SKILL: Skill = defineSkill({
     { name: "actionItems", kind: "text", required: false, description: "The action items, one per line. Leave out if there are none." },
     { name: "summary", kind: "text", description: "A summary of the conversation, shorter than the conversation itself." },
   ],
-  maxSteps: 20,
+  // Fifty messages can touch several memories, and each is a search, a read and a write.
+  // Twenty turns ran out on two of ten ranges in the first real run.
+  maxSteps: 40,
   slashCommand: false,
   enabled: true,
   source: "builtin",

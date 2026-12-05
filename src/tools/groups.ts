@@ -33,6 +33,7 @@ import { remindersGroup } from "./reminders";
 import { logsGroup } from "./logs";
 import { githubGroup } from "./github";
 import { workflowsGroup } from "./workflows";
+import { piGroup } from "./pi";
 import { pushoverGroup } from "./pushover";
 import { skillsGroup } from "./skills";
 import { tavilyGroup } from "./tavily";
@@ -133,6 +134,9 @@ export const TOOL_GROUP_CATALOG: Readonly<Record<string, ToolGroupFactory>> = {
   tavily: tavilyGroup,
   pushover: pushoverGroup,
   skills: skillsGroup,
+  // A coding agent on the Mac. Its writes start real work there, and refuse
+  // to run anywhere but an approved chat turn — see ./pi.ts.
+  pi: piGroup,
 };
 
 

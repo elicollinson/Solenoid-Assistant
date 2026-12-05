@@ -178,7 +178,12 @@ export function loadHome(db: Db, now: Date = new Date(), surface: Surface = "des
       },
       {
         label: "Automation",
-        items: [{ label: "Workflows", count: workflowCount || null, dot: running ? "green" : null }],
+        items: [
+          { label: "Workflows", count: workflowCount || null, dot: running ? "green" : null },
+          // Coding sessions on the Mac. No count: what is running there is the
+          // pi host's to say, and this read is the database's alone.
+          { label: "Pi", count: null, dot: null },
+        ],
       },
     ],
     agent: {

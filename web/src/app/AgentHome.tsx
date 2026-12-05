@@ -1,4 +1,5 @@
 import { CollectionsView } from "./CollectionsView";
+import { PiView } from "./PiView";
 import { useEffect, useState, type CSSProperties } from "react";
 import { MonoLabel } from "../kit";
 import { usePhoneFrame } from "./frame";
@@ -107,7 +108,7 @@ export function AgentHome() {
   );
 }
 
-const VIEWS = ["Chat", "Activity", "Calendar", "Reminders", "Things I know", "Recommendations", "Collections", "Workflows"];
+const VIEWS = ["Chat", "Activity", "Calendar", "Reminders", "Things I know", "Recommendations", "Collections", "Workflows", "Pi"];
 
 /** `#/Workflows/weekly-digest/Runs` ⇄ a Route. `ask` is a one-shot and stays out. */
 export function routeFromHash(hash: string): Route {
@@ -329,6 +330,12 @@ function DesktopHome() {
       {route.view === "Chat" ? <ChatView chat={chat} voice={voice} /> : null}
       {route.view !== "Chat" ? <VoiceIndicator voice={voice} onReturn={() => setRoute({ view: "Chat" })} /> : null}
       {route.view === "Collections" ? <CollectionsView /> : null}
+      {route.view === "Pi" ? (
+        <PiView
+          route={{ projectId: route.slug ?? null, sessionId: route.tab ?? null }}
+          go={(next) => setRoute({ view: "Pi", slug: next.projectId ?? undefined, tab: next.sessionId ?? undefined })}
+        />
+      ) : null}
 
 
       {home.status === "ready" && route.view === "Activity" ? (

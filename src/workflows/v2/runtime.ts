@@ -258,6 +258,8 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
         .from(s.workflows)
         .where(eq(s.workflows.id, parent.scope))
         .get()?.tree;
+      // The engine's skill has no separate slug: its `name` is the slug, which
+      // is what the approved tree is keyed by.
       return approved?.[skill.name] === (skill.revision ?? 1)
         ? undefined
         : `The skill "${skill.name}" has changed since this workflow was approved, so it cannot be queued. Do not retry: finish, and say that the workflow needs approving again before the rest can run.`;

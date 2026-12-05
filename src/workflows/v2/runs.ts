@@ -219,6 +219,21 @@ export async function answerRunPermission(
   settlePermissionQuestion(db, { runId, capability, actionId, state: "resolved", outcome }, now);
   writeRunLog(db, runId, allow ? "ok" : "warn", `${capability}: ${outcome}`, now);
 
-  const released = await runtime.queue.answer(runId, capability, allow);
-  return { outcome, released };
+  try {
+    const released = await runtime.queue.answer(runId, capability, allow);
+    return { outcome, released };
+  } catch (error) {
+    // The question already reads as answered, and the runs it was about are
+    // still paused. Say so on the run, where a person looking for why nothing
+    // moved will find it; the hour's clock fails whatever is left.
+    const reason = error instanceof Error ? error.message : String(error);
+    writeRunLog(
+      db,
+      runId,
+      "error",
+      `${capability}: the answer was recorded but the waiting subagents could not be released (${reason}). Any still paused fail as not approved when the wait runs out; run the workflow again for those.`,
+      now,
+    );
+    throw error;
+  }
 }

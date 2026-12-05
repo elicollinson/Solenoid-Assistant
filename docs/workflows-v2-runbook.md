@@ -9,6 +9,13 @@ processes before this was written, and the expected results are what those
 runs showed. One table says where that is not so. The automated tests cover
 the same ground with a scripted model; the last section lists them.
 
+> **Starting this branch on a real database deletes every chat in it.**
+> Migration `0018` removes all chat sessions, their checkpoints and their
+> conversations the first time the server or worker starts; a workflow run's
+> transcript is kept. The drill rig below uses its own database under
+> `data/drill`, so drilling is safe. Before pointing this at `data/solenoid.db`
+> or deploying it, take a copy if anything in the chats matters.
+
 ## The drill rig
 
 `scripts/workflow-drill.ts` gives you a throwaway database, stand-in

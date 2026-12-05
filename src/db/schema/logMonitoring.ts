@@ -8,6 +8,8 @@ export const logMonitorScans = sqliteTable("log_monitor_scans", {
   pendingTo: integer(),
   owner: text(),
   leaseUntil: integer().notNull().default(0),
+  /** Set when a read or write of the pending scan failed: that scan may not be marked complete. */
+  pendingFailure: integer(),
 });
 export const logMonitorIncidents = sqliteTable("log_monitor_incidents", {
   scope: text().notNull(),

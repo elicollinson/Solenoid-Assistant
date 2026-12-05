@@ -32,7 +32,7 @@ export const KNOWN_WRITE_CAPABILITIES: readonly WriteCapabilityInfo[] = [
     description: "Save screenshot discoveries and source receipts to Collections",
     tools: ["collections_save_screenshot"],
   },
-  { capability: "github.write", label: "GitHub Incidents", description: "Create evidence-based log incident issues in the configured repository", tools: ["github_create_incident"] },
+  { capability: "github.write", label: "GitHub Incidents", description: "Create evidence-based log incident issues in the configured repository", tools: ["github_create_incident", "github_file_incident"] },
   {
     capability: "okf.write",
     label: "OKF Memory",
@@ -177,6 +177,7 @@ export const WORKFLOW_CATALOG: readonly WorkflowCatalogEntry[] = [
     cadence: "Hourly",
     rrule: "FREQ=HOURLY;BYMINUTE=0",
     permissions: [{ capability: "github.write", mode: "allow" }],
+    skill: "log-monitoring",
     inputs: [field("dryRun", "Dry run", { kind: "text", default: "false", help: "Preview incidents without publishing or advancing scan progress." })],
   },
   {

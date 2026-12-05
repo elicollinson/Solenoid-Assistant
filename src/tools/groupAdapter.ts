@@ -24,6 +24,7 @@ export type ToolGroupName =
   | "calendar"
   | "workflows"
   | "logs"
+  | "logscan"
   | "github"
   | "knowledge"
   | "activity"

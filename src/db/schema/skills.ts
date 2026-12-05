@@ -11,6 +11,9 @@ import { boolTrue, inList, json, tsReq } from "./_shared";
 export const SKILL_SOURCE = ["builtin", "user"] as const;
 export type SkillSource = (typeof SKILL_SOURCE)[number];
 
+export const ON_FLAGGED_OUTPUT = ["withhold", "stop"] as const;
+export type OnFlaggedOutput = (typeof ON_FLAGGED_OUTPUT)[number];
+
 export const skills = sqliteTable(
   "skills",
   {
@@ -32,6 +35,12 @@ export const skills = sqliteTable(
     output: json<SkillOutputField[]>(),
     /** Model calls per turn unattended. The only limit. */
     maxSteps: integer().notNull().default(25),
+    /**
+     * What a flagged tool result does to a run of this skill. `withhold` keeps
+     * the result from the model and the run goes on; `stop` ends the run there.
+     * A skill whose whole input is other people's text (logs, say) stops.
+     */
+    onFlaggedOutput: text({ enum: ON_FLAGGED_OUTPUT }).notNull().default("withhold"),
     /** The skills it may queue as subagents. Empty for a skill that does its own work. */
     subagentSkills: json<string[]>().notNull().default(sql`'[]'`),
     /** Incremented on every edit. */

@@ -148,6 +148,13 @@
       "when": 1796492467945,
       "tag": "0020_screening_events",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1796492840850,
+      "tag": "0021_log_monitoring_skill",
+      "breakpoints": true
     }
   ]
 }

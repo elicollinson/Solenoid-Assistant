@@ -34,7 +34,7 @@ import { Cron } from "croner";
 import { eq } from "drizzle-orm";
 import { getDb } from "./db";
 import * as s from "./db/schema";
-import { recordSkippedFiring } from "./workflows/v2/runs";
+import { recordSkippedFiring, supersedeStoppedRun } from "./workflows/v2/runs";
 import { flushLogs, log, shutdownLogging, withLogContext } from "./core/logger";
 import { installShutdownHandler } from "./core/shutdown";
 import { NotRunnableError, hasRunInFlight, isSkillRun, nextQueuedRun, queueWorkflowRun, requestIfSkillRun, startQueuedRun, startWorkflowRun } from "./workflows/runner";
@@ -151,6 +151,10 @@ function schedule(entry: DueSchedule): Cron {
         // on that run.
         if (isSkillRun(db, entry.slug)) {
           try {
+            // A run stopped and waiting on a person does not hold the schedule up.
+            const [row] = db.select().from(s.workflows).where(eq(s.workflows.slug, entry.slug)).limit(1).all();
+            const ended = row && workflows ? await supersedeStoppedRun(workflows, db, row) : undefined;
+            if (ended) scheduler.warn(`[${entry.slug}] run ${ended} was stopped; ended it for this firing`, { workflow: entry.slug });
             const queued = requestIfSkillRun(db, entry.slug, entry.args, { trigger: "schedule" });
             noteFiring(db, entry.scheduleId, new Date(), self.nextRun());
             scheduler.info(`[${entry.slug}] queued run ${queued?.ordinal}`, { workflow: entry.slug, run_id: queued?.runId });

@@ -41,6 +41,8 @@ import { workflowSkillSource } from "../../db/skills";
 import { sendPush } from "../../pushover/delivery";
 import { createSecurityScreener } from "../../safety/modelArmor";
 import { withScreeningScope } from "../../safety/screeningRecord";
+import type { AppSkill } from "../../skills/builtins";
+import type { LogScanDeps } from "../../tools/logScan";
 import { compileToolCatalog, type ToolGroupName } from "../../tools/groupAdapter";
 import { chatBusy, inferenceHeld } from "../inferenceHold";
 import { resolvePermission } from "../permissions";
@@ -67,6 +69,8 @@ export interface WorkflowRuntimeOptions {
   /** Tell a person's phone that a run is waiting on them. The push service, unless a test says otherwise. */
   notify?: (question: { id: string; title: string }) => Promise<void>;
   now?: () => Date;
+  /** Stand-ins for the log scan's services. For tests. */
+  logScan?: LogScanDeps;
 }
 
 export interface WorkflowRuntime {
@@ -147,7 +151,7 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
    */
   const profileFor = (skill: Skill, run: HeadlessRun): AgentProfile => {
     const groups = compileToolCatalog(
-      { db, lists, runId: run.rootId },
+      { db, lists, runId: run.rootId, logScan: options.logScan },
       { groups: (skill.toolGroups ?? []) as ToolGroupName[] },
     );
     const held = new Map<string, AgentTool>();
@@ -160,6 +164,8 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
       systemPrompt: headlessSystemPrompt(skill, groups),
       tools: [...held.values()],
       abortOnWriteQuarantine: true,
+      // A skill may ask for a flagged tool result to end the run instead of being withheld.
+      ...((skill as AppSkill).onFlaggedOutput === "stop" ? { onToolOutputInjection: "abort" as const } : {}),
       shouldTrace: () => !privateSourceContext.getStore(),
       turnContext: () => today(now()),
     };

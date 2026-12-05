@@ -233,6 +233,52 @@ question is closed as "The run was cancelled before this was answered."
 | **Cause** | `set slow`, send any message in Chat, then press **Run** straight away. |
 | **See** | The run stays `queued` for as long as the chat reply takes, about 20 seconds in `slow` mode, and starts when the reply arrives. Sent while a run is going, a chat message holds the next claims the same way: subagents in flight carry on to the end of their turn and queued ones are not claimed until the reply arrives. |
 
+## Log monitoring
+
+Service log monitoring runs as one agent holding the `logscan` tools. It
+queues no subagents. The drill rig's stand-in model does not play this skill,
+so these are checked by `src/workflows/v2/logMonitoring.test.ts` and by a dry
+run against the real model: press **Run** with **Dry run** set, which drafts
+incidents and changes nothing.
+
+| What happens | What you should see | How it recovers |
+|---|---|---|
+| A clean scan | Done. One issue filed or linked per incident. The next scan starts where this one ended, less the overlap. | Nothing to recover. |
+| The agent ends without `logs_finish_scan` | Done, but its account does not say the scan was finished. The scan window has not moved. | The next run takes the scan over and covers the same window. |
+| `logs_finish_scan` is refused | A tool error naming what is missing: an unreviewed pattern, or an incident with no issue. | The agent fixes it and calls again in the same run. |
+| A read or write fails mid-scan | The scan cannot be finished in this run, whatever the agent classifies. The window has not moved. | The next run covers the window again. An issue that was created is linked, not created twice. |
+| The worker restarts mid-scan | The run carries on. The window is collected again and the same patterns come back under the same ids. | Nothing to do. |
+| A tool result is flagged by screening | The run stops and reads **Needs you**, with a link to the Screening page for that run. The window has not moved. | Read what was flagged. **Continue** or the next scheduled run tries the same window, and stops again while the same text is flagged. |
+| The screener cannot answer | The same stop, and the Screening page lists it as "Screener could not answer" with the error. | The next scheduled run tries again. |
+| A scheduled firing finds the last run stopped | The stopped run is ended with a log line saying so, and the new one starts. | Nothing to do. A run that is going, or paused on a question, is not ended. |
+
+Stopping on a flagged result is the skill's `onFlaggedOutput` setting
+(`stop`). Set to `withhold`, the flagged result is kept from the model and
+the run carries on, as screenshot ingestion does.
+
+## iMessage extraction and memory reflection
+
+Both run as a parent that fetches a list and queues one subagent per item,
+like screenshot ingestion, and both are checked by tests
+(`src/workflows/v2/messageExtraction.test.ts`,
+`src/workflows/v2/memoryReflection.test.ts`). Neither has been run against the
+real model yet; start with a narrow window.
+
+| Workflow | What you should see | Notes |
+|---|---|---|
+| iMessage extraction | One `extract-conversation` subagent per conversation (or per fifty messages of a long one), then one `digest-conversations` subagent per twenty answers. The digest's answer on the run holds the action items and summaries. | Subagents are private: no trace spans. A failed subagent is not retried. Memory writes appear in Things I know with an "iMessage conversation with …" source. |
+| Memory reflection | Up to five `reflect-memories` subagents, each ending `saved` or `kept_separate`. A saved one adds an overview under `overviews/` and a link in each source. | A save is refused if any quote is not verbatim from its source. Each run starts where the last one stopped. |
+
+## The Screening page
+
+**Screening**, under Automation, lists every time prompt-injection screening
+withheld something, stopped a run on it, flagged the operator's own text, or
+could not reach a verdict. Text that was allowed is not listed. Each row has
+the verdict, score and filters, the run or chat it happened in, the tool call
+when it was a tool's output, and the screened text on request. It is
+read-only, rows age out with `WORKFLOW_RETENTION_DAYS`, and nothing on it is
+shown to a model.
+
 ## Checkpoints
 
 The checkpoint change is separate from workflows and affects chat. Check it

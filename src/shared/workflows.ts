@@ -278,6 +278,8 @@ export interface WorkflowDetailPayload {
   subagents: WorkflowSubagents | null;
   /** Set when the latest run is stopped and can be continued: why it stopped. */
   stopped: string | null;
+  /** Set when screening withheld or stopped something in the latest run: which run, and how many times. */
+  screening: { runId: string; count: number } | null;
 }
 
 /** What POST /api/workflows/:slug/run answers with. The run is under way by

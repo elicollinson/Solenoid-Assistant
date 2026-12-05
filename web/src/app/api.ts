@@ -406,3 +406,10 @@ export function useCollections(query: string, nonce = 0) {
 export async function saveCollectionItem(id: string, patch: { name?: string; description?: string; notes?: string; archived?: boolean }) {
   await send(`/api/collections/${encodeURIComponent(id)}`, "PATCH", patch);
 }
+
+export function useScreening(query: string, nonce = 0) {
+  return useJson<import("../../../src/shared/screening").ScreeningPayload>(`/api/screening?${query}`, nonce);
+}
+export function useScreeningEvent(id: string | null) {
+  return useJson<import("../../../src/shared/screening").ScreeningDetail>(id ? `/api/screening/${encodeURIComponent(id)}` : null);
+}

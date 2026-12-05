@@ -358,7 +358,6 @@ describe("a workflow with code behind it", () => {
       "message-extraction",
       "okf-reflection",
       "safety-classification",
-      "screenshot-classification",
       "screenshot-ingestion",
       "weather-briefing",
     ]);

@@ -123,10 +123,10 @@ afterEach(() => {
 describe("SQLite skills store and built-in seeding", () => {
   test("ensureBuiltinSkills seeds the built-ins once without overwriting user edits", () => {
     const first = ensureBuiltinSkills(db);
-    expect(first.added).toBe(4);
+    expect(first.added).toBe(10);
 
     const listed = listSkills(db);
-    expect(listed.map((s) => s.slug)).toEqual(["create-skill", "ingest-screenshot", "intro", "screenshot-ingestion"]);
+    expect(listed.map((s) => s.slug)).toEqual(["create-skill", "digest-conversations", "extract-conversation", "ingest-screenshot", "intro", "log-monitoring", "memory-reflection", "message-extraction", "reflect-memories", "screenshot-ingestion"]);
     expect(listed.every((s) => s.source === "builtin" && s.enabled)).toBe(true);
     // The two chat can open are slash commands; the two a workflow runs are not.
     expect(listed.filter((s) => s.slashCommand).map((s) => s.slug)).toEqual(["create-skill", "intro"]);
@@ -277,7 +277,7 @@ describe("skills tool group & GET /api/chat/skills route", () => {
     const initialList = (await listTool.execute({}, toolCtx)) as {
       skills: Array<{ slug: string }>;
     };
-    expect(initialList.skills.map((s) => s.slug)).toEqual(["create-skill", "ingest-screenshot", "intro", "screenshot-ingestion"]);
+    expect(initialList.skills.map((s) => s.slug)).toEqual(["create-skill", "digest-conversations", "extract-conversation", "ingest-screenshot", "intro", "log-monitoring", "memory-reflection", "message-extraction", "reflect-memories", "screenshot-ingestion"]);
 
     const created = (await createTool.execute(
       {

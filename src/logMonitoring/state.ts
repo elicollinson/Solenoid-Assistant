@@ -3,17 +3,48 @@ import type { Db } from "../db";
 
 export interface IncidentState { status: string; issueNumber: number | null; issueUrl: string | null }
 export class MonitorState {
-  constructor(readonly db: Db, readonly scope: string) {}
-  acquire(now: number) {
-    const owner = randomUUID();
+  /**
+   * `leaseMs` is how long a lease lasts without being renewed. The code
+   * workflow renews on a timer and keeps it short; a skill run renews at each
+   * tool call, with a model turn between them, and asks for longer. `clock`
+   * is the time every lease check reads, so a test can hold it still.
+   */
+  constructor(readonly db: Db, readonly scope: string, readonly leaseMs = 120000, private readonly clock: () => number = Date.now) {}
+  /**
+   * Take the lease, or keep it. With `owner` given the call is re-entrant: the
+   * same owner asking again renews, which is how a run that was stopped and
+   * carried on, or a worker that restarted, picks its own scan back up.
+   */
+  acquire(now: number, owner: string = randomUUID()) {
     return this.db.$client.transaction(() => {
       this.db.$client.query("INSERT OR IGNORE INTO log_monitor_scans(scope) VALUES(?)").run(this.scope);
-      const result = this.db.$client.query("UPDATE log_monitor_scans SET owner=?,lease_until=? WHERE scope=? AND lease_until<=?")
-        .run(owner, now + 120000, this.scope, now);
+      const before = this.db.$client.query("SELECT owner FROM log_monitor_scans WHERE scope=?").get(this.scope) as { owner: string | null };
+      const result = this.db.$client.query("UPDATE log_monitor_scans SET owner=?,lease_until=? WHERE scope=? AND (lease_until<=? OR owner=?)")
+        .run(owner, now + this.leaseMs, this.scope, now, owner);
       if (!result.changes) throw new Error("Another log scan holds the lease");
+      // A failure belongs to the scan that had it. Another owner starts clean.
+      if (before.owner !== owner) this.db.$client.query("UPDATE log_monitor_scans SET pending_failure=NULL WHERE scope=?").run(this.scope);
       const row = this.db.$client.query("SELECT completed_to FROM log_monitor_scans WHERE scope=?").get(this.scope) as { completed_to: number | null };
       return { owner, completedTo: row.completed_to };
     }).immediate();
+  }
+  /** Who holds the lease now, if anyone does. */
+  holder(now: number): string | null {
+    const row = this.db.$client.query("SELECT owner FROM log_monitor_scans WHERE scope=? AND lease_until>?").get(this.scope, now) as { owner: string | null } | null;
+    return row?.owner ?? null;
+  }
+  /** The window this owner's scan was given, if it has opened one. */
+  pending(owner: string): { fromTime: number; toTime: number } | null {
+    const row = this.db.$client.query("SELECT pending_from AS fromTime,pending_to AS toTime FROM log_monitor_scans WHERE scope=? AND owner=?").get(this.scope, owner) as { fromTime: number | null; toTime: number | null } | null;
+    return row && row.fromTime !== null && row.toTime !== null ? { fromTime: row.fromTime, toTime: row.toTime } : null;
+  }
+  /** Mark this owner's scan as having had a failed read or write. Kept in the row so a restart does not forget it. */
+  fail(owner: string, now = this.clock()) {
+    this.db.$client.query("UPDATE log_monitor_scans SET pending_failure=? WHERE scope=? AND owner=?").run(now, this.scope, owner);
+  }
+  failed(owner: string): boolean {
+    const row = this.db.$client.query("SELECT pending_failure AS at FROM log_monitor_scans WHERE scope=? AND owner=?").get(this.scope, owner) as { at: number | null } | null;
+    return row?.at != null;
   }
   window(owner: string, from: number, to: number) {
     this.db.$client.query("UPDATE log_monitor_scans SET pending_from=COALESCE(pending_from,?),pending_to=COALESCE(pending_to,?) WHERE scope=? AND owner=?").run(from, to, this.scope, owner);
@@ -22,13 +53,13 @@ export class MonitorState {
   unresolved(): number {
     return (this.db.$client.query("SELECT COUNT(*) AS n FROM log_monitor_incidents WHERE scope=? AND status='posting'").get(this.scope) as { n: number }).n;
   }
-  renew(owner: string, now = Date.now()) {
+  renew(owner: string, now = this.clock()) {
     const result = this.db.$client.query("UPDATE log_monitor_scans SET lease_until=? WHERE scope=? AND owner=? AND lease_until>?")
-      .run(now + 120000, this.scope, owner, now);
+      .run(now + this.leaseMs, this.scope, owner, now);
     if (!result.changes) throw new Error("Log scan lease lost");
   }
-  complete(owner: string, to: number, now = Date.now()) {
-    const result = this.db.$client.query("UPDATE log_monitor_scans SET completed_to=MAX(COALESCE(completed_to,0),?),owner=NULL,lease_until=0,pending_from=NULL,pending_to=NULL WHERE scope=? AND owner=? AND lease_until>?")
+  complete(owner: string, to: number, now = this.clock()) {
+    const result = this.db.$client.query("UPDATE log_monitor_scans SET completed_to=MAX(COALESCE(completed_to,0),?),owner=NULL,lease_until=0,pending_from=NULL,pending_to=NULL,pending_failure=NULL WHERE scope=? AND owner=? AND lease_until>?")
       .run(to, this.scope, owner, now);
     if (!result.changes) throw new Error("Log scan lease lost before checkpoint");
   }

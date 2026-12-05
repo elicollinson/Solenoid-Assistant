@@ -13,7 +13,7 @@ import {
 import { asc, eq } from "drizzle-orm";
 import { ulid, type Db } from "./index";
 import * as s from "./schema";
-import { BUILTIN_SKILLS, BUILTIN_WORKFLOW_SKILLS } from "../skills/builtins";
+import { BUILTIN_SKILLS, BUILTIN_WORKFLOW_SKILLS, type AppSkill } from "../skills/builtins";
 
 export interface SkillRecord extends Skill {
   id: string;
@@ -27,6 +27,7 @@ export interface SkillRecord extends Skill {
   inputs: SkillInputField[];
   output?: SkillOutputField[];
   maxSteps: number;
+  onFlaggedOutput: s.OnFlaggedOutput;
   subagentSkills: string[];
   revision: number;
   createdAt: Date;
@@ -41,12 +42,20 @@ export class InvalidSkillError extends Error {
   }
 }
 
+/** Tool groups that only work inside a workflow run: they keep their state against the run. */
+const WORKFLOW_ONLY_GROUPS: ReadonlySet<string> = new Set(["logscan", "conversations", "reflection", "synthesis"]);
+
 /**
- * Whether a skill can only run as a workflow: it queues subagents, or takes
- * content by reference. Chat has neither, so it is not offered such a skill.
+ * Whether a skill can only run as a workflow: it queues subagents, takes
+ * content by reference, or holds a tool group that needs a run to work in.
+ * Chat has none of these, so it is not offered such a skill.
  */
 export function isWorkflowOnly(skill: Skill): boolean {
-  return Boolean(skill.subagentSkills?.length) || skillRefField(skill) !== undefined;
+  return (
+    Boolean(skill.subagentSkills?.length) ||
+    skillRefField(skill) !== undefined ||
+    Boolean(skill.toolGroups?.some((group) => WORKFLOW_ONLY_GROUPS.has(group)))
+  );
 }
 
 export class SkillAlreadyExistsError extends Error {
@@ -96,6 +105,7 @@ function rowToRecord(row: typeof s.skills.$inferSelect): SkillRecord {
     inputs: Array.isArray(row.inputs) ? row.inputs : [],
     ...(Array.isArray(row.output) && row.output.length ? { output: row.output } : {}),
     maxSteps: row.maxSteps,
+    onFlaggedOutput: row.onFlaggedOutput,
     subagentSkills: Array.isArray(row.subagentSkills) ? row.subagentSkills : [],
     revision: row.revision,
     createdAt: row.createdAt,
@@ -104,8 +114,9 @@ function rowToRecord(row: typeof s.skills.$inferSelect): SkillRecord {
 }
 
 /** The unattended fields of a skill, as columns. */
-function declaration(skill: Partial<Skill>) {
+function declaration(skill: Partial<AppSkill>) {
   return {
+    ...(skill.onFlaggedOutput !== undefined ? { onFlaggedOutput: skill.onFlaggedOutput } : {}),
     ...(skill.capabilities !== undefined ? { capabilities: unique(skill.capabilities) } : {}),
     ...(skill.inputs !== undefined ? { inputs: [...skill.inputs] } : {}),
     ...(skill.output !== undefined ? { output: skill.output.length ? [...skill.output] : null } : {}),
@@ -229,6 +240,7 @@ export interface CreateSkillInput {
   inputs?: readonly SkillInputField[];
   output?: readonly SkillOutputField[];
   maxSteps?: number;
+  onFlaggedOutput?: s.OnFlaggedOutput;
   subagentSkills?: readonly string[];
 }
 
@@ -332,7 +344,7 @@ export function updateSkill(
   const after = rowToRecord({ ...existing, ...updates } as typeof s.skills.$inferSelect);
   assertSound(after);
   const SUBSTANCE = [
-    "title", "description", "instructions", "toolGroups", "capabilities", "inputs", "output", "maxSteps", "subagentSkills",
+    "title", "description", "instructions", "toolGroups", "capabilities", "inputs", "output", "maxSteps", "onFlaggedOutput", "subagentSkills",
   ] as const;
   if (SUBSTANCE.some((field) => JSON.stringify(before[field] ?? null) !== JSON.stringify(after[field] ?? null))) {
     updates.revision = existing.revision + 1;

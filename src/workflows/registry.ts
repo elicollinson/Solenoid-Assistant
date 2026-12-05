@@ -19,10 +19,7 @@ import { weatherAgent } from "../agents/demo";
 import { weatherPrompt } from "../prompts";
 import { extractMessages } from "./messageExtraction";
 import { classifySafety } from "./safetyClassification";
-import {
-  classifyScreenshotWindow,
-  ingestScreenshotWindow,
-} from "./screenshotIngestion";
+import { ingestScreenshotWindow } from "./screenshotIngestion";
 import { WORKFLOW_CATALOG } from "./catalog";
 import { DreamWorkflow } from "./dream";
 import { resolvePermission } from "./permissions";
@@ -178,37 +175,6 @@ const WORKFLOWS: readonly RunnableWorkflow[] = [
               `There was nothing to read between ${said} — not one message from a known contact fell in that window, so no model saw anything and nothing changed.`,
               "Leaving both fields blank reads the last 24 hours. If you were expecting something here, widen the window rather than running it again on the same one.",
             ],
-      };
-    },
-  }),
-
-  define({
-    slug: "screenshot-classification",
-    schema: z.object(windowFields),
-    execute: async (args, { signal }) => {
-      const window = resolveWindow(args);
-      const said = `${when(window.start)} to ${when(window.end)}`;
-      const result = await classifyScreenshotWindow(window, { signal });
-      const named = result.screenshots.filter(
-        (shot) => shot.classification && shot.classification.classification !== "Rejected",
-      );
-      return {
-        output: result,
-        effects: [
-          `Looked at ${plural(result.returned, "screenshot")} from ${said}.`,
-          `Recognised ${plural(named.length, "thing")}; the rest were rejected as nothing in particular.`,
-          ...(result.quarantined ? [`Quarantined ${plural(result.quarantined, "screenshot")}.`] : []),
-          ...(result.failed ? [`${plural(result.failed, "screenshot")} failed to classify.`] : []),
-        ],
-        prose: [
-          `I described ${plural(result.returned, "screenshot")} taken from ${said}, one at a time, and classified each description.`,
-          named.length
-            ? `The ones I recognised: ${named
-                .map((shot) => `${shot.classification?.name} (${shot.classification?.classification})`)
-                .join(", ")}.`
-            : "None of them were a book, a film, a show, a game or an album, so there is nothing to carry forward.",
-          "Nothing was written anywhere — this pass only looks.",
-        ],
       };
     },
   }),

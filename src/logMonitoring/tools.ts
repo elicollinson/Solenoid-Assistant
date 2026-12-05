@@ -32,9 +32,12 @@ export function renderIssue(input: z.infer<typeof incidentSchema>, evidence: Evi
 
 export function createMonitorTools(options: {
   collection: Awaited<ReturnType<typeof collect>>; state: MonitorState; github: GitHubIssues;
-  owner: string; dryRun: boolean; signal: AbortSignal; query?: Query;
+  owner: string; dryRun: boolean;
+  /** The signal to stop on, or how to get the current one: a scan carried across tool calls has a new one each call. */
+  signal: AbortSignal | (() => AbortSignal); query?: Query;
 }) {
-  const { collection, state, github, owner, dryRun, signal } = options;
+  const { collection, state, github, owner, dryRun } = options;
+  const current = () => (typeof options.signal === "function" ? options.signal() : options.signal);
   const evidence = new Map(collection.groups.map(e => [e.id, e]));
   const handled = new Set<string>();
   const outcomes: { status: string; number?: number; url?: string; title?: string; body?: string }[] = [];
@@ -55,14 +58,14 @@ export function createMonitorTools(options: {
         const e = evidence.get(evidenceId);
         if (!e || !recentRead) throw new Error("Read logs_recent and select a known evidence ID first");
         return collect(Math.max(Date.parse(collection.from), Date.parse(e.first) - seconds * 1000), Math.min(Date.parse(collection.to), Date.parse(e.first) + seconds * 1000), {
-          signal, maxRows: 10000, maxGroups: 300, expectedServices: [], query: options.query,
+          signal: current(), maxRows: 10000, maxGroups: 300, expectedServices: [], query: options.query,
         });
       }),
     }),
     defineTool({ name: "github_find_issues", kind: "read", description: "Find existing open or closed GitHub issues in the configured repository. Search terms match titles and bodies locally after complete pagination; results are sanitized untrusted evidence.",
       schema: z.object({ terms: z.array(z.string().min(1).max(100)).max(10), page: z.number().int().min(1).max(200).default(1) }),
       execute: ({ terms, page }) => guarded(async () => {
-        issues ??= await github.list(signal);
+        issues ??= await github.list(current());
         const found = issues.filter(i => !terms.length || terms.some(t => `${i.title}\n${i.body}`.toLowerCase().includes(t.toLowerCase())));
         return { total: found.length, page, issues: found.slice((page - 1) * 50, page * 50).map(issueForModel) };
       }),
@@ -70,7 +73,7 @@ export function createMonitorTools(options: {
     defineTool({ name: "github_create_incident", kind: "write", description: "Create an evidence-grounded incident or link its evidence patterns to an existing matching issue. Enforces durable deduplication, sanitized snippets and unknown reproduction. Requires github.write permission.",
       schema: incidentSchema,
       execute: input => guarded(async () => {
-        signal.throwIfAborted();
+        current().throwIfAborted();
         if (!recentRead || !issues) throw new Error("Read logs_recent and github_find_issues before creating/linking incidents");
         const ids = [...new Set(input.evidenceIds)];
         const selected = ids.map(id => { const e = evidence.get(id); if (!e) throw new Error("Unknown evidence ID"); return e; });
@@ -96,7 +99,7 @@ export function createMonitorTools(options: {
           const outcome = { status: "dry_run", title, body }; outcomes.push(outcome); return outcome;
         }
         state.reserve(ids);
-        const issue = await github.create(title, body, signal);
+        const issue = await github.create(title, body, current());
         // A successful HTTP response must always be journaled, even if stop was
         // pressed just after GitHub committed it.
         state.link(ids, issue);
@@ -111,6 +114,7 @@ export function createMonitorTools(options: {
     if (!recentRead) throw new Error("Agent did not read the all-service collection");
     const reviewed = new Set(result.reviewed.map(r => r.id));
     if (reviewed.size !== result.reviewed.length || reviewed.size !== evidence.size || [...reviewed].some(id => !evidence.has(id))) throw new Error("Agent did not review every log pattern; checkpoint unchanged");
-    if (result.reviewed.some(r => r.disposition === "incident" && !handled.has(r.id))) throw new Error("Incident was not created/linked (possibly permission denied); checkpoint unchanged");
+    // Linked in the database counts too: a scan carried on after a restart has lost `handled`, not the link.
+    if (result.reviewed.some(r => r.disposition === "incident" && !handled.has(r.id) && state.incident(r.id)?.status !== "linked")) throw new Error("Incident was not created/linked (possibly permission denied); checkpoint unchanged");
   } };
 }

@@ -1,4 +1,5 @@
 import { createCollectionRoutes } from "./collections";
+import { createScreeningRoutes } from "./screening";
 import { Elysia, t } from "elysia";
 import { isSurface, type Surface } from "../../shared/surface";
 import { getDb, type Db } from "../../db";
@@ -88,6 +89,7 @@ export function createUiRoutes(
 
   return new Elysia({ name: "routes.ui" })
     .use(createCollectionRoutes(resolveDb))
+    .use(createScreeningRoutes(resolveDb))
     .get("/api/home", ({ query }) => loadHome(resolveDb(), new Date(), asked(query)), {
       query: surface,
       detail: { summary: "The shell every screen shares: header, rail counts, aside" },

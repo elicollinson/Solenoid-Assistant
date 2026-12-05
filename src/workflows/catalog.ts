@@ -32,12 +32,12 @@ export const KNOWN_WRITE_CAPABILITIES: readonly WriteCapabilityInfo[] = [
     description: "Save screenshot discoveries and source receipts to Collections",
     tools: ["collections_save_screenshot"],
   },
-  { capability: "github.write", label: "GitHub Incidents", description: "Create evidence-based log incident issues in the configured repository", tools: ["github_create_incident"] },
+  { capability: "github.write", label: "GitHub Incidents", description: "Create evidence-based log incident issues in the configured repository", tools: ["github_create_incident", "github_file_incident"] },
   {
     capability: "okf.write",
     label: "OKF Memory",
     description: "Write facts, summaries, and memories to the local OKF store",
-    tools: ["okf_create", "okf_patch", "okf_move", "okf_deprecate", "okf_apply_reflection"],
+    tools: ["okf_create", "okf_patch", "okf_move", "okf_deprecate", "okf_apply_reflection", "okf_save_reflection"],
   },
   {
     capability: "calendar.write",
@@ -168,7 +168,7 @@ function field(
 }
 
 export const WORKFLOW_CATALOG: readonly WorkflowCatalogEntry[] = [
-  { slug: "okf-reflection", name: "Memory reflection", description: "Connect related memories and update OKF with cited syntheses, preserving original accounts.", trigger: "on_demand", cadence: "On demand", rrule: null, permissions: [{ capability: "okf.write", mode: "allow" }], inputs: [] },
+  { slug: "okf-reflection", name: "Memory reflection", description: "Connect related memories and update OKF with cited syntheses, preserving original accounts.", trigger: "on_demand", cadence: "On demand", rrule: null, permissions: [{ capability: "okf.write", mode: "allow" }], inputs: [], skill: "memory-reflection" },
   {
     slug: "log-monitoring",
     name: "Service log monitoring",
@@ -177,6 +177,7 @@ export const WORKFLOW_CATALOG: readonly WorkflowCatalogEntry[] = [
     cadence: "Hourly",
     rrule: "FREQ=HOURLY;BYMINUTE=0",
     permissions: [{ capability: "github.write", mode: "allow" }],
+    skill: "log-monitoring",
     inputs: [field("dryRun", "Dry run", { kind: "text", default: "false", help: "Preview incidents without publishing or advancing scan progress." })],
   },
   {
@@ -191,29 +192,11 @@ export const WORKFLOW_CATALOG: readonly WorkflowCatalogEntry[] = [
     // holds okf_create/patch/move/deprecate. That is the whole point of the
     // workflow, so it ships allowed — and is now a rule you can turn off.
     permissions: [{ capability: "okf.write", mode: "allow" }],
+    skill: "message-extraction",
     inputs: [
       field("start", "From", {
         kind: "datetime",
         help: "Leave both blank and I read the last 24 hours.",
-      }),
-      field("end", "To", { kind: "datetime", help: "Defaults to now." }),
-    ],
-  },
-  {
-    slug: "screenshot-classification",
-    name: "Screenshot classification",
-    description:
-      "Describe the screenshots taken in a window with the vision model, one at a time, and classify each as a book, film, show, game, music — or reject it. Reads the Photos library; writes nothing.",
-    trigger: "on_demand",
-    cadence: "On demand",
-    rrule: null,
-    // None, and the description says why: the classifier agent holds no tools
-    // at all. "Writes nothing" is a claim this makes enforceable rather than
-    // merely true today.
-    inputs: [
-      field("start", "From", {
-        kind: "datetime",
-        help: "Leave both blank and I go through the last 24 hours.",
       }),
       field("end", "To", { kind: "datetime", help: "Defaults to now." }),
     ],

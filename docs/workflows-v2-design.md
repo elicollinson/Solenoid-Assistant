@@ -389,14 +389,27 @@ Build steps 0 to 5 are done, and step 6 for screenshot ingestion only.
 |---|---|
 | 0. Append-log checkpoints | Done, in the engine's SQLite store and in `src/db/chatCheckpoints.ts`. Migration `0018` deletes existing chats. |
 | 1. Skill fields, workflow link, tree approval | Done. `workflows.skill_id`, `params`, `approved_tree`. |
-| 2. References | Done for `photo`, `scratch`, `subagent_output` and lists. `message_range` and `memory` arrive with the workflows that read them. |
+| 2. References | Done: `photo`, `message_range`, `memory_group`, `scratch`, `subagent_output` and lists. |
 | 3. Headless sessions and the queue | Done. Runs of a skill-run workflow, manual or scheduled, are queued to the worker. |
 | 4. Parent tools, lifecycle, idempotency, tracing, retention | Done. |
 | 5. Run view | Done, on desktop and phone. |
-| 6. Conversion | Screenshot ingestion only. The other workflows still run from `src/workflows/registry.ts`, and `deferred.ts` is still in use for them. |
+| 6. Conversion | Screenshot ingestion, log monitoring, iMessage extraction and memory reflection run as skills. Screenshot classification is retired. Weather briefing and the prompt-injection screen still run from `src/workflows/registry.ts`, so the registry and `deferred.ts` stay until they move. |
 | 7. Monthly and one-off schedules, the create-workflow skill | Not started. |
 
 Where the code differs from the proposals above:
+
+- **Log monitoring is one agent, not a parent with children.** Correlating
+  services is the work and needs them in one conversation. Its guarantees are
+  in the `logscan` tools and the scan's rows, not in `workflow_state`.
+- **iMessage extraction has no separate grader.** The subagent that reads a
+  conversation decides what is worth keeping and writes it, under stricter
+  instructions. A long conversation is split into ranges of fifty messages;
+  a later range is not given the earlier range's summary.
+- **A failed extraction subagent is not retried**, because it may already have
+  written to memory.
+- **Memory reflection's reference is `memory_group`,** a set of memories, not
+  one `memory`. The selection, the quote check and the write are the code
+  workflow's, moved behind two tool groups.
 
 - **One table for parents and children.** `agent_runs` with a `role` column,
   not `subagent_runs`. A parent's row has the id of its `workflow_runs` row.

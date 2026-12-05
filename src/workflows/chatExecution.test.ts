@@ -63,7 +63,7 @@ const extractEphemeralGuidance = (messages: ChatMessage[] | undefined): string |
 // catalog. The tool has no dispatch branch to update when another is added.
 test("discovery and dispatch cover every registered workflow and nested structured inputs", async () => {
   const fixtures: Record<string, unknown> = {
-    "log-monitoring": {}, "message-extraction": {}, "screenshot-classification": {}, "screenshot-ingestion": {},
+    "log-monitoring": {}, "message-extraction": {}, "screenshot-ingestion": {},
     "safety-classification": { input: "hello" }, "weather-briefing": { city: "Lisbon" },
   };
   const seen: string[] = [];

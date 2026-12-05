@@ -178,7 +178,12 @@ export function loadHome(db: Db, now: Date = new Date(), surface: Surface = "des
       },
       {
         label: "Automation",
-        items: [{ label: "Workflows", count: workflowCount || null, dot: running ? "green" : null }],
+        items: [
+          { label: "Workflows", count: workflowCount || null, dot: running ? "green" : null },
+          // What screening withheld or stopped on, for a person to look over. No count:
+          // a row here is a record, not something waiting on an answer.
+          { label: "Screening", count: null, dot: null },
+        ],
       },
     ],
     agent: {

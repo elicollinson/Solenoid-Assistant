@@ -41,7 +41,8 @@ import { NotRunnableError, hasRunInFlight, isSkillRun, nextQueuedRun, queueWorkf
 import { ensureBuiltinSkills } from "./db/skills";
 import { useWorkflowRuntime } from "./workflows/v2/commands";
 import { linkCatalogSkills } from "./workflows/v2/link";
-import { sweepExpiredRuns } from "./workflows/v2/retention";
+import { sweepScreeningEvents } from "./db/queries/screening";
+import { retentionDays, sweepExpiredRuns } from "./workflows/v2/retention";
 import { createWorkflowRuntime, type WorkflowRuntime } from "./workflows/v2/runtime";
 import { inferenceHeld, inferenceStatus } from "./workflows/inferenceHold";
 import {
@@ -319,6 +320,9 @@ function sweep(): void {
   try {
     const cleared = sweepExpiredRuns(db);
     if (cleared) scheduler.info(`Cleared what ${cleared} finished workflow run(s) left behind`, { cleared });
+    // Screening records age out on the same clock.
+    const screened = sweepScreeningEvents(db, new Date(), retentionDays());
+    if (screened) scheduler.info(`Cleared ${screened} screening record(s) past retention`, { screened });
   } catch (error) {
     scheduler.warn(`could not clear expired workflow runs: ${error instanceof Error ? error.message : String(error)}`);
   }

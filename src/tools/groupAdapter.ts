@@ -1,3 +1,4 @@
+import { noteToolCall } from "../safety/screeningRecord";
 import {
   defineToolGroup as defineEngineToolGroup,
   type AgentTool as EngineAgentTool,
@@ -64,7 +65,10 @@ function adaptTool(tool: LegacyAgentTool): EngineAgentTool {
         parameters,
       },
     },
-    execute: (args, context) => tool.execute(args, context),
+    execute: (args, context) => {
+      noteToolCall(name, args);
+      return tool.execute(args, context);
+    },
   };
 }
 

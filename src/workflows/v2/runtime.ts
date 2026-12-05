@@ -40,6 +40,7 @@ import * as s from "../../db/schema";
 import { workflowSkillSource } from "../../db/skills";
 import { sendPush } from "../../pushover/delivery";
 import { createSecurityScreener } from "../../safety/modelArmor";
+import { withScreeningScope } from "../../safety/screeningRecord";
 import { compileToolCatalog, type ToolGroupName } from "../../tools/groupAdapter";
 import { chatBusy, inferenceHeld } from "../inferenceHold";
 import { resolvePermission } from "../permissions";
@@ -226,7 +227,9 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
           ),
         ),
       );
-    return surroundings.private ? privateSourceContext.run(true, traced) : traced();
+    // One scope per run, so a screen of a tool's output can say which call it was.
+    const scoped = () => withScreeningScope(traced);
+    return surroundings.private ? privateSourceContext.run(true, scoped) : scoped();
   };
 
   const notify = options.notify ?? (async (question: { id: string; title: string }) => {

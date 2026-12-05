@@ -27,6 +27,9 @@ import { withRunPermissions } from "./permissions";
 import { withRunGuidance, workflowGuidanceSchema } from "../core/runGuidance";
 import { withoutTurn } from "../chat/turn";
 import { z } from "zod";
+import { workflowCommands } from "./v2/commands";
+import { isSkillWorkflow } from "./v2/link";
+import { SkillRunArgsError, SkillRunRefused, cancelActiveRun, continueStoppedRun, requestSkillRun } from "./v2/runs";
 
 /** Thrown when the slug names nothing this database knows — HTTP 404. */
 export class UnknownWorkflowError extends Error {
@@ -327,9 +330,75 @@ export type RequestedRun =
  * whoever starts it. Runs already going are left to finish.
  */
 export function requestWorkflowRun(db: Db, slug: string, rawArgs: unknown, options: StartOptions = {}): RequestedRun {
+  const skillRun = requestIfSkillRun(db, slug, rawArgs, { ...options, trigger: options.trigger ?? "manual" });
+  if (skillRun) return skillRun;
   return inferenceHeld(db, options.now)
     ? { ...queueWorkflowRun(db, slug, rawArgs, { ...options, trigger: options.trigger ?? "manual" }), queued: true }
     : { ...startWorkflowRun(db, slug, rawArgs, options), queued: false };
+}
+
+/**
+ * A workflow whose work is a skill is not run here at all.
+ *
+ * Its run is written as `queued` and the worker's subagent queue takes it:
+ * a parent agent session that fans out to subagents (./v2/). That holds
+ * whoever asks, a person or the clock, so one limit governs everything that
+ * reaches the model from a workflow. Answers undefined for a workflow still
+ * run by the code in ./registry.ts.
+ *
+ * The refusals are the ones this file already has names for, so the route and
+ * the chat tool say the same thing about either kind of workflow.
+ */
+export function requestIfSkillRun(
+  db: Db,
+  slug: string,
+  rawArgs: unknown,
+  options: Pick<StartOptions, "now" | "trigger" | "guidance" | "source"> = {},
+): (QueuedRun & { queued: true }) | undefined {
+  const [workflow] = db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
+  if (!workflow || !isSkillWorkflow(db, workflow)) return undefined;
+  try {
+    const { runId, ordinal } = requestSkillRun(db, workflow, rawArgs, options);
+    return { runId, ordinal, coalesced: false, queued: true };
+  } catch (error) {
+    if (error instanceof SkillRunRefused) throw new NotRunnableError(slug, error.message.replace(/^.*can't be run: /, ""));
+    if (error instanceof SkillRunArgsError) throw new WorkflowArgsError(slug, error.message.replace(/^.*?": /, ""));
+    throw error;
+  }
+}
+
+/** Whether this slug's runs are a skill's, queued to the worker, rather than code run here. */
+export function isSkillRun(db: Db, slug: string): boolean {
+  const [workflow] = db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
+  return Boolean(workflow && isSkillWorkflow(db, workflow));
+}
+
+/**
+ * Stop whichever run of this workflow is going, whichever kind it is.
+ *
+ * A skill-run workflow's run is cancelled with everything under it: the
+ * parent, every subagent that has not finished, and the question a paused
+ * write was asking.
+ */
+export async function stopWorkflow(db: Db, slug: string, now: Date = new Date()): Promise<string> {
+  const [workflow] = db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
+  if (!workflow) throw new UnknownWorkflowError(slug);
+  if (!isSkillWorkflow(db, workflow)) return stopCurrentRun(db, slug, now);
+  const stopped = await cancelActiveRun(await workflowCommands(db), db, workflow);
+  if (!stopped) throw new NotRunningError(`Workflow "${slug}" has no run going`);
+  return stopped;
+}
+
+/** Continue a skill-run workflow's stopped run: held subagents are released and the parent gets a fresh budget. */
+export async function continueWorkflow(db: Db, slug: string): Promise<string> {
+  const [workflow] = db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
+  if (!workflow) throw new UnknownWorkflowError(slug);
+  try {
+    return await continueStoppedRun(await workflowCommands(db), db, workflow);
+  } catch (error) {
+    if (error instanceof SkillRunRefused) throw new NotRunningError(error.message);
+    throw error;
+  }
 }
 
 export interface QueuedRun {

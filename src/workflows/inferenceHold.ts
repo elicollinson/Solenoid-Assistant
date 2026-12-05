@@ -37,14 +37,51 @@ export interface InferenceHoldStatus {
   queued: number;
 }
 
-/** The holds that are still live: not released and not expired. */
+/** A hold a chat turn takes for itself. Told apart from the holds another project takes. */
+const CHAT_HOLDER = "chat:";
+
+/** The holds that are still live: not released and not expired. Chat's own are left out. */
 function liveHolds(db: Db, now: Date) {
   return db
     .select()
     .from(s.inferenceHolds)
     .where(and(isNull(s.inferenceHolds.releasedAt), gt(s.inferenceHolds.expiresAt, now)))
     .orderBy(asc(s.inferenceHolds.createdAt))
-    .all();
+    .all()
+    .filter((hold) => !hold.holder.startsWith(CHAT_HOLDER));
+}
+
+/**
+ * How long a chat turn's hold lasts if nothing releases it. A turn that
+ * outlives it simply stops holding the queue back; one whose process dies
+ * holds it for this long and no longer.
+ */
+const CHAT_HOLD_MINUTES = 10;
+
+/**
+ * Chat goes first.
+ *
+ * The server marks a conversation as talking for the length of a turn, and the
+ * worker's subagent queue claims nothing new while any is. Subagents already
+ * mid-call finish that call. This is its own kind of hold and never queues a
+ * run a person asks for: `inferenceHeld` does not see it.
+ */
+export function holdForChat(db: Db, conversationId: string, now: Date = new Date()): void {
+  holdInference(db, { holder: `${CHAT_HOLDER}${conversationId}`, reason: "a chat turn is running", minutes: CHAT_HOLD_MINUTES }, now);
+}
+
+export function releaseForChat(db: Db, conversationId: string, now: Date = new Date()): void {
+  releaseInference(db, `${CHAT_HOLDER}${conversationId}`, now);
+}
+
+/** Whether any conversation has a turn running. */
+export function chatBusy(db: Db, now: Date = new Date()): boolean {
+  return db
+    .select({ holder: s.inferenceHolds.holder })
+    .from(s.inferenceHolds)
+    .where(and(isNull(s.inferenceHolds.releasedAt), gt(s.inferenceHolds.expiresAt, now)))
+    .all()
+    .some((hold) => hold.holder.startsWith(CHAT_HOLDER));
 }
 
 /** Whether scheduled inference should wait. */

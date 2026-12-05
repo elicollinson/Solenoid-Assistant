@@ -30,6 +30,7 @@ export type ToolGroupName =
   | "imessage"
   | "photos"
   | "contacts"
+  | "collections"
   | "tavily"
   | "pushover"
   | "skills";

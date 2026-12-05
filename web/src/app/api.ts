@@ -338,6 +338,19 @@ export function stopWorkflow(slug: string): Promise<{ runId: string }> {
   return send(`/api/workflows/${encodeURIComponent(slug)}/stop`, "POST");
 }
 
+/**
+ * Continue the stopped run of a workflow whose work is a skill: subagents held
+ * at a checkpoint are released and the parent gets a fresh budget of steps.
+ */
+export function continueWorkflow(slug: string): Promise<{ runId: string }> {
+  return send(`/api/workflows/${encodeURIComponent(slug)}/continue`, "POST");
+}
+
+/** Approve the workflow's skill tree as it stands: every skill at its current revision. */
+export function approveWorkflow(slug: string): Promise<{ approved: { slug: string; revision: number }[] }> {
+  return send(`/api/workflows/${encodeURIComponent(slug)}/approve`, "POST");
+}
+
 /** Pause or resume, on the record rather than in this tab. */
 export function pauseWorkflow(slug: string, paused: boolean): Promise<{ paused: boolean }> {
   return send(`/api/workflows/${encodeURIComponent(slug)}/pause`, "POST", { paused });

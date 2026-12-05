@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { Button } from "../core/Button";
 import { MonoLabel } from "../core/MonoLabel";
 import { StatusMark } from "../core/StatusMark";
@@ -48,6 +48,7 @@ export function ApprovalBubble({
   busy = false,
   touch = false,
   onChoose,
+  children,
   style,
 }: {
   /** The short id you could read out: `ap/0824-2`. */
@@ -68,6 +69,8 @@ export function ApprovalBubble({
    *  two buttons side by side at 390px are two half-buttons. */
   touch?: boolean;
   onChoose?: (actionId: string) => void;
+  /** What is being approved, when it is more than facts can hold: a list, a tree. Drawn under the facts. */
+  children?: ReactNode;
   style?: CSSProperties;
 }) {
   const pending = !settled;
@@ -134,6 +137,8 @@ export function ApprovalBubble({
           ))}
         </div>
       ) : null}
+
+      {children}
 
       {hold ? <span style={{ font: "var(--text-mono)", color: "var(--text-3)" }}>{hold}</span> : null}
 

@@ -35,6 +35,15 @@ export interface EvidenceShotBody {
   text?: string;
 }
 
+/** An image the agent was given, shown as it is. */
+export interface EvidenceImageBody {
+  /** Where the image loads from. */
+  src: string;
+  /** The mono line under it: what kind of reference, its id, its hash. */
+  caption: string;
+  alt: string;
+}
+
 export interface EvidenceArticleBody {
   url: string;
   retrieved: string;
@@ -60,6 +69,7 @@ export interface EvidenceItem {
   email?: EvidenceEmailBody;
   shot?: EvidenceShotBody;
   article?: EvidenceArticleBody;
+  image?: EvidenceImageBody;
 }
 
 const KIND_LABEL: Record<string, string> = {
@@ -68,6 +78,7 @@ const KIND_LABEL: Record<string, string> = {
   screenshot: "screenshot",
   chat: "chat",
   article: "article",
+  image: "image",
 };
 
 const MONO_LABEL: CSSProperties = {
@@ -553,6 +564,47 @@ function Article({ item }: { item: EvidenceItem }) {
   );
 }
 
+/* The image itself, on the sunken plane the screenshot placeholder uses, with
+   its reference in mono beneath. Contained rather than cropped: what the agent
+   was given is the whole picture. A source that will not load says so in the
+   same frame instead of leaving a broken-image glyph. */
+function Image({ item }: { item: EvidenceItem }) {
+  const image = item.image;
+  const [failed, setFailed] = useState(false);
+  if (!image) return <Unknown item={item} />;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-5)" }}>
+      <div
+        style={{
+          background: "var(--surface-sunken)",
+          border: "var(--border)",
+          borderRadius: "var(--radius-card)",
+          minHeight: 200,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          overflow: "hidden",
+        }}
+      >
+        {failed ? (
+          <span style={{ font: "var(--text-mono)", color: "var(--text-4)", padding: "var(--sp-7)" }}>
+            The image is no longer kept.
+          </span>
+        ) : (
+          <img
+            src={image.src}
+            alt={image.alt}
+            loading="lazy"
+            onError={() => setFailed(true)}
+            style={{ display: "block", maxWidth: "100%", maxHeight: "70vh", objectFit: "contain" }}
+          />
+        )}
+      </div>
+      <span style={{ font: "var(--text-mono)", color: "var(--text-4)", overflowWrap: "anywhere" }}>{image.caption}</span>
+    </div>
+  );
+}
+
 function Unknown({ item }: { item: EvidenceItem }) {
   return <p style={PROSE}>I kept a reference to this but can&rsquo;t render it here: {item.ref}</p>;
 }
@@ -563,4 +615,5 @@ const BODIES: Record<string, (props: { item: EvidenceItem }) => ReactNode> = {
   email: Email,
   screenshot: Screenshot,
   article: Article,
+  image: Image,
 };

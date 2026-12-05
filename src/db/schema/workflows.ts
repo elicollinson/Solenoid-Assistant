@@ -4,6 +4,7 @@ import { check, index, integer, sqliteTable, text, uniqueIndex, type AnySQLiteCo
 import { APP_TZ, ACTOR, AUTHOR, LOG_LEVEL, RUN_STATE, STEP_STATE, inList, json, ts, tsReq } from "./_shared";
 import { entityId, entityRefNull } from "./entities";
 import { conversations } from "./conversations";
+import { skills } from "./skills";
 
 export const TRIGGER_KIND = ["schedule", "on_demand", "event"] as const;
 
@@ -19,6 +20,20 @@ export const workflows = sqliteTable("workflows", {
   currentVersionId: text(),
   lastRunId: text(),
   createdAt: tsReq(),
+  /**
+   * The skill a run of this workflow is a run of. Null for a workflow still
+   * run by code in ../../workflows/registry.ts.
+   */
+  skillId: text().references(() => skills.id, { onDelete: "set null" }),
+  /** Parameters bound to the skill, under any a trigger passes. */
+  params: json<Record<string, unknown>>().notNull().default(sql`'{}'`),
+  /**
+   * The skill tree as it stood when a person approved it: skill slug to
+   * revision. A skill in the tree at another revision means the workflow needs
+   * approving again before it runs.
+   */
+  approvedTree: json<Record<string, number>>(),
+  approvedAt: ts(),
 }, (t) => [
   check("workflows_trigger_check", inList(t.triggerKind, TRIGGER_KIND)),
   uniqueIndex("workflows_slug").on(t.slug),

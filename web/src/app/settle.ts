@@ -71,3 +71,15 @@ export function isDeferredWrite(home: HomePayload | null, actionId: string, item
   }
   return false;
 }
+
+/**
+ * Whether this button answers a write a workflow's subagents are paused on.
+ *
+ * Told by what the button carries rather than by its neighbours: each of the
+ * three says which run and which capability it answers, and every one of them
+ * has to reach the server, since the answer releases those subagents or fails
+ * them there.
+ */
+export function isRunPermission(action: HomeAction): boolean {
+  return (action.effect as { kind?: unknown } | null)?.kind === "run_permission";
+}

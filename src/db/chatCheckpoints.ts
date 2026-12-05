@@ -1,7 +1,13 @@
 import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
+import type { Message } from "@ag-ui/core";
 import {
+  CheckpointFolds,
   SOLENOID_METADATA_KEY,
   deriveSessionTitle,
+  foldBackwards,
+  foldRecords,
+  parseFolded,
+  type ChatMessage,
   type CheckpointRecord,
   type CheckpointStore,
   type LoadedSession,
@@ -62,7 +68,11 @@ function toSessionSummary(row: typeof s.chatSessions.$inferSelect): SessionSumma
   };
 }
 
-function toCheckpointRecord(row: typeof s.chatCheckpoints.$inferSelect): CheckpointRecord {
+/** The latest row's own fields, with the session's lists as folded from every row. */
+function toCheckpointRecord(
+  row: typeof s.chatCheckpoints.$inferSelect,
+  lists: SessionLists,
+): CheckpointRecord {
   return {
     sessionId: row.sessionId,
     seq: row.seq,
@@ -71,11 +81,78 @@ function toCheckpointRecord(row: typeof s.chatCheckpoints.$inferSelect): Checkpo
     deviceName: row.deviceName,
     committed: Boolean(row.committed),
     turnStartSeq: row.turnStartSeq,
-    transcript: row.transcript,
-    thread: row.thread,
+    transcript: lists.transcript,
+    thread: lists.thread,
     ...(row.pending != null ? { pending: row.pending } : {}),
     createdAt: row.createdAt,
   };
+}
+
+/** A session's two lists as they stand. */
+export interface SessionLists {
+  transcript: ChatMessage[];
+  thread: Message[];
+}
+
+/** A session's stored records, oldest first. */
+function storedRecords(conn: DbLike, sessionId: string) {
+  return conn
+    .select({ transcript: s.chatCheckpoints.transcript, thread: s.chatCheckpoints.thread })
+    .from(s.chatCheckpoints)
+    .where(eq(s.chatCheckpoints.sessionId, sessionId))
+    .orderBy(asc(s.chatCheckpoints.seq))
+    .all();
+}
+
+/**
+ * A session's transcript and thread, folded from its checkpoint records.
+ *
+ * The one way to read them. A row holds a change, so taking `transcript` or
+ * `thread` off the newest row gives the last step alone, not the conversation.
+ */
+export function loadSessionLists(db: DbLike, sessionId: string): SessionLists {
+  const folded = foldRecords(storedRecords(db, sessionId));
+  return {
+    transcript: parseFolded<ChatMessage>(folded.transcript),
+    thread: parseFolded<Message>(folded.thread),
+  };
+}
+
+/** How many of a session's newest records are read first when only its tail is wanted. */
+const TAIL_RECORDS = 12;
+
+/**
+ * The newest element of one of a session's lists that `wanted` accepts.
+ *
+ * Read from the end: the conversation list wants the last thing said in each
+ * of thirty conversations, which is in the last record or two of each, and
+ * folding thirty whole logs to find it would be the cost this format removed.
+ */
+export function findInSessionTail<T, R>(
+  db: DbLike,
+  sessionId: string,
+  list: "transcript" | "thread",
+  wanted: (element: T) => R | undefined,
+): R | undefined {
+  const column = list === "transcript" ? s.chatCheckpoints.transcript : s.chatCheckpoints.thread;
+  const newest = (limit?: number) => {
+    const query = db
+      .select({ stored: column })
+      .from(s.chatCheckpoints)
+      .where(eq(s.chatCheckpoints.sessionId, sessionId))
+      .orderBy(desc(s.chatCheckpoints.seq));
+    return (limit ? query.limit(limit) : query).all().map((row) => row.stored);
+  };
+  const search = (records: unknown[]): R | undefined => {
+    for (const element of foldBackwards<T>(records)) {
+      const found = wanted(element);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  const recent = newest(TAIL_RECORDS);
+  // Fewer than asked for is the whole log; otherwise look further only on a miss.
+  return search(recent) ?? (recent.length < TAIL_RECORDS ? undefined : search(newest()));
 }
 
 function extractVoiceMetadata(
@@ -111,13 +188,16 @@ function extractVoiceMetadata(
  * inside `data/solenoid.db` (`STRICT` tables `chat_sessions` & `chat_checkpoints`).
  */
 export class DrizzleCheckpointStore implements CheckpointStore {
+  /** Each session's lists as last saved, so a save is compared with memory rather than re-read. */
+  private readonly folds = new CheckpointFolds();
+
   constructor(readonly db: Db) {}
 
   save(input: SaveCheckpointInput): Promise<SavedCheckpointMeta> {
     const nowDate = new Date();
     const now = nowDate.toISOString();
 
-    const meta = this.db.transaction((tx): SavedCheckpointMeta => {
+    const write = (tx: Tx): SavedCheckpointMeta => {
       const existing = tx
         .select({
           lastSeq: s.chatSessions.lastSeq,
@@ -127,8 +207,15 @@ export class DrizzleCheckpointStore implements CheckpointStore {
         .where(eq(s.chatSessions.id, input.sessionId))
         .get();
 
-      const seq = (existing?.lastSeq ?? 0) + 1;
+      const lastSeq = existing?.lastSeq ?? 0;
+      const seq = lastSeq + 1;
       const turnStartSeq = input.turnStartSeq ?? seq;
+      // The server and the worker are separate processes over one file: the
+      // fold is stamped with the seq it stands at, and re-read when that is
+      // not the stored one.
+      const delta = this.folds.delta(input.sessionId, lastSeq, input, () =>
+        storedRecords(tx, input.sessionId),
+      );
       const title =
         input.title ??
         (existing?.title && existing.title !== "Untitled session"
@@ -171,8 +258,8 @@ export class DrizzleCheckpointStore implements CheckpointStore {
           deviceName: input.device.name,
           committed: Boolean(input.committed),
           turnStartSeq,
-          transcript: [...input.transcript],
-          thread: [...input.thread],
+          transcript: delta.transcript,
+          thread: delta.thread,
           pending: input.pending ?? null,
           createdAt: now,
         })
@@ -218,9 +305,15 @@ export class DrizzleCheckpointStore implements CheckpointStore {
       }
 
       return { seq, turnStartSeq };
-    });
+    };
 
-    return Promise.resolve(meta);
+    try {
+      return Promise.resolve(this.db.transaction(write));
+    } catch (error) {
+      // The delta was worked out against memory the failed write never reached.
+      this.folds.forget(input.sessionId);
+      return Promise.reject(error);
+    }
   }
 
   load(sessionIdOrPrefix: string): Promise<LoadedSession | undefined> {
@@ -283,7 +376,7 @@ export class DrizzleCheckpointStore implements CheckpointStore {
     if (!cpRow) return undefined;
     return {
       session: toSessionSummary(sessionRow),
-      checkpoint: toCheckpointRecord(cpRow),
+      checkpoint: toCheckpointRecord(cpRow, loadSessionLists(this.db, sessionRow.id)),
     };
   }
 
@@ -344,11 +437,23 @@ export class DrizzleCheckpointStore implements CheckpointStore {
   reconcileOrphaned(): Promise<ReconciledSession[]> {
     const now = new Date().toISOString();
 
+    // Immediate: this reads then writes, and a deferred transaction's upgrade
+    // to a write lock fails with SQLITE_BUSY at once instead of waiting out
+    // busy_timeout while the worker takes back its own runs at the same boot.
     const reconciled = this.db.transaction((tx): ReconciledSession[] => {
+      // Sessions of workflow agent runs are the worker's: its take-back reads
+      // their status and checkpoint to decide whether a child that already
+      // wrote is failed rather than carried on. Rewriting them here first
+      // would turn that guard off.
       const running = tx
         .select({ id: s.chatSessions.id, status: s.chatSessions.status })
         .from(s.chatSessions)
-        .where(eq(s.chatSessions.status, "running"))
+        .where(
+          and(
+            eq(s.chatSessions.status, "running"),
+            sql`not exists (select 1 from ${s.agentRuns} where ${s.agentRuns.sessionId} = ${s.chatSessions.id})`,
+          ),
+        )
         .all();
 
       const results: ReconciledSession[] = [];
@@ -382,14 +487,25 @@ export class DrizzleCheckpointStore implements CheckpointStore {
       }
 
       return results;
-    });
+    }, { behavior: "immediate" });
 
     return Promise.resolve(reconciled);
   }
 
   delete(sessionId: string): Promise<void> {
     this.db.delete(s.chatSessions).where(eq(s.chatSessions.id, sessionId)).run();
+    this.folds.forget(sessionId);
     return Promise.resolve();
+  }
+
+  /** Bytes a session's checkpoints occupy, for measuring how storage grows. */
+  storedBytes(sessionId: string): number {
+    const row = this.db
+      .select({ bytes: sql<number>`sum(length(${s.chatCheckpoints.transcript}) + length(${s.chatCheckpoints.thread}))` })
+      .from(s.chatCheckpoints)
+      .where(eq(s.chatCheckpoints.sessionId, sessionId))
+      .get();
+    return row?.bytes ?? 0;
   }
 
   close(): Promise<void> {

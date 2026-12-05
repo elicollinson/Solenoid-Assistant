@@ -14,7 +14,7 @@ import type { ChatMessage, PendingInterrupt } from "@elicollinson/solenoid-engin
 import { and, asc, desc, eq, inArray, isNotNull, isNull, notInArray } from "drizzle-orm";
 import type { Db } from "../index";
 import * as s from "../schema";
-import { APPROVAL_META_LABEL, parseApprovalMeta } from "../chatCheckpoints";
+import { APPROVAL_META_LABEL, findInSessionTail, loadSessionLists, parseApprovalMeta } from "../chatCheckpoints";
 import { hydrateTurnsFromThread } from "../../chat/translator";
 import type { Surface } from "../../shared/surface";
 import type {
@@ -86,29 +86,20 @@ function settledLine(
   return chosen.approves ? `You said "${chosen.label}".` : `You said "${chosen.label}" — nothing was written.`;
 }
 
-function tailFromCheckpoint(
-  transcript: readonly ChatMessage[] | null | undefined,
-  thread: readonly Message[] | null | undefined,
-): { body: string; by: string | null } | undefined {
-  if (transcript?.length) {
-    for (let i = transcript.length - 1; i >= 0; i--) {
-      const m = transcript[i];
-      if (!m) continue;
-      if ((m.role === "assistant" || m.role === "user") && typeof m.content === "string" && m.content.trim()) {
-        return { body: m.content, by: m.role === "user" ? "user" : "agent" };
-      }
-    }
-  }
-  if (thread?.length) {
-    for (let i = thread.length - 1; i >= 0; i--) {
-      const m = thread[i];
-      if (!m) continue;
-      if ((m.role === "assistant" || m.role === "user") && typeof m.content === "string" && m.content.trim()) {
-        return { body: m.content, by: m.role === "user" ? "user" : "agent" };
-      }
-    }
-  }
-  return undefined;
+/**
+ * The last thing said in a session, by either side: from the model's
+ * transcript, else from the thread. Read from the end of the checkpoint log,
+ * which holds changes rather than copies (see ../chatCheckpoints.ts).
+ */
+function tailFromCheckpoint(db: Db, sessionId: string): { body: string; by: string | null } | undefined {
+  const said = (m: ChatMessage | Message) =>
+    (m.role === "assistant" || m.role === "user") && typeof m.content === "string" && m.content.trim()
+      ? { body: m.content, by: m.role === "user" ? "user" : "agent" }
+      : undefined;
+  return (
+    findInSessionTail<ChatMessage, { body: string; by: string }>(db, sessionId, "transcript", said) ??
+    findInSessionTail<Message, { body: string; by: string }>(db, sessionId, "thread", said)
+  );
 }
 
 /**
@@ -162,24 +153,16 @@ export function loadConversations(
       .filter((id): id is string => Boolean(id)),
   );
 
-  // Join top-level `chat_sessions` with their latest `chat_checkpoints` row in one pass.
+  // The top-level `chat_sessions` behind these conversations. What was last
+  // said in each is read from its checkpoint log below, a session at a time.
   const checkpointRows = db
     .select({
       sessionId: s.chatSessions.id,
       title: s.chatSessions.title,
       status: s.chatSessions.status,
       updatedAt: s.chatSessions.updatedAt,
-      transcript: s.chatCheckpoints.transcript,
-      thread: s.chatCheckpoints.thread,
     })
     .from(s.chatSessions)
-    .leftJoin(
-      s.chatCheckpoints,
-      and(
-        eq(s.chatCheckpoints.sessionId, s.chatSessions.id),
-        eq(s.chatCheckpoints.seq, s.chatSessions.lastSeq),
-      ),
-    )
     .where(and(inArray(s.chatSessions.id, ids), isNull(s.chatSessions.parentId)))
     .all();
   const checkpointById = new Map(checkpointRows.map((row) => [row.sessionId, row]));
@@ -205,7 +188,7 @@ export function loadConversations(
 
   const conversations: ChatConversationRow[] = rows.map((row): ChatConversationRow => {
     const cp = checkpointById.get(row.id);
-    const tail = cp ? tailFromCheckpoint(cp.transcript, cp.thread) : last.get(row.id);
+    const tail = cp ? tailFromCheckpoint(db, row.id) : last.get(row.id);
     const cpTitle = cp?.title && cp.title !== "Untitled session" ? cp.title : null;
     const stampAt =
       row.lastMessageAt ?? (cp?.updatedAt ? new Date(cp.updatedAt) : null) ?? row.startedAt ?? now;
@@ -284,16 +267,17 @@ export function loadChat(
     .where(eq(s.conversations.id, conversationId))
     .get();
 
-  const latestCheckpoint = db
-    .select({
-      thread: s.chatCheckpoints.thread,
-      pending: s.chatCheckpoints.pending,
-    })
+  // `pending` is the newest row's own; the thread is folded from every row.
+  const newest = db
+    .select({ pending: s.chatCheckpoints.pending })
     .from(s.chatCheckpoints)
     .where(eq(s.chatCheckpoints.sessionId, conversationId))
     .orderBy(desc(s.chatCheckpoints.seq))
     .limit(1)
     .get();
+  const latestCheckpoint = newest
+    ? { pending: newest.pending, thread: loadSessionLists(db, conversationId).thread }
+    : undefined;
 
   if (latestCheckpoint) {
     const sessionRow = db

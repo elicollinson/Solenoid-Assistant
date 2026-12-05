@@ -14,16 +14,23 @@
 // is, including where the catalog disagrees — see `upsertSchedule` in
 // src/workflows/sync.ts.
 import { DEFAULT_DB_PATH, initDb } from "../src/db";
+import { ensureBuiltinSkills } from "../src/db/skills";
 import { syncWorkflowCatalog } from "../src/workflows/sync";
+import { linkCatalogSkills } from "../src/workflows/v2/link";
 
 const args = process.argv.slice(2);
 const path = args.find(arg => !arg.startsWith("--")) ?? DEFAULT_DB_PATH;
 const db = initDb(path);
 
 const { added, updated } = syncWorkflowCatalog(db, new Date(), { registerOnly: args.includes("--register-only") });
+// The rows now exist, so the workflows whose work is a skill can be pointed at
+// it. Additive, like the sync: one already linked is left alone.
+ensureBuiltinSkills(db);
+const { linked } = linkCatalogSkills(db);
 console.log(
   `synced ${path} — ${added} added, ${updated} updated. ` +
-    "Schedules already in the database were left alone.",
+    "Schedules already in the database were left alone." +
+    (linked.length ? ` Linked to their skill: ${linked.join(", ")}.` : ""),
 );
 
 db.$client.close();

@@ -13,25 +13,7 @@ import {
   listSkills,
   updateSkill,
 } from "../db/skills";
-import type { ToolGroupContext } from "./groups";
-
-const VALID_GROUPS = [
-  "recommendations",
-  "reminders",
-  "calendar",
-  "workflows",
-  "logs",
-  "github",
-  "knowledge",
-  "activity",
-  "okf",
-  "imessage",
-  "photos",
-  "contacts",
-  "tavily",
-  "pushover",
-  "skills",
-] as const;
+import { TOOL_GROUP_CATALOG, type ToolGroupContext } from "./groups";
 
 const slugSchema = z
   .string()
@@ -42,20 +24,89 @@ const slugSchema = z
     "Must start with a lowercase letter and contain only a-z, 0-9, _ or - (e.g. 'morning-briefing')",
   );
 
-const toolGroupsSchema = z
-  .array(z.enum(VALID_GROUPS))
-  .describe("Optional Solenoid tool groups unlocked when this skill runs (empty array for pure prose skills)");
+const paramValue = z.union([z.string(), z.number(), z.boolean()]);
+const inputFieldSchema = z.union([
+  z.strictObject({
+    name: z.string().min(1),
+    label: z.string().min(1),
+    kind: z.enum(["text", "number", "boolean"]),
+    required: z.boolean().optional(),
+    default: paramValue.optional(),
+    help: z.string().optional(),
+  }),
+  z.strictObject({
+    name: z.string().min(1),
+    label: z.string().min(1),
+    kind: z.literal("ref"),
+    accepts: z.array(z.enum(["text", "image", "audio"])).min(1),
+    required: z.boolean().optional(),
+    max: z.number().int().min(1).max(100).optional(),
+    help: z.string().optional(),
+  }),
+]);
+const outputFieldSchema = z.union([
+  z.strictObject({
+    name: z.string().min(1),
+    kind: z.enum(["text", "number", "boolean"]),
+    description: z.string().optional(),
+    required: z.boolean().optional(),
+  }),
+  z.strictObject({
+    name: z.string().min(1),
+    kind: z.literal("enum"),
+    values: z.array(z.string().min(1)).min(1),
+    description: z.string().optional(),
+    required: z.boolean().optional(),
+  }),
+]);
+
+/**
+ * The fields that say how a skill runs unattended, as a workflow or as a
+ * subagent of one. All optional: a skill used only in chat needs none.
+ */
+const unattendedFields = {
+  capabilities: z
+    .array(z.string().regex(/^[a-z][a-z0-9-]*\.write$/, "A capability looks like 'collections.write'"))
+    .optional()
+    .describe("The writes this skill may attempt when it runs unattended, e.g. ['collections.write']. Declaring one grants nothing: the person approves each separately. A write not declared here is refused."),
+  inputs: z
+    .array(inputFieldSchema)
+    .optional()
+    .describe("What the skill takes. Plain parameters are kind text, number or boolean. Content (an image, a block of text) is one field of kind 'ref' with the media it accepts; content is never a parameter."),
+  output: z
+    .array(outputFieldSchema)
+    .optional()
+    .describe("What the skill answers with when it runs unattended. A field of kind 'enum' is tallied for the workflow that queued it. Omit for a skill whose answer is its text."),
+  maxSteps: z
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe("Model calls per turn when it runs unattended. The only limit: there is no time limit. Defaults to 25."),
+  subagentSkills: z
+    .array(slugSchema)
+    .optional()
+    .describe("Slugs of the skills this one may queue as subagents. Only a workflow's parent skill names any."),
+};
 
 export function skillsGroup(context: ToolGroupContext) {
+  // Read from the catalog when the group is built, not kept by hand: a group
+  // added there is at once one a skill may name. Inside the factory because
+  // ./groups.ts imports this file.
+  const toolGroupsSchema = z
+    .array(z.enum(Object.keys(TOOL_GROUP_CATALOG) as [string, ...string[]]))
+    .describe("Solenoid tool groups the skill uses. In chat they unlock with the skill; when the skill runs unattended they are its whole tool set. Empty for a pure prose skill.");
+
   return defineToolGroup({
     name: "skills",
     title: "Reusable skills",
     summary:
       "Read, create, update, or remove reusable Solenoid skills and slash commands stored in the local skills table.",
     purpose:
-      "Skills are reusable playbooks stored in SQLite that Solenoid can load on demand via open_skill or invoke directly via /<slug> in chat. Each skill holds a concise trigger description, full instructions, and optional paired tool groups.",
+      "Skills are reusable playbooks stored in SQLite that Solenoid can load on demand via open_skill or invoke directly via /<slug> in chat. Each skill holds a concise trigger description, full instructions, and optional paired tool groups. A skill is also the definition of a workflow's work: the same record says which writes it may attempt unattended, what it takes, what it answers with and which skills it may queue as subagents.",
     guidance:
-      "Always call skills_list before creating a new skill to avoid duplicates and match existing conventions. Creating, updating, or deleting a skill is a write and will pause for the user's explicit approval. Built-in skills may be updated or disabled but cannot be deleted.",
+      "Always call skills_list before creating a new skill to avoid duplicates and match existing conventions. Creating, updating, or deleting a skill is a write and will pause for the user's explicit approval. Built-in skills may be updated or disabled but cannot be deleted. Editing a skill bumps its revision: work already queued against it fails as 'skill changed', and any workflow with it in its tree needs approving again before it runs. A skill never grants itself anything: capabilities only declare what it may attempt.",
     shape: {
       singular: "skill",
       spine: describeTable(s.skills, {
@@ -68,6 +119,12 @@ export function skillsGroup(context: ToolGroupContext) {
         slashCommand: "Whether /<slug> direct invocation is enabled in chat",
         enabled: "Whether the skill is active and discoverable",
         source: "'builtin' for seeded defaults or 'user' for custom skills",
+        capabilities: "JSON list of the writes it may attempt unattended, e.g. collections.write; a declaration, not a grant",
+        inputs: "JSON list of its input fields: plain parameters, and at most one 'ref' field for content",
+        output: "JSON list of the fields of its unattended answer, or null when its answer is its text",
+        maxSteps: "Model calls per turn when it runs unattended",
+        subagentSkills: "JSON list of skill slugs it may queue as subagents",
+        revision: "Incremented on every edit to what the skill is or does",
         createdAt: null,
         updatedAt: null,
       }),
@@ -94,6 +151,9 @@ export function skillsGroup(context: ToolGroupContext) {
               slashCommand: skill.slashCommand,
               enabled: skill.enabled,
               source: skill.source,
+              capabilities: skill.capabilities,
+              subagentSkills: skill.subagentSkills,
+              revision: skill.revision,
             }),
           ),
         }),
@@ -125,6 +185,12 @@ export function skillsGroup(context: ToolGroupContext) {
               slashCommand: skill.slashCommand,
               enabled: skill.enabled,
               source: skill.source,
+              capabilities: skill.capabilities,
+              inputs: skill.inputs,
+              output: skill.output ?? null,
+              maxSteps: skill.maxSteps,
+              subagentSkills: skill.subagentSkills,
+              revision: skill.revision,
             },
           };
         },
@@ -155,22 +221,18 @@ export function skillsGroup(context: ToolGroupContext) {
             .optional()
             .default(true)
             .describe("Expose as /<slug> in the chat slash picker (defaults to true)"),
+          ...unattendedFields,
         }),
         execute: (args) => {
-          const created = createSkill(context.db, {
-            slug: args.slug,
-            title: args.title,
-            description: args.description,
-            instructions: args.instructions,
-            toolGroups: args.toolGroups,
-            slashCommand: args.slashCommand,
-          });
+          const created = createSkill(context.db, args);
           return {
             created: true,
             slug: created.slug,
             title: created.title,
             slashCommand: created.slashCommand,
             toolGroups: created.toolGroups,
+            capabilities: created.capabilities,
+            revision: created.revision,
           };
         },
       }),
@@ -187,6 +249,7 @@ export function skillsGroup(context: ToolGroupContext) {
           toolGroups: toolGroupsSchema.optional(),
           slashCommand: z.boolean().optional(),
           enabled: z.boolean().optional(),
+          ...unattendedFields,
         }),
         execute: ({ slug, ...patch }) => {
           const updated = updateSkill(context.db, slug, patch);
@@ -197,6 +260,8 @@ export function skillsGroup(context: ToolGroupContext) {
             enabled: updated.enabled,
             slashCommand: updated.slashCommand,
             toolGroups: updated.toolGroups,
+            capabilities: updated.capabilities,
+            revision: updated.revision,
           };
         },
       }),

@@ -8,7 +8,7 @@
 // What is not derivable is the agent's prose (the summary, the write-up, the
 // standing instruction) and the lifetime tallies, which count runs the database
 // keeps no rows for. Those are read as written.
-import { and, asc, desc, eq, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "../index";
 import * as s from "../schema";
 import type {
@@ -33,6 +33,7 @@ import { resolvePermission } from "../../workflows/permissions";
 import { capitalise, clock, duration, logStamp, minutesAgo, shortDay, spell, stamp, stampLong } from "./_format";
 import { narrativeBySubject, narrativeFor } from "./_narrative";
 import { surfaceNote } from "./_surface";
+import { agentRunsOf, runReferences, runTrace, skillTreeOf, subagentCounts } from "./workflowRuns";
 
 export type * from "../../shared/workflows";
 
@@ -300,6 +301,14 @@ export function loadWorkflow(
       .map((r) => r.capability),
   ]);
 
+  // A workflow whose work is a skill: the tree a person approves, and where
+  // the latest run's subagents stand.
+  const skill = skillTreeOf(db, workflow);
+  for (const item of skill?.skills ?? []) {
+    for (const declared of item.capabilities) capabilities.add(declared.capability);
+  }
+  const agents = latest ? agentRunsOf(db, latest.id) : undefined;
+
   const permissions: WorkflowPermissionItem[] = [...capabilities].map((cap) => {
     const info = writeCapabilityInfo(cap);
     const resolved = resolvePermission(db, workflow.id, cap);
@@ -332,10 +341,14 @@ export function loadWorkflow(
     runnable: catalogued != null,
     inputs: catalogued ? [...catalogued.inputs] : [],
     progress:
-      latest?.state === "running" && latest.stepIndex != null && latest.stepTotal != null
+      // A run waiting on you is still part-way through its subagents.
+      (latest?.state === "running" || (latest?.state === "attention" && agents)) && latest.stepIndex != null && latest.stepTotal != null
         ? { value: latest.stepIndex, total: latest.stepTotal }
         : null,
     executions: runs.map((run) => execution(db, run, now)),
+    skill,
+    subagents: agents ? subagentCounts(agents.children) : null,
+    stopped: agents?.parent.state === "stopped" ? (agents.parent.error ?? "it stopped") : null,
   };
 }
 
@@ -357,12 +370,30 @@ function statsFor(db: Db, workflow: Workflow, latest: Run | undefined, gateOpene
 
   if (stats.length === 0) {
     const runs = db
-      .select({ state: s.workflowRuns.state })
+      .select({ id: s.workflowRuns.id, state: s.workflowRuns.state })
       .from(s.workflowRuns)
       .where(eq(s.workflowRuns.workflowId, workflow.id))
       .all();
+    // A skill-run is `done` once its parent has heard every subagent, however
+    // they ended, so a done run is clean only if no subagent's key was left
+    // failed: one that failed and was retried to done still counts.
+    const unclean = new Set(
+      db
+        .select({ rootId: s.agentRuns.rootId })
+        .from(s.agentRuns)
+        .where(
+          and(
+            eq(s.agentRuns.workflowId, workflow.id),
+            eq(s.agentRuns.role, "child"),
+            inArray(s.agentRuns.state, ["failed", "dead"]),
+            sql`not exists (select 1 from ${s.agentRuns} b where b.root_id = ${s.agentRuns.rootId} and b.key = ${s.agentRuns.key} and b.role = 'child' and b.state = 'done')`,
+          ),
+        )
+        .all()
+        .map((r) => r.rootId),
+    );
     stats.push({ label: "Runs", value: String(runs.length) });
-    stats.push({ label: "Clean runs", value: String(runs.filter((r) => r.state === "done").length) });
+    stats.push({ label: "Clean runs", value: String(runs.filter((r) => r.state === "done" && !unclean.has(r.id)).length) });
   }
 
   const [median] = db
@@ -438,6 +469,22 @@ function detailFor(db: Db, run: Run): WorkflowRunDetail | null {
         .map((m) => ({ who: (m.sentBy === "user" ? "you" : "agent") as "you" | "agent", text: m.body }))
     : [];
 
+  // A skill's run keeps its parent and subagents as agent runs, not as steps:
+  // the tree, the result and the references are read off those.
+  const agents = agentRunsOf(db, run.id);
+  if (agents) {
+    const output = agents.parent.output;
+    return {
+      prose,
+      output: output === undefined || output === null ? null : typeof output === "string" ? output : JSON.stringify(output, null, 2),
+      calls: [],
+      trace: runTrace(agents.parent, agents.children),
+      logs,
+      transcript,
+      references: runReferences(agents.children),
+    };
+  }
+
   if (steps.length === 0 && prose.length === 0 && logs.length === 0 && transcript.length === 0) return null;
 
   // What the workflow handed back. The runner keeps it on the run's top-level
@@ -480,6 +527,7 @@ function detailFor(db: Db, run: Run): WorkflowRunDetail | null {
     trace: byParent.get(null) ?? [],
     logs,
     transcript,
+    references: [],
   };
 }
 

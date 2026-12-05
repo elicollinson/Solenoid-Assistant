@@ -30,6 +30,9 @@ export function renderIssue(input: z.infer<typeof incidentSchema>, evidence: Evi
   ].join("\n\n");
 }
 
+/** The model called a tool wrongly. Nothing was read or written, so the scan is not marked as failed. */
+export class MistakenCall extends Error {}
+
 export function createMonitorTools(options: {
   collection: Awaited<ReturnType<typeof collect>>; state: MonitorState; github: GitHubIssues;
   owner: string; dryRun: boolean;
@@ -46,7 +49,9 @@ export function createMonitorTools(options: {
   let failure: unknown;
   // A failed read/write must make the run incomplete even if the agent elects
   // to finish after receiving the tool error. No hidden checkpoint advancement.
-  const guarded = <T,>(fn: () => Promise<T>): Promise<T> => fn().catch(error => { failure = error; throw error; });
+  // A call the model got wrong (an ID that is not in the scan, a step out of order) read and wrote nothing,
+  // so it is told and may go on. Counting it as a failure cost a whole scan for one mistyped ID.
+  const guarded = <T,>(fn: () => Promise<T>): Promise<T> => fn().catch(error => { if (!(error instanceof MistakenCall)) failure = error; throw error; });
   const tools = [
     defineTool({ name: "logs_recent", kind: "read", description: "Read the complete recent scan summary and evidence patterns across every observed service, with collection coverage and gaps.", schema: z.object({}), execute: () => {
       recentRead = true;
@@ -56,7 +61,7 @@ export function createMonitorTools(options: {
       schema: z.object({ evidenceId: z.string(), seconds: z.number().int().min(1).max(120) }),
       execute: ({ evidenceId, seconds }) => guarded(async () => {
         const e = evidence.get(evidenceId);
-        if (!e || !recentRead) throw new Error("Read logs_recent and select a known evidence ID first");
+        if (!e || !recentRead) throw new MistakenCall("That is not an evidence pattern ID from this scan. Read the scan and use one of its pattern IDs.");
         return collect(Math.max(Date.parse(collection.from), Date.parse(e.first) - seconds * 1000), Math.min(Date.parse(collection.to), Date.parse(e.first) + seconds * 1000), {
           signal: current(), maxRows: 10000, maxGroups: 300, expectedServices: [], query: options.query,
         });
@@ -74,15 +79,15 @@ export function createMonitorTools(options: {
       schema: incidentSchema,
       execute: input => guarded(async () => {
         current().throwIfAborted();
-        if (!recentRead || !issues) throw new Error("Read logs_recent and github_find_issues before creating/linking incidents");
+        if (!recentRead || !issues) throw new MistakenCall("Read the scan and call github_find_issues before creating or linking an incident.");
         const ids = [...new Set(input.evidenceIds)];
-        const selected = ids.map(id => { const e = evidence.get(id); if (!e) throw new Error("Unknown evidence ID"); return e; });
+        const selected = ids.map(id => { const e = evidence.get(id); if (!e) throw new MistakenCall("Unknown evidence ID"); return e; });
         state.renew(owner);
         const previous = ids.map(id => state.incident(id));
         const local = previous.find(p => p?.status === "linked");
         const remote = issues.find(issue => ids.some(id => issue.body.includes(marker(state.scope, id))));
         const existing = input.existingIssueNumber === null ? undefined : issues.find(i => i.number === input.existingIssueNumber);
-        if (input.existingIssueNumber !== null && !existing) throw new Error("Existing issue must come from this repository's issue listing");
+        if (input.existingIssueNumber !== null && !existing) throw new MistakenCall("Existing issue must come from this repository's issue listing");
         const match = local?.issueNumber && local.issueUrl ? { number: local.issueNumber, url: local.issueUrl } : remote ?? existing;
         if (match) {
           if (!dryRun) state.link(ids, match);

@@ -363,7 +363,9 @@ export const EXTRACT_CONVERSATION_SKILL: Skill = defineSkill({
     { name: "actionItems", kind: "text", required: false, description: "The action items, one per line. Leave out if there are none." },
     { name: "summary", kind: "text", description: "A summary of the conversation, shorter than the conversation itself." },
   ],
-  maxSteps: 20,
+  // Fifty messages can touch several memories, and each is a search, a read and a write.
+  // Twenty turns ran out on two of ten ranges in the first real run.
+  maxSteps: 40,
   slashCommand: false,
   enabled: true,
   source: "builtin",
@@ -460,7 +462,7 @@ export const MEMORY_REFLECTION_SKILL: Skill = defineSkill({
        exactly as the tool returned it. Then end your turn with one line saying how many were
        queued.
     4. You are woken with a summary when the subagents have finished. Do not queue a failed list
-       again; the next run comes back to those memories. Finish with a short plain account: how
+       again; later runs work round to those memories again. Finish with a short plain account: how
        many groups were synthesized and saved, how many were kept separate, how many failed, and
        how many candidates were passed over before any subagent ran. The original accounts are
        always kept; say so in one line.

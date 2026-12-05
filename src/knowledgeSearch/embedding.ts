@@ -4,26 +4,46 @@ import { hash } from "../writeHistory/history";
 export { hash };
 export type EmbeddingConfig = {
   enabled: boolean;
+  /** `google` is Vertex, paid per token. `omlx` is the local model server, reached at `baseUrl`. */
+  provider: "google" | "omlx";
   project?: string;
   location: string;
-  model: "gemini-embedding-2" | "gemini-embedding-001";
+  model: string;
   dimensions: number;
   dailyTokens: number;
+  /** oMLX only: the OpenAI-style base URL, and the token the caller presents to it. */
+  baseUrl?: string;
+  apiKey?: string;
 };
+const GOOGLE_MODELS = ["gemini-embedding-2", "gemini-embedding-001"];
 export function embeddingConfig(env: Record<string, string | undefined> = process.env): EmbeddingConfig {
-  const model = env.OKF_EMBEDDING_MODEL ?? "gemini-embedding-2";
+  const provider = env.OKF_EMBEDDING_PROVIDER ?? "google";
+  if (provider !== "google" && provider !== "omlx") throw new Error("Invalid OKF embedding provider");
+  const model = env.OKF_EMBEDDING_MODEL ?? (provider === "google" ? "gemini-embedding-2" : "");
   const dimensions = Number(env.OKF_EMBEDDING_DIMENSIONS ?? 768);
   const dailyTokens = Number(env.OKF_EMBEDDING_DAILY_TOKENS ?? 100_000);
-  if (!["gemini-embedding-2", "gemini-embedding-001"].includes(model) ||
-      ![768, 1536, 3072].includes(dimensions) || !Number.isSafeInteger(dailyTokens) || dailyTokens < 0) {
+  const known = provider === "google"
+    ? GOOGLE_MODELS.includes(model) && [768, 1536, 3072].includes(dimensions)
+    // A local model's name and width are whatever was loaded; the width is checked against every vector it returns.
+    : /^[\w.:\/-]{1,200}$/.test(model) && Number.isSafeInteger(dimensions) && dimensions >= 16 && dimensions <= 8192;
+  if (!known || !Number.isSafeInteger(dailyTokens) || dailyTokens < 0) {
     throw new Error("Invalid OKF embedding model, dimensions, or daily token budget");
   }
   const location = env.OKF_EMBEDDING_LOCATION ?? "global";
   if (!["global", "us", "eu", "us-central1"].includes(location)) throw new Error("Invalid OKF embedding location");
-  return { enabled: env.OKF_EMBEDDINGS_ENABLED === "true", model: model as EmbeddingConfig["model"], dimensions,
-    dailyTokens, project: env.OKF_EMBEDDING_PROJECT || env.GOOGLE_CLOUD_PROJECT || env.MODEL_ARMOR_PROJECT_ID || env.GCP_PROJECT, location };
+  return { enabled: env.OKF_EMBEDDINGS_ENABLED === "true", provider, model, dimensions,
+    dailyTokens, project: env.OKF_EMBEDDING_PROJECT || env.GOOGLE_CLOUD_PROJECT || env.MODEL_ARMOR_PROJECT_ID || env.GCP_PROJECT, location,
+    ...(provider === "omlx" ? { baseUrl: (env.OMLX_BASE_URL ?? env.OPENAI_BASE_URL)?.replace(/\/+$/, ""), apiKey: env.OMLX_API_KEY ?? env.OPENAI_API_KEY } : {}) };
 }
-export const configId = (c: EmbeddingConfig) => hash(`vertex:${c.model}:${c.dimensions}:okf-sections-v1:retrieval-v1:f32le-unit`);
+/** What the provider still needs before it can be called, as the code a caller reports. */
+export const missingSetup = (c: EmbeddingConfig): "missing_project" | "missing_endpoint" | null =>
+  c.provider === "google" ? (c.project ? null : "missing_project") : (c.baseUrl ? null : "missing_endpoint");
+/** Whether embedding costs nothing and keeps the text on our own machines. */
+export const isLocal = (c: EmbeddingConfig) => c.provider === "omlx";
+// The Vertex id is unchanged from before there was a second provider, so vectors already held stay valid.
+export const configId = (c: EmbeddingConfig) => hash(c.provider === "google"
+  ? `vertex:${c.model}:${c.dimensions}:okf-sections-v1:retrieval-v1:f32le-unit`
+  : `omlx:${c.model}:${c.dimensions}:okf-sections-v1:plain-v1:f32le-unit`);
 /** Conservative UTF-8 byte bound on one formatted input; autoTruncate=false is the server-side guard. */
 export const maxInputBytes = (c: EmbeddingConfig) => c.model === "gemini-embedding-001" ? 1900 : 7000;
 export const formatInput = (c: EmbeddingConfig, text: string, kind: "document" | "query") =>
@@ -90,3 +110,36 @@ export function googleEmbeddings(config: EmbeddingConfig, call?: EmbedCall,
     }
   } };
 }
+
+/**
+ * Embeddings from the local model server, over its OpenAI-style endpoint. The
+ * width is not asked for: not every local model can shorten its vectors, so the
+ * configured width has to be the model's own, and a mismatch is an invalid vector.
+ */
+export function omlxEmbeddings(config: EmbeddingConfig, fetcher: typeof fetch = fetch): EmbeddingProvider {
+  return { async embed(input, kind) {
+    if (!config.enabled) throw new EmbeddingError("disabled");
+    if (!config.baseUrl) throw new EmbeddingError("missing_endpoint");
+    const text = formatInput(config, input, kind);
+    if (Buffer.byteLength(text) > maxInputBytes(config)) throw new EmbeddingError("input_too_large");
+    let response: Response;
+    try {
+      response = await fetcher(`${config.baseUrl}/embeddings`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...(config.apiKey ? { authorization: `Bearer ${config.apiKey}` } : {}) },
+        body: JSON.stringify({ model: config.model, input: text }),
+        // A model that has to be loaded first is slow to answer once.
+        signal: AbortSignal.timeout(60_000),
+      });
+    } catch { throw new EmbeddingError("provider_unavailable", true); }
+    // The body of an error can repeat the submitted text. It is never read.
+    if (!response.ok) throw new EmbeddingError(`provider_${response.status}`, response.status === 429 || response.status >= 500);
+    let values: unknown;
+    try { values = ((await response.json()) as { data?: { embedding?: unknown }[] }).data?.[0]?.embedding; }
+    catch { throw new EmbeddingError("invalid_or_truncated_response"); }
+    if (!Array.isArray(values)) throw new EmbeddingError("invalid_or_truncated_response");
+    return normalize(values as number[], config.dimensions);
+  } };
+}
+export const embeddingProvider = (config: EmbeddingConfig): EmbeddingProvider =>
+  config.provider === "omlx" ? omlxEmbeddings(config) : googleEmbeddings(config);

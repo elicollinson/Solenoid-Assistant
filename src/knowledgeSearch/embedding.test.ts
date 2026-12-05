@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { GoogleGenAI } from "@google/genai";
-import { decode, embeddingConfig, encode, googleEmbeddings, normalize, type EmbeddingConfig } from "./embedding";
+import { configId, decode, embeddingConfig, encode, googleEmbeddings, missingSetup, normalize, omlxEmbeddings, type EmbeddingConfig } from "./embedding";
 
-const config: EmbeddingConfig = { enabled: true, project: "synthetic-project", location: "global",
+const config: EmbeddingConfig = { enabled: true, provider: "google", project: "synthetic-project", location: "global",
   model: "gemini-embedding-2", dimensions: 768, dailyTokens: 1000 };
 const values = Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0);
 test("configuration is opt-in and reuses the app project while preserving explicit overrides", () => {
@@ -112,4 +112,37 @@ test("embedding ADC path omits explicit credentials and disabled calls never par
     }
     throw new Error("malformed credentials unexpectedly accepted");
   });
+});
+
+const local: EmbeddingConfig = { enabled: true, provider: "omlx", location: "global", model: "local-embedder", dimensions: 3,
+  dailyTokens: 0, baseUrl: "http://proxy.test/omlx", apiKey: "caller-token" };
+test("the local provider is configured from the model server's settings and needs no Cloud project", () => {
+  const made = embeddingConfig({ OKF_EMBEDDINGS_ENABLED: "true", OKF_EMBEDDING_PROVIDER: "omlx", OKF_EMBEDDING_MODEL: "local-embedder",
+    OKF_EMBEDDING_DIMENSIONS: "1024", OMLX_BASE_URL: "http://proxy.test/omlx/", OMLX_API_KEY: "caller-token" });
+  expect(made).toMatchObject({ enabled: true, provider: "omlx", model: "local-embedder", dimensions: 1024, baseUrl: "http://proxy.test/omlx" });
+  expect(missingSetup(made)).toBeNull();
+  expect(missingSetup({ ...made, baseUrl: undefined })).toBe("missing_endpoint");
+  // A model has to be named: there is no local default to fall back on.
+  expect(() => embeddingConfig({ OKF_EMBEDDING_PROVIDER: "omlx" })).toThrow();
+  expect(() => embeddingConfig({ OKF_EMBEDDING_PROVIDER: "elsewhere" })).toThrow();
+  // Vectors from one provider are never read as another's.
+  expect(configId(made)).not.toBe(configId({ ...made, provider: "google" }));
+});
+test("the local provider posts to the embeddings endpoint and checks the vector it gets back", async () => {
+  const seen: { url: string; headers: Record<string, string>; body: unknown }[] = [];
+  const answer = (body: unknown, status = 200) => (async (url: string | URL | Request, init?: RequestInit) => {
+    seen.push({ url: String(url), headers: init!.headers as Record<string, string>, body: JSON.parse(String(init!.body)) });
+    return new Response(JSON.stringify(body), { status });
+  }) as unknown as typeof fetch;
+
+  expect(await omlxEmbeddings(local, answer({ data: [{ embedding: [3, 0, 4] }] })).embed("A fictional otter.", "document")).toEqual([0.6, 0, 0.8]);
+  expect(seen[0]).toEqual({ url: "http://proxy.test/omlx/embeddings",
+    headers: { "content-type": "application/json", authorization: "Bearer caller-token" },
+    body: { model: "local-embedder", input: "A fictional otter." } });
+
+  // The model's own width is not the configured one.
+  await expect(omlxEmbeddings(local, answer({ data: [{ embedding: [1, 0] }] })).embed("x", "query")).rejects.toThrow("invalid_vector");
+  await expect(omlxEmbeddings(local, answer({ error: "A fictional otter." }, 503)).embed("x", "query")).rejects.toMatchObject({ code: "provider_503", retryable: true });
+  await expect(omlxEmbeddings(local, answer({}, 403)).embed("x", "query")).rejects.toMatchObject({ code: "provider_403", retryable: false });
+  await expect(omlxEmbeddings({ ...local, enabled: false }, answer({})).embed("x", "query")).rejects.toThrow("disabled");
 });

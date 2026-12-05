@@ -1,6 +1,6 @@
 # Solenoid Assistant
 
-A local Bun service for experimenting with tool-using agents and personal-assistant workflows. The current workflows cover weather/tool demos, iMessage extraction, prompt-injection classification, screenshot classification and app-owned collections, scheduled tasks, and an OKF-backed memory store.
+A local Bun service for experimenting with tool-using agents and personal-assistant workflows. The current workflows cover iMessage extraction, screenshot ingestion into app-owned collections, service log monitoring and memory reflection, alongside weather/tool demos, prompt-injection classification, scheduled tasks, and an OKF-backed memory store.
 
 ## Requirements
 
@@ -149,7 +149,7 @@ set `structuredOutputStrategy` to `native` or `two-stage`; the global
 | POST | `/api/workflows/:slug/stop` | Stop the run it has going, and stop recording what it returns |
 | POST | `/api/workflows/:slug/pause` | Pause or resume a workflow |
 | PUT | `/api/workflows/:slug/instructions` | Replace the standing instruction, retiring the one it supersedes |
-| POST | `/api/workflows/decisions` | Answer a write a workflow deferred, making the call if you say so |
+| POST | `/api/workflows/decisions` | Answer the question a paused workflow run is asking about a write |
 | GET | `/api/runs/:runId/logs` | Everything logged under one run id, from VictoriaLogs where there is one |
 | POST | `/api/logs` | Accept structured log records from the browser app into the same store |
 
@@ -228,7 +228,7 @@ src/
   core/         Runtime config, providers, tools, logging, and tracing
   http/routes/  Elysia route modules and transport schemas
   workflows/    Multi-step application workflows, plus the catalog that lists
-                them, the registry that runs them and the runner that records it
+                them, the runner that queues a run and the skill runtime (v2/)
   mcp/          Generic MCP tool adapter; no server is wired in at present
   contacts/     Contacts normalization and trust gate
   db/           SQLite schema, migrations client, id minting, seed, and read queries
@@ -313,7 +313,7 @@ leaves the caller to re-read.
 
 The Workflows surface lists two kinds of row, and the difference reads on
 screen. The design's are demonstrations: runs on the record, prose about them,
-and no code behind them — their Run button is drawn and disabled. The rest are
+and no skill behind them — their Run button is drawn and disabled. The rest are
 what this service does, listed in `src/workflows/catalog.ts` and started for
 real. (The demonstrations are business fiction on purpose and carry no
 real-estate content; that strand was rewritten out of the fixtures.)
@@ -321,20 +321,21 @@ real-estate content; that strand was rewritten out of the fixtures.)
 | Slug | What it does |
 | --- | --- |
 | `message-extraction` | Screen the iMessage window and pull out actions, summaries and memory |
-| `screenshot-classification` | Describe and classify recent screenshots. Reads only |
-| `screenshot-ingestion` | The same, then source a card and save it into Collections |
-| `safety-classification` | Score a piece of text for prompt-injection risk |
-| `weather-briefing` | The demo agent, through the same task the 07:00 cron fires |
+| `screenshot-ingestion` | Describe recent screenshots, source a card for each and save it into Collections |
+| `log-monitoring` | Read every service's logs together and file incidents as GitHub issues |
+| `okf-reflection` | Reflect over stored memories and consolidate them |
 
 Anything else on the table came from `bun run db:seed` and can be taken back off
 with `bun run db:prune`.
 
-Three files, and the split between them is the point: **`catalog.ts`** says what
-exists (name, cadence, and the arguments its form draws) and imports nothing, so
-the query layer and the sync can both read it; **`registry.ts`** pairs each slug
-with the function that runs it and with the Zod schema that validates its
-arguments — the same seam a curl and a click both go through; **`runner.ts`**
-opens the run row, executes, and writes down what happened.
+Two files and a directory, and the split between them is the point:
+**`catalog.ts`** says what exists (name, cadence, and the skill behind it) and
+imports nothing, so the query layer and the sync can both read it;
+**`runner.ts`** takes a request by slug, refuses what cannot run, and writes the
+run as `queued` — the same seam a curl, a click, chat and the schedule all go
+through; **`v2/`** is the runtime the worker uses to run the skill as a parent
+agent session (`docs/workflows-v2-design.md`). A workflow with no skill behind
+it cannot be run.
 
 `src/workflows/sync.ts` puts the catalog into the `workflows` table on server
 boot. It is additive and never deletes: the design's rows share that table and
@@ -343,7 +344,9 @@ what it owns and therefore takes the catalogued rows with it — restarting the
 server puts them back.
 
 **`bun run db:prune` is the opposite of `db:seed`.** It removes every workflow
-with no code behind it, leaving the catalogue and nothing else. The cut falls at
+the catalog does not name, leaving the catalogue and nothing else. That includes
+`weather-briefing` and `safety-classification` rows a database synced before
+they were retired still holds, with their runs. The cut falls at
 what a row is *about*: a workflow, its runs, and the feed entries that were
 accounts of those runs all go, because "Q3 vendor reconciliation is running,
 step 6 of 11" is not merely stale once the run is deleted — it is false, and the
@@ -364,10 +367,10 @@ instructions, permissions, runs, steps, logs and effects with it. Deleting the
 **Starting one answers 202, not a result.** `POST /api/workflows/:slug/run` (body
 `{"args": {...}}`) returns as soon as the run row exists, because a screenshot
 sweep outlives any sensible timeout. The run appears in the executions list as
-`running` and the detail screen re-reads itself every two seconds until it is
+`queued` until the worker starts it, and the detail screen re-reads itself every two seconds until it is
 not. A refusal is specific rather than a blanket 502: 404 for a slug that does
-not exist, 409 for one with no code behind it or one you paused, 400 for
-arguments the schema will not take.
+not exist, 409 for one with no skill behind it, one you paused or one with a run still
+going, 400 for arguments the skill's parameters will not take.
 
 **What a finished run leaves behind** is exactly what the surface already knew
 how to draw: the `changed` list, the write-up, one tool step carrying the
@@ -849,7 +852,7 @@ file neither the screen nor the agent could see. Asking the agent for a daily
 
 **The row is the schedule.** `src/worker.ts` reads `workflow_schedules` joined to
 `workflows`, translates each `rrule` to cron (`src/workflows/schedule.ts`) and
-runs it through the same `startWorkflowRun` the Run button uses. A schedule
+runs it through the same `requestWorkflowRun` the Run button uses. A schedule
 carries its own `args`, which is the column whose absence made a config file
 necessary in the first place.
 
@@ -857,7 +860,7 @@ Two properties it is built to hold, and both are tested:
 
 - **A restart changes nothing.** `src/workflows/catalog.ts` is a seed, applied by
   `bun run db:sync-workflows` when you choose to. Boot only looks: it warns about
-  catalog entries with no row and about live schedules with no code behind them.
+  catalog entries with no row and about live schedules with no skill behind them.
   It used to sync on every start, which meant a restart could overwrite a
   schedule somebody set — and where the catalog said `rrule: null`, delete it
   outright with nothing logged.
@@ -887,24 +890,16 @@ meet at the same string with no table between them.
 | --- | --- |
 | `allow` | The write happens. |
 | `deny` | It does not, and the model is told to say so in its result rather than find another route. |
-| `ask` | It does not happen **now**. The run finishes without it, and what it wanted to do is written down as an open decision beside everything else waiting on you. |
+| `ask` | The run pauses at that write and asks you. Allowing resumes it; denying, or no answer within the pause window, fails the subagents waiting on it. |
 
-**`ask` does not block, and that is the whole point.** In a chat it means stop
-and put a button in front of you, which is what §Chat already does, because you
-are sitting there. At three in the morning there is nobody to stop for, and a
-run that waits until a ten-minute timer expires has turned a question into a
-failed run and thrown the question away. So the intent is recorded: a
-`decisions` row with `blocking: false`, a feed entry so the question is actually
-visible, and an action carrying `effectKind: "tool_call"` and the real
-`{ tool, args }` — so the record says what would happen rather than "approve
-this". Pressing **Write it** in the morning makes the call for real
-(`src/workflows/deferred.ts`): the tool is rebuilt from the current group catalog, the arguments are re-validated
-against its schema, and the outcome is written back onto the decision and the
-feed row.
-
-**The rule is checked again before it runs.** A capability narrowed to `deny`
-between the run asking and you answering refuses the write now — otherwise a
-bubble written at 3am would be a way around a standing refusal made at 9.
+**`ask` pauses the run.** A skill run is a checkpointed agent session, so a
+write that needs permission stops at its checkpoint exactly as chat does: one
+open decision per capability per run, a feed entry and a push notification, and
+the run shows as needing attention until it is answered
+(`docs/workflows-v2-design.md`, Permissions). The older behaviour, where the run
+finished without the write and the held call was replayed later by
+`src/workflows/deferred.ts`, is removed; a deferred write left open by such a
+run can no longer be answered.
 
 **The default is `ask`.** A capability with no rule on the workflow and none
 globally is asked about rather than allowed — the safe answer is the one you get
@@ -921,15 +916,12 @@ Seeded once, never re-seeded — including where you have retired one. A rule yo
 revoked must not come back on the next sync, which is the deleted-3am-schedule
 bug wearing a different hat.
 
-The gate is entered by `src/workflows/runner.ts` around the whole run, beside
-the log context, and reaches `Agent.invokeTool` through one AsyncLocalStorage
-(`src/core/consent.ts`). It is ambient rather than a constructor option for one
-concrete reason: `okfManagerAgent` is a module-level singleton built at import,
-long before any run exists, and it is the agent that writes memory out of other
-people's messages. An option every agent factory had to remember to pass would
-be a hole exactly where a hole is least affordable, and an invisible one — an
-agent built without it behaves identically until the day it writes something it
-should have asked about.
+The gate for a run is installed by the skill runtime (`src/workflows/v2/runtime.ts`)
+around each session, and reaches `Agent.invokeTool` through one
+AsyncLocalStorage (`src/core/consent.ts`). It is ambient rather than a
+constructor option so that no agent factory has to remember to pass it: an
+agent built without it would behave identically until the day it writes
+something it should have asked about.
 
 Reads are never gated: a read changes nothing a later read would see.
 
@@ -938,13 +930,11 @@ Reads are never gated: a read changes nothing a later read would see.
 read. They used to arrive over Tavily's MCP server, where a remote tool cannot
 say whether it changes anything and so is assumed to: every search was gated as
 `tavily.write`, a run where that resolved to `ask` held over a thousand of them
-instead of searching, and answering one failed because a tool that exists only
-while a connection is open is not in the catalog `deferred.ts` rebuilds from.
+instead of searching.
 `tavily.write` is no longer seeded or listed. A database seeded earlier keeps
 its `tavily.write` rows — the sync never deletes — and they are drawn as a rule
 nothing checks; revoke them from the workflow's permissions if you want them
-gone. A search held before the change can now be found and run when you answer
-it, under the same re-check of the rule as any other held call.
+gone.
 
 **Three callers execute a workflow's body without opening a run** —
 `GET /message-extraction` and its legacy alias, `GET /screenshots/ingest`, and
@@ -952,10 +942,10 @@ it, under the same re-check of the rule as any other held call.
 outlives any sensible HTTP timeout. They make the same OKF and collection writes the
 scheduled run does, so they are governed by the same rows, entered through
 `withWorkflowPermissions(db, slug, …)`. A back door around a standing `deny` is
-not a smaller failure than no gate at all. What they cannot do is **defer**: a
-deferred write is answered through the run it belonged to, and they have none,
-so `ask` refuses and says the question was not recorded — start it from the
-Workflows screen and the same write is kept for you instead. Anywhere else there
+not a smaller failure than no gate at all. What they cannot do is **pause**: a
+question is answered through the run it belongs to, and they have none, so
+`ask` refuses and says the question was not recorded — start it from the
+Workflows screen and the run pauses to ask you instead. Anywhere else there
 is no gate, because there is no workflow to have a rule about.
 
 **Answering is not replayable.** The call is made before its outcome is

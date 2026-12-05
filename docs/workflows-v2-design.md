@@ -13,11 +13,11 @@ the pin here.
 
 ## What changes
 
-Today a workflow is a TypeScript function in `src/workflows/registry.ts` that
-calls `AssistantAgent.run`. It uses the engine's agent loop but none of its
-sessions, checkpoints or interrupts, so a write that needs permission cannot
-pause: the run is told "not done, carry on" and the held call is replayed later
-by `src/workflows/deferred.ts`.
+Before v2 a workflow was a TypeScript function in `src/workflows/registry.ts`
+that called `AssistantAgent.run`. It used the engine's agent loop but none of
+its sessions, checkpoints or interrupts, so a write that needed permission could
+not pause: the run was told "not done, carry on" and the held call was replayed
+later by `src/workflows/deferred.ts`. Both files are gone.
 
 In v2:
 
@@ -341,9 +341,10 @@ paused run cannot lose its inputs.
 - `workflow_permissions` rows carry over unchanged. The two stale `tavily.write`
   rows are deleted. Web search is a read since #91, so a skill is allowed to
   search by listing `tavily` in its tool groups.
-- Workflows convert one at a time. Both runtimes exist until the last one moves;
-  then `src/workflows/deferred.ts` and the code registry are removed. Settled
-  decisions stay as history.
+- Workflows converted one at a time. `src/workflows/deferred.ts` and the code
+  registry were removed once the last one moved, so a skill is the only way a
+  workflow runs. Settled decisions stay as history; a deferred write still open
+  from a code run can no longer be answered.
 - **First: screenshot-ingestion.** A parent skill that fetches the window as a
   list of `photo` references, skipping screenshots already in Collections, and
   queues one child per screenshot. The child takes one image reference, holds
@@ -383,7 +384,7 @@ A built-in skill for making workflows from chat. It:
 
 ## What is built
 
-Build steps 0 to 5 are done, and step 6 for screenshot ingestion only.
+Build steps 0 to 6 are done.
 
 | Step | State |
 |---|---|
@@ -393,7 +394,7 @@ Build steps 0 to 5 are done, and step 6 for screenshot ingestion only.
 | 3. Headless sessions and the queue | Done. Runs of a skill-run workflow, manual or scheduled, are queued to the worker. |
 | 4. Parent tools, lifecycle, idempotency, tracing, retention | Done. |
 | 5. Run view | Done, on desktop and phone. |
-| 6. Conversion | Screenshot ingestion, log monitoring, iMessage extraction and memory reflection run as skills. Screenshot classification is retired. Weather briefing and the prompt-injection screen still run from `src/workflows/registry.ts`, so the registry and `deferred.ts` stay until they move. |
+| 6. Conversion | Screenshot ingestion, log monitoring, iMessage extraction and memory reflection run as skills. Screenshot classification, weather briefing and the prompt-injection screen are retired as workflows. The code registry, `deferred.ts` and the code runner are removed: a workflow with no skill behind it cannot be run. The `run_queue` table is left in place, unused. |
 | 7. Monthly and one-off schedules, the create-workflow skill | Not started. |
 
 Where the code differs from the proposals above:
@@ -408,8 +409,8 @@ Where the code differs from the proposals above:
 - **A failed extraction subagent is not retried**, because it may already have
   written to memory.
 - **Memory reflection's reference is `memory_group`,** a set of memories, not
-  one `memory`. The selection, the quote check and the write are the code
-  workflow's, moved behind two tool groups.
+  one `memory`. The selection, the quote check and the write are the
+  retired code workflow's, moved behind two tool groups.
 
 - **One table for parents and children.** `agent_runs` with a `role` column,
   not `subagent_runs`. A parent's row has the id of its `workflow_runs` row.

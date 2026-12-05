@@ -4,8 +4,8 @@
 //   synthesis    the subagent's: save the synthesis it wrote for its group
 //
 // Two groups because the two agents must not hold each other's tool. The
-// selection, the evidence check and the write are the code workflow's
-// (../workflows/dream.ts), unchanged: a synthesis is saved only if every claim
+// selection, the evidence check and the write are deterministic code
+// (../workflows/dream.ts): a synthesis is saved only if every claim
 // quotes its sources exactly, every source is covered, and no source or
 // overview changed since it was read.
 import { z } from "zod";

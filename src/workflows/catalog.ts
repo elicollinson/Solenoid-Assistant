@@ -1,19 +1,20 @@
 // What this service can actually run, described rather than executed.
 //
-// One entry per workflow with real code behind it. This file is deliberately
+// One entry per workflow this build ships. This file is deliberately
 // import-light — types and literals only — because three very different places
 // read it and none of them should drag in an agent, a model route or an ONNX
 // session just to answer "what is on the list":
 //
 //   * src/workflows/sync.ts writes these rows into the `workflows` table, so
 //     the Workflows surface lists them beside the design's fixtures;
-//   * src/db/queries/workflows.ts marks a row runnable and hands the detail
-//     pane the arguments its trigger form draws;
-//   * src/workflows/registry.ts pairs each slug with the function that runs it.
+//   * src/db/queries/workflows.ts hands the detail pane the description and
+//     the arguments its trigger form draws;
+//   * src/workflows/v2/link.ts points each row at the skill its entry names.
 //
-// The split is the point: the catalog says what exists, the registry says what
-// happens. A workflow missing from the registry is a list entry with a disabled
-// Run button rather than a button that throws.
+// The catalog says what exists and the skill says what happens: a run is a
+// parent agent working from that skill, queued to the worker. A row with no
+// skill behind it is a list entry with a disabled Run button rather than a
+// button that throws.
 import type { WorkflowInputField } from "../shared/workflows";
 
 export type { WorkflowInputField, WorkflowInputKind } from "../shared/workflows";
@@ -142,12 +143,12 @@ export interface WorkflowCatalogEntry {
   permissions?: readonly { capability: string; mode: "allow" | "ask" | "deny" }[];
   inputs: readonly WorkflowInputField[];
   /**
-   * The skill a run of this workflow is a run of, once it has moved off the
-   * code in ./registry.ts. Its row is linked to that skill when the built-in
-   * skills are seeded (see ../workflows/v2/link.ts), and from then on a run is
-   * a parent agent queueing subagents rather than a function call.
+   * The skill a run of this workflow is a run of. Its row is linked to that
+   * skill when the built-in skills are seeded (see ../workflows/v2/link.ts),
+   * and a run is a parent agent working from it, queueing subagents where the
+   * skill names any.
    */
-  skill?: string;
+  skill: string;
 }
 
 /** A field with the nulls filled in, so an entry below reads as its own shape. */
@@ -188,9 +189,9 @@ export const WORKFLOW_CATALOG: readonly WorkflowCatalogEntry[] = [
     trigger: "on_demand",
     cadence: "On demand",
     rrule: null,
-    // It ends by handing what survived the grader to `okfManagerAgent`, which
-    // holds okf_create/patch/move/deprecate. That is the whole point of the
-    // workflow, so it ships allowed — and is now a rule you can turn off.
+    // It ends by writing what is worth keeping to memory. That is the whole
+    // point of the workflow, so it ships allowed — and is a rule you can turn
+    // off.
     permissions: [{ capability: "okf.write", mode: "allow" }],
     skill: "message-extraction",
     inputs: [
@@ -220,42 +221,11 @@ export const WORKFLOW_CATALOG: readonly WorkflowCatalogEntry[] = [
       field("end", "To", { kind: "datetime", help: "Defaults to now." }),
     ],
   },
-  {
-    slug: "safety-classification",
-    name: "Prompt-injection screen",
-    description:
-      "Chunk a piece of text and score every chunk for injected instructions, reporting the most concerning one.",
-    trigger: "on_demand",
-    cadence: "On demand",
-    rrule: null,
-    inputs: [
-      field("input", "Text to screen", {
-        kind: "textarea",
-        required: true,
-        placeholder: "Paste whatever you want me to look at.",
-      }),
-      field("maxLength", "Words per chunk", { kind: "number", default: 40 }),
-    ],
-  },
-  {
-    slug: "weather-briefing",
-    name: "Weather briefing",
-    description:
-      "The demo tool-using agent: look up a city's weather and write it up.",
-    trigger: "schedule",
-    cadence: "Daily, 07:00",
-    // The schedule this one SHIPS with. Seeded into `workflow_schedules` on the
-    // first `db:sync-workflows` and never touched again — the row is the truth
-    // after that, and moving it through the screen or by asking the agent is a
-    // decision this file does not get to overrule on the next restart.
-    rrule: "FREQ=DAILY;BYHOUR=7;BYMINUTE=0",
-    inputs: [field("city", "City", { required: true, default: "San Francisco" })],
-  },
 ];
 
 const BY_SLUG = new Map(WORKFLOW_CATALOG.map((entry) => [entry.slug, entry]));
 
-/** The entry for a slug, or undefined for a workflow with no code behind it. */
+/** The entry for a slug, or undefined for a workflow this build does not ship. */
 export function catalogEntry(slug: string): WorkflowCatalogEntry | undefined {
   return BY_SLUG.get(slug);
 }

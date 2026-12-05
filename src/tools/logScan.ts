@@ -1,9 +1,8 @@
 // The `logscan` tool group: one scan of every service's logs, from the window
 // it is given to the moment that window is marked done.
 //
-// This is the code workflow's scaffolding (../workflows/logMonitoring.ts) as
-// tools, so the log-monitoring skill gets the same guarantees without a
-// function wrapped around the agent:
+// The scaffolding a scan needs, as tools, so the log-monitoring skill gets its
+// guarantees without a function wrapped around the agent:
 //
 //   - one scan at a time, under a lease its run holds;
 //   - a window that is fixed when the scan opens and moves on only when

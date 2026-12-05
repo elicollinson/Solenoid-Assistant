@@ -1,8 +1,7 @@
 // What an agent can fetch, listed rather than constructed.
 //
-// Same split as ../workflows/catalog.ts and ../workflows/registry.ts: this file
-// says which tool groups exist and how to build one; each group's own file says
-// what it is and what its tools do. A group is registered here and nowhere else,
+// This file says which tool groups exist and how to build one; each group's
+// own file says what it is and what its tools do. A group is registered here and nowhere else,
 // so "what could this agent open" is one list rather than a grep.
 //
 // Adding a group is:

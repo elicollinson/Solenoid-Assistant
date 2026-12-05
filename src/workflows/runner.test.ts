@@ -1,49 +1,40 @@
-// Triggering a workflow, end to end, minus the model.
+// Asking for a workflow run by slug, minus the worker.
 //
-// The catalog goes into the database, a run is started against it, and the same
-// queries the Workflows surface uses are asked what happened. The workflow's own
-// body is substituted, because what is worth guarding here is the bookkeeping —
-// the ordinal, the state as it moves, the effects, the write-up and the output
-// the pane reads back — and not whether an agent can describe a screenshot.
+// The catalog goes into the database, its workflows are linked to their
+// skills, and a run is asked for. What is worth guarding here is the request:
+// what the surface is told can run, the row a request leaves, and each way one
+// is refused. What a run does once the worker claims it is ./v2/'s to test.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { z } from "zod";
 import { createDb, runMigrations, type Db } from "../db";
 import * as s from "../db/schema";
 import { loadWorkflow, loadWorkflows } from "../db/queries/workflows";
+import { ensureBuiltinSkills } from "../db/skills";
 import { eq } from "drizzle-orm";
 import { WORKFLOW_CATALOG } from "./catalog";
-import { WorkflowArgsError, type RunnableWorkflow, type WorkflowOutcome } from "./registry";
-import { NotRunningError, NotRunnableError, UnknownWorkflowError, startWorkflowRun, stopCurrentRun } from "./runner";
+import {
+  NotRunningError,
+  NotRunnableError,
+  UnknownWorkflowError,
+  WorkflowArgsError,
+  isRunnable,
+  requestWorkflowRun,
+  stopWorkflow,
+} from "./runner";
 import { syncWorkflowCatalog } from "./sync";
+import { linkCatalogSkills } from "./v2/link";
 
 let dir: string;
 let db: Db;
 
-/**
- * A stand-in for `weather-briefing`, with the same argument shape.
- *
- * `RunnableWorkflow` erases its own schema to `z.ZodType`, so its `execute`
- * takes `unknown` — that is what makes one map able to hold five workflows with
- * five different argument shapes. The runner parses before it calls, so the
- * cast here is doing what the schema already guaranteed.
- */
-const fake = (execute: (args: { city: string }) => Promise<WorkflowOutcome>) => {
-  const workflow: RunnableWorkflow = {
-    slug: "weather-briefing",
-    schema: z.object({ city: z.string().min(1) }),
-    execute: execute as RunnableWorkflow["execute"],
-  };
-  return (slug: string) => (slug === workflow.slug ? workflow : undefined);
-};
-
-const ok = fake(async ({ city }) => ({
-  output: { city, sky: "clear", degrees: 64 },
-  effects: [`Looked up the weather in ${city}.`],
-  prose: [`It is clear and 64 in ${city}.`],
-}));
+/** The catalog on the surface, each workflow linked to the skill behind it. */
+function seed(): void {
+  syncWorkflowCatalog(db);
+  ensureBuiltinSkills(db);
+  linkCatalogSkills(db);
+}
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "solenoid-runner-"));
@@ -70,216 +61,105 @@ describe("putting the catalog on the surface", () => {
   });
 
   test("gives the table a cadence to draw and marks the rows runnable", () => {
-    syncWorkflowCatalog(db);
+    seed();
     const list = loadWorkflows(db);
 
     expect(list.rows.every((row) => row.runnable)).toBe(true);
-    expect(list.rows.find((row) => row.slug === "weather-briefing")?.cadence).toBe("Daily, 07:00");
+    expect(list.rows.find((row) => row.slug === "log-monitoring")?.cadence).toBe("Hourly");
     expect(list.rows.find((row) => row.slug === "message-extraction")?.cadence).toBe("On demand");
     expect(list.rows.find((row) => row.slug === "message-extraction")?.last).toBe("Never run");
   });
 
   test("says what it is doing in a word, before it has ever run", () => {
-    syncWorkflowCatalog(db);
-    expect(loadWorkflow(db, "weather-briefing")?.badge).toBe("never run");
+    seed();
+    expect(loadWorkflow(db, "log-monitoring")?.badge).toBe("never run");
   });
 
   test("hands the detail pane what the workflow is and what it takes", () => {
-    syncWorkflowCatalog(db);
-    const detail = loadWorkflow(db, "safety-classification");
+    seed();
+    const detail = loadWorkflow(db, "message-extraction");
 
     expect(detail?.runnable).toBe(true);
     expect(detail?.description).toContain("injected instructions");
-    expect(detail?.inputs.map((input) => input.name)).toEqual(["input", "maxLength"]);
-    expect(detail?.inputs[0]?.required).toBe(true);
+    expect(detail?.inputs.map((input) => input.name)).toEqual(["start", "end"]);
+    expect(detail?.inputs[0]?.kind).toBe("datetime");
+  });
+
+  test("a row with no skill behind it is on the list and cannot be run", () => {
+    seed();
+    const now = new Date();
+    db.insert(s.entities).values({ id: "retired", kind: "workflow", createdAt: now, updatedAt: now }).run();
+    db.insert(s.workflows)
+      .values({ id: "retired", slug: "weather-briefing", name: "Weather briefing", triggerKind: "schedule", createdAt: now })
+      .run();
+
+    expect(loadWorkflows(db).rows.find((row) => row.slug === "weather-briefing")?.runnable).toBe(false);
+    expect(loadWorkflow(db, "weather-briefing")?.runnable).toBe(false);
+    expect(isRunnable(db, "weather-briefing")).toBe(false);
+    expect(isRunnable(db, "log-monitoring")).toBe(true);
+    expect(isRunnable(db, "nonsense")).toBe(false);
+    expect(() => requestWorkflowRun(db, "weather-briefing", { city: "Lisbon" })).toThrow(NotRunnableError);
+    expect(db.select().from(s.workflowRuns).all().length).toBe(0);
   });
 });
 
-describe("a run that works", () => {
-  test("is running while it runs and done with a result afterwards", async () => {
-    syncWorkflowCatalog(db);
+describe("asking for a run", () => {
+  test("leaves it queued for the worker, numbered after the last one", () => {
+    seed();
+    const first = requestWorkflowRun(db, "log-monitoring", { dryRun: "true" });
+    expect(first.ordinal).toBe(1);
 
-    let release: (() => void) | undefined;
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const started = startWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, {
-      lookup: fake(async ({ city }) => {
-        await held;
-        return { output: { city }, effects: ["Looked it up."], prose: ["Warm."] };
-      }),
-    });
+    const [run] = db.select().from(s.workflowRuns).where(eq(s.workflowRuns.id, first.runId)).all();
+    expect(run).toMatchObject({ state: "queued", trigger: "manual", triggeredBy: "user", startedAt: null });
+    expect(loadWorkflow(db, "log-monitoring")?.executions[0]?.label).toBe("Run 1");
 
-    expect(started.ordinal).toBe(1);
-    expect(loadWorkflow(db, "weather-briefing")?.state).toBe("running");
-    expect(loadWorkflows(db).rows.find((row) => row.slug === "weather-briefing")?.last).toStartWith("Running since");
-
-    release?.();
-    await started.settled;
-
-    const detail = loadWorkflow(db, "weather-briefing");
-    expect(detail?.state).toBe("done");
-    expect(detail?.executions[0]?.label).toBe("Run 1");
-    expect(detail?.executions[0]?.error).toBeNull();
-  });
-
-  test("writes what changed, the write-up, and the result the pane prints", async () => {
-    syncWorkflowCatalog(db);
-    await startWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, { lookup: ok }).settled;
-
-    const detail = loadWorkflow(db, "weather-briefing");
-    expect(detail?.changed).toEqual(["Looked up the weather in Lisbon."]);
-
-    const run = detail?.executions[0];
-    expect(run?.detail?.prose).toEqual(["It is clear and 64 in Lisbon."]);
-    expect(JSON.parse(run?.detail?.output ?? "null")).toEqual({ city: "Lisbon", sky: "clear", degrees: 64 });
-    // The arguments are on the trace as a tool call, which is how the Trace tab
-    // and the collapsed tool list end up telling the same story.
-    expect(run?.detail?.calls[0]).toMatchObject({ name: "workflow.weather_briefing", arg: "city=Lisbon" });
-    expect(run?.detail?.logs.map((line) => line.level)).toEqual(["info", "debug", "ok"]);
-  });
-
-  test("numbers each run after the last one, and counts them", async () => {
-    syncWorkflowCatalog(db);
-    await startWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, { lookup: ok }).settled;
-    const second = startWorkflowRun(db, "weather-briefing", { city: "Porto" }, { lookup: ok });
-    await second.settled;
-
+    db.update(s.workflowRuns).set({ state: "done" }).where(eq(s.workflowRuns.id, first.runId)).run();
+    const second = requestWorkflowRun(db, "log-monitoring", {}, { trigger: "schedule" });
     expect(second.ordinal).toBe(2);
-    const detail = loadWorkflow(db, "weather-briefing");
-    expect(detail?.executions.map((run) => run.label)).toEqual(["Run 2", "Run 1"]);
-    expect(detail?.stats.find((stat) => stat.label === "Runs")?.value).toBe("2");
-    expect(detail?.stats.find((stat) => stat.label === "Clean runs")?.value).toBe("2");
-  });
-});
-
-describe("a run that doesn't", () => {
-  test("halts rather than rejecting, and says why on the run", async () => {
-    syncWorkflowCatalog(db);
-    const started = startWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, {
-      lookup: fake(async () => {
-        throw new Error("the model never answered");
-      }),
-    });
-
-    // The promise the route drops on the floor must never reject.
-    await expect(started.settled).resolves.toBeUndefined();
-
-    const detail = loadWorkflow(db, "weather-briefing");
-    expect(detail?.state).toBe("failed");
-    expect(detail?.executions[0]?.error).toBe("the model never answered");
-    expect(detail?.executions[0]?.detail?.logs.at(-1)?.text).toContain("the model never answered");
-    expect(detail?.stats.find((stat) => stat.label === "Clean runs")?.value).toBe("0");
-  });
-});
-
-describe("stopping one", () => {
-  test("writes it down as stopped and drops whatever lands afterwards", async () => {
-    syncWorkflowCatalog(db);
-
-    let release: (() => void) | undefined;
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const started = startWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, {
-      lookup: fake(async ({ city }) => {
-        await held;
-        return { output: { city }, effects: ["Looked it up."], prose: ["Warm."] };
-      }),
-    });
-
-    stopCurrentRun(db, "weather-briefing");
-    expect(loadWorkflow(db, "weather-briefing")?.executions[0]?.detail?.logs.at(-1)?.level).toBe("warn");
-
-    // The work finishes anyway — there is no reaching into a model call that
-    // has already left — and what it returns must not reopen the run.
-    release?.();
-    await started.settled;
-
-    const detail = loadWorkflow(db, "weather-briefing");
-    expect(detail?.executions[0]?.state).toBe("idle");
-    expect(detail?.changed).toEqual([]);
-    expect(detail?.executions[0]?.detail?.prose).toEqual([]);
-    expect(detail?.stats.find((stat) => stat.label === "Clean runs")?.value).toBe("0");
-  });
-
-  test("the workflow's own signal is raised, for anything that can hear it", async () => {
-    syncWorkflowCatalog(db);
-    let seen: AbortSignal | undefined;
-    const started = startWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, {
-      lookup: (slug) =>
-        slug === "weather-briefing"
-          ? {
-              slug,
-              schema: z.object({ city: z.string().min(1) }),
-              execute: (async (_args: unknown, context: { signal: AbortSignal }) => {
-                seen = context.signal;
-                await new Promise<void>((resolve) => context.signal.addEventListener("abort", () => resolve()));
-                throw new Error("aborted");
-              }) as RunnableWorkflow["execute"],
-            }
-          : undefined,
-    });
-
-    stopCurrentRun(db, "weather-briefing");
-    await started.settled;
-
-    expect(seen?.aborted).toBe(true);
-    // The throw landed after the stop, so it is not what the run says happened.
-    expect(loadWorkflow(db, "weather-briefing")?.executions[0]?.error).toBeNull();
-  });
-
-  test("reads as stopped rather than as paused, which it is not", () => {
-    syncWorkflowCatalog(db);
-    startWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, {
-      lookup: fake(() => new Promise(() => ({ output: null, effects: [], prose: [] }))),
-    });
-    stopCurrentRun(db, "weather-briefing");
-
-    const detail = loadWorkflow(db, "weather-briefing");
-    // The status mark has five values and both of these are "idle" to it. The
-    // badge is where the two have to stay apart.
-    expect(detail?.state).toBe("idle");
-    expect(detail?.badge).toBe("stopped");
-    expect(detail?.paused).toBe(false);
-    expect(detail?.last).toStartWith("Stopped");
-  });
-
-  test("refuses when there is nothing going", () => {
-    syncWorkflowCatalog(db);
-    expect(() => stopCurrentRun(db, "weather-briefing")).toThrow(NotRunningError);
-    expect(() => stopCurrentRun(db, "nonsense")).toThrow(UnknownWorkflowError);
+    const [next] = db.select().from(s.workflowRuns).where(eq(s.workflowRuns.id, second.runId)).all();
+    expect(next).toMatchObject({ state: "queued", trigger: "schedule", triggeredBy: "system" });
   });
 });
 
 describe("what will not start", () => {
   test("a slug this database has never heard of", () => {
-    syncWorkflowCatalog(db);
-    expect(() => startWorkflowRun(db, "nonsense", {})).toThrow(UnknownWorkflowError);
-  });
-
-  test("a workflow with no code behind it", () => {
-    syncWorkflowCatalog(db);
-    expect(() => startWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, { lookup: () => undefined })).toThrow(
-      NotRunnableError,
-    );
+    seed();
+    expect(() => requestWorkflowRun(db, "nonsense", {})).toThrow(UnknownWorkflowError);
   });
 
   test("one you paused", () => {
-    syncWorkflowCatalog(db);
+    seed();
     db.update(s.workflows)
       .set({ pausedAt: new Date(), pausedBy: "user" })
-      .where(eq(s.workflows.slug, "weather-briefing"))
+      .where(eq(s.workflows.slug, "log-monitoring"))
       .run();
 
-    expect(() => startWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, { lookup: ok })).toThrow(
-      /you paused it/,
-    );
+    expect(() => requestWorkflowRun(db, "log-monitoring", {})).toThrow(/you paused it/);
+  });
+
+  test("one that already has a run going, whoever asks", () => {
+    seed();
+    requestWorkflowRun(db, "log-monitoring", {});
+    expect(() => requestWorkflowRun(db, "log-monitoring", {}, { trigger: "schedule" })).toThrow(NotRunnableError);
+    expect(db.select().from(s.workflowRuns).all().length).toBe(1);
   });
 
   test("arguments the workflow won't take — and no run row is left behind", () => {
-    syncWorkflowCatalog(db);
-    expect(() => startWorkflowRun(db, "weather-briefing", { city: "" }, { lookup: ok })).toThrow(WorkflowArgsError);
+    seed();
+    expect(() => requestWorkflowRun(db, "log-monitoring", { city: "Lisbon" })).toThrow(WorkflowArgsError);
     expect(db.select().from(s.workflowRuns).all().length).toBe(0);
+  });
+});
+
+describe("stopping one", () => {
+  test("refuses when there is nothing going", async () => {
+    seed();
+    await expect(stopWorkflow(db, "nonsense")).rejects.toThrow(UnknownWorkflowError);
+    const now = new Date();
+    db.insert(s.entities).values({ id: "retired", kind: "workflow", createdAt: now, updatedAt: now }).run();
+    db.insert(s.workflows)
+      .values({ id: "retired", slug: "weather-briefing", name: "Weather briefing", triggerKind: "schedule", createdAt: now })
+      .run();
+    await expect(stopWorkflow(db, "weather-briefing")).rejects.toThrow(NotRunningError);
   });
 });

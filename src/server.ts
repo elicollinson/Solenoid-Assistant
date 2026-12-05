@@ -26,7 +26,7 @@ initTracing(config);
 // What is left is a report, and both halves of it are failures that are
 // otherwise invisible from the screen.
 installHistoryRuntime();
-const drift = describeDrift(getDb(), isRunnable);
+const drift = describeDrift(getDb(), (slug) => isRunnable(getDb(), slug));
 if (drift.unseeded.length) {
   log.warn(
     `${drift.unseeded.length} workflow(s) in the catalog have no row yet — they will not appear or run. ` +
@@ -35,7 +35,7 @@ if (drift.unseeded.length) {
   );
 }
 for (const slug of drift.unrunnable) {
-  log.warn(`Workflow "${slug}" has a live schedule and no code behind it — it will never fire.`, {
+  log.warn(`Workflow "${slug}" has a live schedule and no skill behind it — it will never fire.`, {
     workflow: slug,
   });
 }

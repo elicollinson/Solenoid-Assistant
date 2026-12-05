@@ -3,8 +3,12 @@
 // Delegates canonical capability derivation (`_` before `-`), scoped permission
 // resolution, and ambient AsyncLocalStorage tool gating to
 // `@elicollinson/solenoid-security` so every `solenoid-engine` Agent running
-// inside `withRunPermissions` / `withWorkflowPermissions` enforces workflow
-// rules automatically.
+// inside `withWorkflowPermissions` enforces workflow rules automatically.
+//
+// A workflow RUN is not gated here: its agents are opened by the worker's
+// queue, which pauses the run on an `ask` and puts the question to a person
+// (./v2/runtime.ts). This file is the rule itself, which that reads too, and
+// the gate for the callers that reach a workflow's tools without a run.
 import {
   DEFAULT_PERMISSION_MODE,
   capabilityFor,
@@ -17,7 +21,6 @@ import {
 import { and, eq, isNull } from "drizzle-orm";
 import { log as baseLog, type LogAttributes } from "../core/logger";
 import type { Db } from "../db";
-import { deferWorkflowWrite } from "../db/mutations/workflows";
 import * as s from "../db/schema";
 
 const log = baseLog.child("permissions");
@@ -78,17 +81,9 @@ function live(
   return row?.mode;
 }
 
-/** Which run is asking, and where its answer gets written. */
-export interface RunContext {
-  db: Db;
-  workflowId: string;
-  runId: string;
-  slug: string;
-}
-
 function shared(
   db: Db,
-  scope: { workflowId?: string; slug: string; runId?: string },
+  scope: { workflowId?: string; slug: string },
   request: ToolRequest,
 ): { capability: string; verdict: ToolVerdict | null; fields: LogAttributes } {
   if (request.kind === "read") {
@@ -102,7 +97,6 @@ function shared(
   const resolved = resolvePermission(db, scope.workflowId, capability);
   const fields: LogAttributes = {
     workflow: scope.slug,
-    ...(scope.runId ? { run_id: scope.runId } : {}),
     capability,
     mode: resolved.mode,
     scope: resolved.scope,
@@ -131,49 +125,6 @@ function shared(
 
   return { capability, verdict: null, fields };
 }
-
-/** The gate a run is governed by. */
-export function workflowConsent(context: RunContext): ToolGate {
-  return (request: ToolRequest) => {
-    const { capability, verdict, fields } = shared(context.db, context, request);
-    if (verdict) return verdict;
-
-    // ask, with nobody to ask. Write down what it wanted rather than throwing
-    // the intent away, and let the run finish without the change.
-    const decisionId = deferWorkflowWrite(context.db, {
-      workflowId: context.workflowId,
-      runId: context.runId,
-      tool: request.tool,
-      args: request.args,
-      capability,
-      why: request.description.split(/(?<=[.!?])\s/)[0]?.trim() ?? request.description,
-    });
-    log.warn(`${request.tool} deferred: ${capability} needs a person`, {
-      ...fields,
-      decision_id: decisionId,
-    });
-    return {
-      allow: false,
-      tell:
-        `Not done. "${capability}" is set to ask, and nobody is here to answer — so this ` +
-        "has been put to them and is waiting. NOTHING WAS WRITTEN. Do not try another route " +
-        "to the same change; carry on with the rest, and say in your result that this one " +
-        "is waiting on them.",
-    };
-  };
-}
-
-/** Run `fn` with this run's permissions governing every write inside it. */
-export function withRunPermissions<T>(
-  context: RunContext,
-  fn: () => Promise<T>,
-): Promise<T> {
-  return withToolGate(workflowConsent(context), fn);
-}
-
-// ---------------------------------------------------------------------------
-// The same rules, for a caller that is not a run
-// ---------------------------------------------------------------------------
 
 /** Run `fn` under a workflow's permissions when there is no run to hang them on. */
 export function withWorkflowPermissions<T>(

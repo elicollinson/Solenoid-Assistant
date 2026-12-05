@@ -14,12 +14,13 @@
 // What this group deliberately cannot do:
 //
 //   * create or delete a workflow. Existence comes from ../workflows/catalog.ts
-//     and the code behind it in ../workflows/registry.ts, copied into the table
-//     by ../workflows/sync.ts. A row written here with nothing behind it is a
+//     and the skill its entry names, copied into the table by
+//     ../workflows/sync.ts. A row written here with nothing behind it is a
 //     list line whose Run control lies; a row deleted here returns on the next
-//     boot.
-//   * stop a run. Starting delegates to the common runner; cancellation remains
-//     available through the Workflows surface and HTTP API.
+//     sync.
+//   * stop a run. Starting goes through the one way a run is asked for
+//     (../workflows/runner.ts); cancellation remains available through the
+//     Workflows surface and HTTP API.
 //   * change what a workflow is FOR. The catalog entry's `description` is a
 //     literal in code; `workflows_set_summary` writes the agent's account of
 //     where the workflow stands, which is a different sentence.
@@ -48,7 +49,6 @@ import {
 import type { ToolGroupContext } from "./groups";
 import { iso, limit } from "./_shared";
 import { catalogEntry } from "../workflows/catalog";
-import type { RunnableWorkflow } from "../workflows/registry";
 import { workflowGuidanceSchema } from "../core/runGuidance";
 import { logPageSchema } from "../core/logging/diagnostics";
 import { readRunLogPage } from "../core/logging/runReader";
@@ -58,17 +58,13 @@ const slugSchema = z
   .string()
   .min(1)
   .describe(
-    "The workflow's slug, as returned by workflows_list — 'message-extraction', 'weather-briefing'. Not " +
+    "The workflow's slug, as returned by workflows_list — 'message-extraction', 'log-monitoring'. Not " +
       "its display name and not its id.",
   );
 
 /** ISO 8601, or null. Dates cross this boundary as text or they cross it as
  *  whatever the caller's serialiser felt like. */
-export function workflowsGroup(
-  context: ToolGroupContext,
-  // Tests can substitute execution bodies while retaining the real runner.
-  options: { lookup?: (slug: string) => RunnableWorkflow | undefined } = {},
-): ToolGroup {
+export function workflowsGroup(context: ToolGroupContext): ToolGroup {
   const { db } = context;
 
   /** The workflow row behind a slug, or nothing. Every tool starts here, and
@@ -172,8 +168,8 @@ export function workflowsGroup(
       "group takes one. " +
       "Each row carries its slug, name, status mark, how far through a run it is, its cadence in words, a " +
       "line about what it last did, whether it is paused, whether a schedule fires it, and whether there is " +
-      "code behind it at all. A row that is not runnable is a workflow the record remembers and this build " +
-      "cannot execute; that is a fact about the code, not something to fix by writing to it.",
+      "a skill behind it at all. A row that is not runnable is a workflow the record remembers and this build " +
+      "cannot execute; that is a fact about the build, not something to fix by writing to it.",
     schema: z.object({
       paused: z
         .boolean()
@@ -187,7 +183,7 @@ export function workflowsGroup(
         .boolean()
         .optional()
         .describe(
-          "Only the ones with code behind them. Worth passing true before you suggest anything about how a " +
+          "Only the ones with a skill behind them. Worth passing true before you suggest anything about how a " +
             "workflow behaves, since the rest have runs on the record and no behaviour to change.",
         ),
       limit: limit({ keeps: "the ones the list draws first" }),
@@ -220,7 +216,7 @@ export function workflowsGroup(
       "It does NOT return the runs. There can be hundreds and each carries a trace, a transcript and a log; " +
       "workflows_read_runs answers that question at a size worth reading.",
     schema: z.object({ slug: slugSchema }),
-    execute: async ({ slug }) => {
+    execute: ({ slug }) => {
       const workflow = bySlug(slug);
       if (!workflow) return { error: `No workflow called ${slug}` };
       const payload = loadWorkflow(db, slug);
@@ -229,16 +225,8 @@ export function workflowsGroup(
       // `executions` is dropped rather than trimmed: a truncated list of runs
       // reads as the whole list, and there is a tool whose whole job it is.
       const { executions, ...detail } = payload;
-      // Lazy import: constructing tool groups must not construct the workflow
-      // registry's singleton agents while their modules are still initializing.
-      const { runnableWorkflow } = await import("../workflows/registry");
-      const runnable = (options.lookup ?? runnableWorkflow)(slug);
       return {
         ...detail,
-        // Input-side JSON Schema covers nested structured arguments. Zod
-        // preprocessors cannot be represented fully; inputs/help and the
-        // runner's validation remain authoritative for those fields.
-        argumentSchema: runnable ? z.toJSONSchema(runnable.schema, { io: "input", unrepresentable: "any" }) : null,
         runCount: executions.length,
         pausedBy: workflow.pausedBy,
         pauseReason: workflow.pauseReason,
@@ -334,12 +322,14 @@ export function workflowsGroup(
     name: "workflows_run",
     kind: "write",
     description: "Start one execution of a registered workflow through the normal runner. " +
-      "First list runnable workflows and read the selected workflow's inputs and argumentSchema. " +
+      "First list runnable workflows and read the selected workflow's inputs. " +
       "Supply its structured args separately from optional free-text guidance for this run only. " +
       "Ask for missing required arguments; guidance is not a substitute for them. " +
       "This creates a real background run and may perform writes under the workflow's permissions. " +
-      "It preserves schedules, saved instructions, and pause state. Return the actual run id and state to the user; " +
-      "started does not mean completed. Read that run to check its result; do not repeat this call to poll.",
+      "It preserves schedules, saved instructions, and pause state. A workflow runs one at a time, so a start " +
+      "is refused while a run of it is still going. Return the actual run id and state to the user; " +
+      "queued does not mean started and started does not mean completed. Read that run to check its result; " +
+      "do not repeat this call to poll.",
     schema: z.object({
       slug: slugSchema,
       args: z.record(z.string(), z.unknown()).default({}),
@@ -354,13 +344,12 @@ export function workflowsGroup(
         guidance,
         trigger: "manual",
         source: { kind: "chat", ...(conversationId ? { conversationId } : {}) },
-        ...(options.lookup ? { lookup: options.lookup } : {}),
       });
       const [run] = db.select({ state: s.workflowRuns.state, error: s.workflowRuns.error })
         .from(s.workflowRuns).where(eq(s.workflowRuns.id, started.runId)).limit(1).all();
       return {
         slug, runId: started.runId, ordinal: started.ordinal, ...run,
-        ...(started.queued ? { note: "Inference is on hold for other work; this run is queued and starts when the hold lifts." } : {}),
+        note: "The run is queued for the worker, which starts it when it is free: after this chat turn, and after any hold on inference lifts.",
       };
     },
   });
@@ -384,7 +373,7 @@ export function workflowsGroup(
       "Rewrite your own account of where this workflow stands — the sentence under its name on the detail " +
       "pane. Say what has been happening and what you have or have not done about it: 'It has run clean " +
       "every morning since the source came back. I have not resumed the Sunday sweep.' " +
-      "This is NOT what the workflow is for. That line comes from the code behind it and is not writable " +
+      "This is NOT what the workflow is for. That line comes from the catalog in code and is not writable " +
       "from anywhere; do not restate it here. Write this after you have actually looked at the runs, " +
       "because it is a claim somebody will read instead of looking themselves. There is one per workflow " +
       "and this replaces it; empty text removes it and the pane draws nothing rather than a stale line.",
@@ -618,12 +607,12 @@ export function workflowsGroup(
       "rules each one runs under.",
     purpose:
       "A workflow is a piece of work this service knows how to do without being walked through it — read " +
-      "the message window and pull out what matters, classify the morning's screenshots, fetch the " +
-      "weather. Some fire on a schedule and some wait to be asked. Each one keeps every execution: what it " +
+      "the message window and pull out what matters, go through the day's screenshots, watch the " +
+      "service logs. Some fire on a schedule and some wait to be asked. Each one keeps every execution: what it " +
       "was triggered by, how far it got, how long it took, what it changed, and the log the runner wrote " +
       "while it went.\n\n" +
-      "The record and the code are two different things. A " +
-      "workflow exists because there is code behind it and a catalog entry naming it; what lives in the " +
+      "The record and the definition are two different things. A " +
+      "workflow exists because a catalog entry names it and a skill is behind it; what lives in the " +
       "database is the row that says how that workflow is configured and what it has done. So these tools " +
       "answer 'what has this been doing, and under what rules' and can change the rules — the schedule, " +
       "the pause, the standing instruction, the permissions, and the agent's own account of it. They " +
@@ -631,7 +620,7 @@ export function workflowsGroup(
     guidance:
       "There is no create-workflow tool and no delete-workflow tool, and their absence is the point. A " +
       "workflow's existence comes from the catalog in code, not from this database: the catalog names it, " +
-      "a registry entry supplies the code, and a sync on boot copies the list into the table. A row " +
+      "a skill supplies the work, and a sync copies the list into the table. A row " +
       "written here with nothing behind it would be a list line offering a Run control that cannot run, " +
       "and a row deleted here would be back after the next restart. If a workflow ought to exist and does " +
       "not, that is a change to the code and you say so rather than writing a row.\n\n" +
@@ -639,8 +628,8 @@ export function workflowsGroup(
       "for every workflow the catalog names, so a schedule you change here holds until the next restart " +
       "and is then put back to what the catalog says. Say that when you change one, and treat a lasting " +
       "change of cadence as a change to the code.\n\n" +
-      "For a request to do a workflow now, list runnable workflows, read the matching one's inputs and " +
-      "argumentSchema, then invoke it with structured args and any user guidance for just this execution. " +
+      "For a request to do a workflow now, list runnable workflows, read the matching one's inputs, " +
+      "then invoke it with structured args and any user guidance for just this execution. " +
       "Never change saved instructions or schedules to convey a one-time request. Respect paused workflows; " +
       "report why they cannot start instead of silently resuming them. A start returns a real run id; " +
       "report that state, and read that run for its result. Starting is not completing.\n\n" +
@@ -669,7 +658,7 @@ export function workflowsGroup(
         currentVersionId: null,
         lastRunId: "The run started most recently. A pointer for matching up, not a way to read a run — workflows_read_runs does that.",
         createdAt: "When this row was written, which is when the catalog was first synced rather than when anybody thought of the workflow.",
-        skillId: "The skill a run of this workflow is a run of: its parent skill, which may queue others as subagents. Null for a workflow still run by code rather than by a skill.",
+        skillId: "The skill a run of this workflow is a run of: its parent skill, which may queue others as subagents. Null for a workflow with no skill behind it, which cannot run.",
         params: "Parameters bound to the skill for every run, under any a trigger passes.",
         approvedTree: "The skills in its tree and the revision of each that a person approved. A skill at another revision means it needs approving again before it runs.",
         approvedAt: "When the tree was last approved.",

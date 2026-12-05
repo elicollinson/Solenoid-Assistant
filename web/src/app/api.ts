@@ -374,18 +374,16 @@ export function saveInstructions(slug: string, text: string): Promise<{ text: st
 }
 
 /**
- * Answer a write a workflow deferred, and — if you say so — actually make it.
+ * Answer the question a paused workflow run is asking about a write.
  *
- * The one action on this surface whose answer DOES something rather than
- * closing a question. A run at three in the morning wanted to write, its
- * permission said a person decides, so it wrote down the call instead and
- * finished without it; this is that call being made.
+ * The run stopped at a write its permission says a person decides, and is
+ * waiting. The answer is written down on the server and the worker releases
+ * the subagents waiting on it, or fails them.
  *
  * Unlike `answerRecommendation` the screen should not move first. The others
- * settle a question, which is true the moment you press them; this one runs a
- * tool, which can be refused by a rule narrowed since it was asked, fail on the
- * far end, or belong to a server that is not connected. The honest sentence is
- * the one the server sends back.
+ * settle a question, which is true the moment you press them; this one can be
+ * refused, because it was already answered or the run is gone. The honest
+ * sentence is the one the server sends back.
  */
 export function answerDeferredWrite(actionId: string): Promise<{ ran: boolean; outcome: string }> {
   return send("/api/workflows/decisions", "POST", { actionId });

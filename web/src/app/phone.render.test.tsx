@@ -23,6 +23,8 @@ import { loadWorkflow, loadWorkflows, type WorkflowsPayload } from "../../../src
 import { reindexOkf } from "../../../src/db/okf/reindex";
 import { seedDesignFixtures } from "../../../src/db/seed/design";
 import { syncWorkflowCatalog } from "../../../src/workflows/sync";
+import { linkCatalogSkills } from "../../../src/workflows/v2/link";
+import { ensureBuiltinSkills } from "../../../src/db/skills";
 import { writeOkfFixture } from "../../../src/db/seed/okfBundle";
 import { zonedTime } from "../../../src/db/seed/time";
 import { ActivityPhone } from "./phone/ActivityPhone";
@@ -551,12 +553,14 @@ describe("workflows", () => {
   });
 
   test("a catalogued workflow can be run from the sheet, with its form", () => {
-    // The catalog is what makes a row runnable; the design fixtures are not.
+    // The skill behind a catalogued row is what makes it runnable; the design fixtures have none.
     syncWorkflowCatalog(db, MORNING);
+    ensureBuiltinSkills(db, MORNING);
+    linkCatalogSkills(db, MORNING);
     const table = loadWorkflows(db, MORNING, "phone");
-    const row = table.rows.find((r) => r.slug === "safety-classification");
-    const detail = loadWorkflow(db, "safety-classification", MORNING, "phone");
-    if (!row || !detail) throw new Error("the catalog no longer holds the prompt-injection screen");
+    const row = table.rows.find((r) => r.slug === "log-monitoring");
+    const detail = loadWorkflow(db, "log-monitoring", MORNING, "phone");
+    if (!row || !detail) throw new Error("the catalog no longer holds log monitoring");
     expect(detail.runnable).toBe(true);
     expect(detail.inputs.length).toBeGreaterThan(0);
 
@@ -578,7 +582,7 @@ describe("workflows", () => {
     // While it is starting the button says so and cannot be pressed twice;
     // a refusal is put in the sheet in the server's words.
     expect(sheet({ pending: true })).toMatch(/<button[^>]*disabled[^>]*>Starting…<\/button>/);
-    expect(sheet({ error: "Words per chunk must be at least 1." })).toContain("Words per chunk must be at least 1.");
+    expect(sheet({ error: "Dry run must be true or false." })).toContain("Dry run must be true or false.");
   });
 });
 

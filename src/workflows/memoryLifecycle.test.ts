@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { initDb } from "../db";
 import { reindexOkf } from "../db/okf/reindex";
 import { configureFileMutation } from "../writeHistory/files";
-import { withConsent } from "../core/consent";
 import { createOkfUndoTool } from "../tools/okfUndo";
 import { hash } from "../writeHistory/history";
 import { KnowledgeIndex } from "../knowledgeSearch";
@@ -13,8 +12,8 @@ import { EmbeddingError, type EmbeddingConfig } from "../knowledgeSearch/embeddi
 import { OkfStore } from "../okf/store";
 import { FileHistory, snapshot } from "../writeHistory/files";
 import { createHistoryRuntime } from "../writeHistory/runtime";
-import { DreamWorkflow } from "./dream";
-import { validateSynthesis, type DreamSynthesizer } from "./dreamSynthesis";
+import { reflectionUpdate, reflectionWriteTool, selectGroups, type PreparedGroup } from "./dream";
+import { validateSynthesis } from "./dreamSynthesis";
 
 const cleanup: (() => unknown | Promise<unknown>)[] = [];
 afterEach(async () => { configureFileMutation(); for (const fn of cleanup.splice(0)) await fn(); });
@@ -45,20 +44,16 @@ test("save → shared embeddings → neighbors → workflow update → unregiste
   expect(f.index.status().pending).toBe(2);
   await f.drain(); expect(f.index.status().ready).toBe(2);
   const original = await snapshot(f.root), beforeCalls = f.calls();
-  let synthesisCalls = 0;
-  const synthesize: DreamSynthesizer = async sources => {
-    synthesisCalls++;
-    return { identity: "same", identityReason: "Synthetic fixture identifies the same father.", claims: [{ kind: "difference",
-      text: "Dad's March preference for short movies coexists with his April enjoyment of a longer film; that experience does not establish a general preference for long films.",
-      evidence: sources.map(s => ({ sourceId: s.id, quote: s.body })),
-    }] };
-  };
-  const dream = new DreamWorkflow(f.runtime, undefined, synthesize);
+  const synthesize = (sources: PreparedGroup["sources"]) => ({ identity: "same", identityReason: "Synthetic fixture identifies the same father.", claims: [{ kind: "difference",
+    text: "Dad's March preference for short movies coexists with his April enjoyment of a longer film; that experience does not establish a general preference for long films.",
+    evidence: sources.map(s => ({ sourceId: s.id, quote: s.body })),
+  }] });
   const neighbors = f.index.neighbors("memories/preferences", hash(original.get("memories/preferences.md")!));
   expect(neighbors.candidates[0]?.id).toBe("memories/experience"); expect(f.calls()).toBe(beforeCalls);
-  const pass = await withConsent(() => ({ allow: true }), () => dream.run());
-  expect(pass.updates).toHaveLength(1); expect(synthesisCalls).toBe(1);
-  const applied = pass.updates[0]!;
+  const selected = await selectGroups(f.runtime);
+  expect(selected.groups).toHaveLength(1);
+  const group = selected.groups[0]!;
+  const applied = await reflectionWriteTool(f.runtime).execute(reflectionUpdate(group, synthesize(group.sources), f.runtime.history.now())) as { id: string; operationId: string };
   expect(await Bun.file(join(f.root, `${applied.id}.md`)).text()).toContain("coexists");
   await f.drain();
   expect((await f.index.search({ query: "coexists" })).results.some(r => r.conceptId === applied.id)).toBe(true);
@@ -104,23 +99,21 @@ test("synthesis rejects invented quotations, omitted sources, unrelated identiti
   expect(() => validateSynthesis({ ...base, claims: [{ ...base.claims[0], kind: "connection" }] }, sources)).toThrow("multiple");
 });
 
-test("workflow obeys permission denial, skips uncertain identity, and does not rewrite unchanged evidence", async () => {
+test("an uncertain identity is not saved, and unchanged evidence is not selected again", async () => {
   const f = await setup();
   await f.store.create({ id: "a", type: "Memory", title: "Dad", body: "Dad likes films." });
   await f.store.create({ id: "b", type: "Memory", title: "Dad", body: "Dad liked Film A." }); await f.drain();
   const before = await snapshot(f.root);
-  let same = false, calls = 0;
-  const synthesize: DreamSynthesizer = async sources => { calls++; return { identity: same ? "same" : "uncertain", identityReason: "Synthetic identity assessment", claims: sources.map(s => ({ kind: "fact", text: s.body, evidence: [{ sourceId: s.id, quote: s.body }] })) }; };
-  const dream = new DreamWorkflow(f.runtime, undefined, synthesize);
-  await expect(dream.run()).rejects.toThrow("permission");
-  expect((await withConsent(() => ({ allow: true }), () => dream.run())).uncertain).toBe(1);
+  const synthesis = (group: PreparedGroup, identity: "same" | "uncertain") => ({ identity, identityReason: "Synthetic identity assessment",
+    claims: group.sources.map(s => ({ kind: "fact", text: s.body, evidence: [{ sourceId: s.id, quote: s.body }] })) });
+  const selected = await selectGroups(f.runtime);
+  expect(selected.groups).toHaveLength(1);
+  const group = selected.groups[0]!, write = reflectionWriteTool(f.runtime);
+  await expect(write.execute(reflectionUpdate(group, synthesis(group, "uncertain"), f.runtime.history.now()))).rejects.toThrow("Uncertain identity");
   expect(await snapshot(f.root)).toEqual(before);
-  same = true;
-  expect((await withConsent(() => ({ allow: false, tell: "Denied" }), () => dream.run())).deferred).toBe(1);
-  expect(await snapshot(f.root)).toEqual(before);
-  const saved = await withConsent(() => ({ allow: true }), () => dream.run()); expect(saved.updates).toHaveLength(1);
-  await f.drain(); const count = calls;
-  expect((await withConsent(() => ({ allow: true }), () => dream.run())).updates).toHaveLength(0); expect(calls).toBe(count);
+  await write.execute(reflectionUpdate(group, synthesis(group, "same"), f.runtime.history.now()));
+  await f.drain();
+  expect(await selectGroups(f.runtime)).toMatchObject({ groups: [], unchanged: 1 });
 });
 
 test("unregistered undo tool refuses later edits, rejects corrupt captures and supports redo", async () => {

@@ -17,6 +17,7 @@ import { eq } from "drizzle-orm";
 import { createDb, runMigrations, ulid, type Db } from "../db";
 import * as s from "../db/schema";
 import { syncWorkflowCatalog } from "../workflows/sync";
+import { addPlainWorkflow } from "../workflows/v2/testing";
 import type { AgentTool } from "../core/tools";
 import { loaderName, readOnly, renderBriefing, type ToolGroup } from "../core/toolGroups";
 import { workflowsGroup } from "./workflows";
@@ -102,6 +103,7 @@ beforeEach(() => {
   db = createDb(join(dir, "test.db"));
   runMigrations(db);
   syncWorkflowCatalog(db);
+  addPlainWorkflow(db, "weather-briefing");
   group = workflowsGroup({ db });
 });
 
@@ -252,12 +254,12 @@ describe("reading", () => {
 
 describe("writing", () => {
   test("the summary is the agent's account, not what the workflow is for", async () => {
-    await call("workflows_set_summary", { slug: "weather-briefing", summary: "It has run clean all week." });
+    await call("workflows_set_summary", { slug: "log-monitoring", summary: "It has run clean all week." });
 
-    const detail = await call("workflows_read", { slug: "weather-briefing" });
+    const detail = await call("workflows_read", { slug: "log-monitoring" });
     expect(detail.summary).toBe("It has run clean all week.");
-    // The description comes from the code behind it and no tool moved it.
-    expect(detail.description).toContain("weather");
+    // The description comes from the catalog in code and no tool moved it.
+    expect(detail.description).toContain("VictoriaLogs");
     expect(detail.description).not.toContain("run clean all week");
   });
 

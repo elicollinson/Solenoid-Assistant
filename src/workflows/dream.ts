@@ -123,6 +123,11 @@ export function prepareGroup(
   return { status: "ready", group: { ids, sources, evidenceKey, targetId, targetHash: target?.sha ?? null, title: `${sources[0]!.title} — related memories` } };
 }
 
+/** The most text one synthesis is given, with room left for the group id that travels with it. */
+export const MAX_GROUP_CHARS = 31_000;
+export const groupChars = (group: PreparedGroup): number =>
+  JSON.stringify({ requestedOverview: group.title, sources: group.sources.map(({ id, title, body }) => ({ id, title, body })) }).length;
+
 /** The update a synthesis of this group becomes. Validates the synthesis against the group's sources. */
 export function reflectionUpdate(group: PreparedGroup, synthesis: unknown, preparedAt: number): DreamUpdate {
   return updateSchema.parse({ preparedAt, targetId: group.targetId, targetHash: group.targetHash, title: group.title,
@@ -143,7 +148,7 @@ export async function selectGroups(runtime: HistoryRuntime, neighbors: DreamNeig
   const offset = (checkpoint?.cursor ?? 0) % Math.max(1, eligible.length);
   const seeds = [...eligible.slice(offset), ...eligible.slice(0, offset)].slice(0, 12);
   const seen = new Set<string>(), groups: PreparedGroup[] = [];
-  let unavailable = 0, uncertain = 0, unchanged = 0;
+  let unavailable = 0, uncertain = 0, unchanged = 0, oversized = 0;
   for (const id of seeds) {
     signal?.throwIfAborted();
     if (groups.length >= max) break;
@@ -158,11 +163,13 @@ export async function selectGroups(runtime: HistoryRuntime, neighbors: DreamNeig
     const prepared = prepareGroup(memories, ids);
     if (prepared.status === "uncertain") uncertain++;
     else if (prepared.status === "unchanged") unchanged++;
+    // Too much text for one synthesis: it would fail whoever was handed it, every time.
+    else if (prepared.status === "ready" && groupChars(prepared.group) > MAX_GROUP_CHARS) oversized++;
     else if (prepared.status === "ready") groups.push(prepared.group);
   }
   db.query("INSERT INTO dream_checkpoints(root,cursor) VALUES(?,?) ON CONFLICT(root) DO UPDATE SET cursor=excluded.cursor")
     .run(runtime.root, (offset + seeds.length) % Math.max(1, eligible.length));
-  return { groups, seeds: seeds.length, unavailable, uncertain, unchanged };
+  return { groups, seeds: seeds.length, unavailable, uncertain, unchanged, oversized };
 }
 
 /** Existing Workflows runner owns scheduling, guidance, tracing and cancellation.

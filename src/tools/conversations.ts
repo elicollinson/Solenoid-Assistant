@@ -15,7 +15,7 @@ import type { ToolGroupContext } from "./groups";
 import { readAllTrustedMessageWindow, type ReadWindow, type TrustedMessageView, type TrustedMessageWindowResult } from "./imessage";
 
 export const MESSAGE_RANGE_KIND = "message_range";
-/** The most messages one subagent is given. A longer conversation becomes several ranges. */
+/** The usual most messages one subagent is given. A longer conversation becomes several ranges. */
 export const MAX_MESSAGES_PER_RANGE = 50;
 
 /** Reads the trusted messages in a window. A test's stand-in for the collected store. */
@@ -102,6 +102,8 @@ export function conversationsGroup(context: ToolGroupContext) {
             assertCollected("contacts", context.db);
           }
           const window = read({ start: windowStart, end: windowEnd });
+          // Oldest first, whatever order the store answers in: ranges are cut along this order.
+          window.messages.sort((x, y) => x.timestamp.localeCompare(y.timestamp));
           const byConversation = new Map<string, TrustedMessageView[]>();
           let withoutConversation = 0;
           for (const message of window.messages) {
@@ -115,10 +117,16 @@ export function conversationsGroup(context: ToolGroupContext) {
           }
           const items = [];
           for (const [conversationId, messages] of byConversation) {
-            for (let offset = 0; offset < messages.length; offset += MAX_MESSAGES_PER_RANGE) {
-              const chunk = messages.slice(offset, offset + MAX_MESSAGES_PER_RANGE);
+            for (let offset = 0; offset < messages.length; ) {
+              // A range is read back by its timestamps, both inclusive, so a cut between two messages
+              // sharing a timestamp would hand them to both sides. The cut moves past them instead;
+              // a burst at one instant makes a range a little over the usual size.
+              let size = Math.min(MAX_MESSAGES_PER_RANGE, messages.length - offset);
+              while (offset + size < messages.length && messages[offset + size]!.timestamp === messages[offset + size - 1]!.timestamp) size++;
+              const chunk = messages.slice(offset, offset + size);
+              offset += size;
               const range = { conversationId, from: chunk[0]!.timestamp, to: chunk.at(-1)!.timestamp };
-              // Hashed the way the resolver will read it, so messages sharing a boundary timestamp do not read as a change.
+              // Hashed the way the resolver will read it.
               const version = rangeHash(rangeMessages(read, range));
               items.push({ key: `${conversationId}@${range.from}`, ref: { kind: MESSAGE_RANGE_KIND, id: rangeId(range), version } });
             }

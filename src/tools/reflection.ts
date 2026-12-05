@@ -78,6 +78,7 @@ export function reflectionGroup(context: ToolGroupContext) {
               overviewAlreadyCurrent: selected.unchanged,
               identityUncertain: selected.uncertain,
               indexNotReady: selected.unavailable,
+              tooLargeToSynthesize: selected.oversized,
             },
           };
         },

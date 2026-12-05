@@ -460,7 +460,7 @@ export const MEMORY_REFLECTION_SKILL: Skill = defineSkill({
        exactly as the tool returned it. Then end your turn with one line saying how many were
        queued.
     4. You are woken with a summary when the subagents have finished. Do not queue a failed list
-       again; the next run comes back to those memories. Finish with a short plain account: how
+       again; later runs work round to those memories again. Finish with a short plain account: how
        many groups were synthesized and saved, how many were kept separate, how many failed, and
        how many candidates were passed over before any subagent ran. The original accounts are
        always kept; say so in one line.

@@ -38,7 +38,8 @@ export type ToolGroupName =
   | "collections"
   | "tavily"
   | "pushover"
-  | "skills";
+  | "skills"
+  | "pi";
 
 export interface CompileToolGroupOptions {
   /** When true, strips write tools and omits write descriptions from the compiled briefing. */

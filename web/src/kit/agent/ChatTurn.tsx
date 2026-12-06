@@ -21,6 +21,8 @@ import { ToolCalls, type ToolCall } from "./ToolCalls";
 export function ChatTurn({
   by,
   at,
+  name = "Solenoid",
+  continued = false,
   reasoning,
   children,
   calls = [],
@@ -35,6 +37,11 @@ export function ChatTurn({
   by: "user" | "agent";
   /** "09:39", "Thu 09:39". Derived at read time — never stored. */
   at: string;
+  /** Who the agent's side is. Solenoid, unless the page is another agent's. */
+  name?: string;
+  /** The same speaker carrying straight on: no stamp is drawn a second time.
+   *  An agent that works in steps would otherwise sign every one of them. */
+  continued?: boolean;
   /** Collapsible model thinking shown at the top of an agent turn, above prose. */
   reasoning?: ReactNode;
   children?: ReactNode;
@@ -74,10 +81,12 @@ export function ChatTurn({
         ...style,
       }}
     >
-      <span style={{ display: "flex", alignItems: "center", gap: "var(--sp-3)" }}>
-        <MonoLabel>{mine ? "You" : "Solenoid"}</MonoLabel>
-        <span style={{ font: "var(--text-mono-meta)", color: "var(--text-4)", flexShrink: 0 }}>{at}</span>
-      </span>
+      {continued ? null : (
+        <span style={{ display: "flex", alignItems: "center", gap: "var(--sp-3)" }}>
+          <MonoLabel>{mine ? "You" : name}</MonoLabel>
+          <span style={{ font: "var(--text-mono-meta)", color: "var(--text-4)", flexShrink: 0 }}>{at}</span>
+        </span>
+      )}
 
       {mine ? (
         <p

@@ -17,7 +17,7 @@ import { Button, Composer, ConversationRow, MonoLabel, StatusMark } from "../../
 import { PiScroll, PiTranscript, StopButton } from "../PiBlocks";
 import { pathTail, sessionMark } from "../PiView";
 import { ago, piHash, piRouteFromHash, sessionTitle, startPiSession, usePiCommands, usePiLists, usePiSession, usePiStatus } from "../pi";
-import { PhoneBody, PhoneNotice, PhoneScreen, PhoneSegments, PhoneTitle, type PhoneTab } from "./chrome";
+import { PhoneBody, PhoneNotice, PhoneScreen, PhoneTitle, type PhoneTab } from "./chrome";
 
 const CONTROL = {
   font: "var(--text-mono-control)",
@@ -53,11 +53,9 @@ const EDGE = { margin: "0 calc(-1 * var(--gutter-phone))", padding: "var(--sp-6)
 export function PiPhone({
   tab,
   onTab,
-  onWorkflows,
 }: {
   tab: PhoneTab;
   onTab: (tab: PhoneTab) => void;
-  onWorkflows: () => void;
 }) {
   // Where you are is in the address, as it is on the desktop and in the same
   // form, so a link to a session opens that session on either frame and a
@@ -185,12 +183,6 @@ export function PiPhone({
   // ---- folders -------------------------------------------------------------
   return (
     <PhoneScreen {...chrome} meta={ready ? `${projects.length} folder${projects.length === 1 ? "" : "s"}` : undefined}>
-      <PhoneSegments
-        items={[
-          { label: "Workflows", selected: false, onSelect: onWorkflows },
-          { label: "Pi", selected: true, onSelect: () => {} },
-        ]}
-      />
       <PhoneTitle title="Pi" lede="Coding sessions on the Mac. Pick a folder to see what is running in it." />
       {status.status === "loading" ? <PhoneNotice label="Reading" text="Asking the Mac about pi." /> : null}
       {status.status === "error" ? <PhoneNotice label="No answer" text={`I couldn't ask about pi — ${status.message}.`} /> : null}

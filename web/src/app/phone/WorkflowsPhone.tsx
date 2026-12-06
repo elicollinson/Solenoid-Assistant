@@ -341,7 +341,7 @@ function Detail({
       label={paused ? "paused workflow" : (loaded?.badge ?? SHEET_LABEL[state])}
       onClose={onClose}
       height={660}
-      style={{ bottom: "var(--tabbar-total)" }}
+     
     >
       <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-3)" }}>
         <div style={{ display: "flex", alignItems: "center", gap: "var(--sp-4)" }}>

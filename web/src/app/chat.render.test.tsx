@@ -27,7 +27,7 @@ import {
 import { zonedTime } from "../../../src/db/seed/time";
 import type { ChatApproval, ChatListPayload, ChatPayload, ChatTurnRow } from "../../../src/shared/chat";
 import { Composer, filterSlashCommands, type ComposerCommand } from "../kit";
-import { ReasoningAccordion } from "./ChatBlocks";
+import { ReasoningAccordion, StoredTurn } from "./ChatBlocks";
 import { ChatView } from "./ChatView";
 import { ChatPhone } from "./phone/ChatPhone";
 import type { VoiceModeState } from "./useVoiceMode";
@@ -181,6 +181,43 @@ describe("an approval", () => {
     expect(markup).toContain('You said &quot;Go ahead&quot;.');
     // The buttons are gone, not disabled.
     expect(markup).not.toContain("Not this one");
+  });
+});
+
+describe("a stored turn that stopped on an approval", () => {
+  const turn = (body: string, title: string): ChatTurnRow => ({
+    id: "t-approval",
+    by: "agent",
+    body,
+    at: "09:39",
+    note: null,
+    toolSummary: null,
+    calls: [],
+    approval: {
+      decisionId: "dec-stored",
+      ref: "ap/0824-9",
+      title,
+      why: null,
+      hold: null,
+      facts: [],
+      choices: [],
+      state: "resolved",
+      chosenId: null,
+      settled: 'You said "Go ahead".',
+    },
+  });
+  const draw = (row: ChatTurnRow) => renderToStaticMarkup(<StoredTurn turn={row} onAnswer={noop} />);
+
+  test("still draws what the agent said around it", () => {
+    const markup = draw(turn("Here is the whole draft.\n\nSaved it.", "Here is the whole…"));
+    expect(markup).toContain("Here is the whole draft.");
+    expect(markup).toContain("Saved it.");
+    expect(markup).toContain("Settled");
+  });
+
+  test("does not print the ask twice when the turn said nothing else", () => {
+    const markup = draw(turn("Put a hold on Thursday.", "Put a hold on Thursday."));
+    expect(markup.split("Put a hold on Thursday.").length - 1).toBe(1);
   });
 });
 

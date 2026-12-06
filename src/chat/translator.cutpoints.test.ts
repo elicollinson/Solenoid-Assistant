@@ -36,6 +36,7 @@ import type {
 import {
   AgUiToChatEventTranslator,
   hydrateTurnsFromThread,
+  turnProse,
   type HydrateTurnsOptions,
   type TranslatorApprovalContext,
   type TranslatorOptions,
@@ -294,12 +295,17 @@ function materialize(script: readonly ScriptStep[]): ConcreteStep[] {
 }
 
 interface ClientState {
+  /** The title of the approval this turn stopped on, which the bubble carries. */
+  askTitle?: string;
   turns: RenderedTurn[];
   live: LiveTurn | null;
 }
 
 function foldClientEvent(state: ClientState, ev: ChatEvent): void {
+  if (ev.type === "approval") state.askTitle = ev.title;
+  if (ev.type === "snapshot" && ev.live?.pending) state.askTitle = ev.live.pending.title;
   if (ev.type === "turn_start") {
+    state.askTitle = undefined;
     state.live = freshLiveTurn({
       turnId: ev.turnId,
       asked: ev.asked,
@@ -330,7 +336,7 @@ function foldClientEvent(state: ClientState, ev: ChatEvent): void {
     }
     state.turns.push({
       by: "agent",
-      body: ev.body,
+      body: turnProse([...(state.live?.said ?? []), ev.body], state.askTitle),
       source,
       note: ev.note,
       toolSummary: ev.toolSummary,
@@ -550,6 +556,9 @@ function verifyAllCutPoints(config: CutPointScenarioConfig): { cutCount: number;
     const reconnected: ClientState = {
       turns: hydrateTurnsFromThread(storedSourceThread, hydrateOptsAtCut).map(normalizeRow),
       live: null,
+      // A client that reconnects after the answer reads the settled approval
+      // from what is stored, since the live turn no longer carries it.
+      askTitle: turnOpenAt[cut] ? rawHydratedAtCut.at(-1)?.approval?.title : undefined,
     };
     foldClientEvent(reconnected, { type: "snapshot", live: snapAtCut });
 

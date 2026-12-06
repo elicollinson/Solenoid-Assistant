@@ -525,7 +525,9 @@ export const chatSystemPrompt: PromptTemplate<void> = () => dedent`
   When a request matches a skill's description — even if the person did not type
   a /slash command — call open_skill to load its full instructions (and any
   paired tool groups) before answering. When the person invokes /<skill-name>
-  directly, its instructions are already loaded for that turn.
+  directly, its instructions are loaded for that turn only. If the same task
+  carries on in a later turn and you no longer have them, call open_skill for
+  that skill before you continue.
 
   ## Anything that writes will be put to them first
 

@@ -4,6 +4,7 @@
 // are media queries and both re-read when the query changes — a window dragged
 // narrow, a phone turned sideways, the system flipping to dark at sunset.
 import { useEffect, useState } from "react";
+import { clientLog } from "../log";
 import type { Surface } from "./api";
 
 /**
@@ -98,7 +99,16 @@ export function usePhonePage(dusk: boolean): void {
  * Both conditions are there so this stops by itself: a window that really does
  * start below the status bar has no top inset, and a fixed iOS has no
  * shortfall.
+ *
+ * Stretched like this, what a screen ends in still sat about 14px too low on
+ * an iPhone: the last line under the chat composer was cut by the bottom
+ * edge. Why is not known (the numbers iOS reports say it should clear), so
+ * the foot is raised by FOOT_LIFT while the stretch is in force, and the
+ * numbers themselves are logged once so the next change can be made from
+ * them rather than from a screenshot.
  */
+const FOOT_LIFT = 16;
+
 export function useAppHeight(installed: boolean): void {
   useEffect(() => {
     if (!installed) return;
@@ -110,17 +120,72 @@ export function useAppHeight(installed: boolean): void {
       const under = Number.parseFloat(getComputedStyle(probe).paddingTop) > 0;
       const short = window.screen.height - window.innerHeight;
       const portrait = window.innerHeight > window.innerWidth;
-      if (under && portrait && short > 0 && short <= 100) root.style.setProperty("--app-height", `${window.screen.height}px`);
-      else root.style.removeProperty("--app-height");
+      if (under && portrait && short > 0 && short <= 100) {
+        root.style.setProperty("--app-height", `${window.screen.height}px`);
+        root.style.setProperty("--phone-foot", `calc(env(safe-area-inset-bottom, 0px) + ${FOOT_LIFT}px)`);
+      } else {
+        root.style.removeProperty("--app-height");
+        root.style.removeProperty("--phone-foot");
+      }
     };
     measure();
     window.addEventListener("resize", measure);
+    // Once the first screen has drawn: after the stretch, so the frame's own
+    // rectangle is the one being lived with.
+    const report = setTimeout(() => clientLog("info", `installed viewport ${JSON.stringify(viewportReading())}`, { component: "viewport" }), 2_000);
     return () => {
+      clearTimeout(report);
       window.removeEventListener("resize", measure);
       probe.remove();
       root.style.removeProperty("--app-height");
+      root.style.removeProperty("--phone-foot");
     };
   }, [installed]);
+}
+
+/** Every number that bears on where the frame's edges fall, as the device
+ *  reports them. Lengths are measured off a probe, since env() and the
+ *  viewport units cannot be read any other way. */
+function viewportReading(): Record<string, unknown> {
+  const probe = document.createElement("div");
+  probe.style.cssText = "position:fixed;visibility:hidden;pointer-events:none;top:0;left:0;width:0";
+  document.body.appendChild(probe);
+  const length = (value: string) => {
+    probe.style.height = value;
+    return probe.getBoundingClientRect().height;
+  };
+  const rect = (selector: string) => {
+    const box = document.querySelector(selector)?.getBoundingClientRect();
+    return box ? { top: box.top, bottom: box.bottom, height: box.height } : null;
+  };
+  const reading = {
+    inner: [window.innerWidth, window.innerHeight],
+    screen: [window.screen.width, window.screen.height],
+    avail: [window.screen.availWidth, window.screen.availHeight],
+    client: [document.documentElement.clientWidth, document.documentElement.clientHeight],
+    visual: window.visualViewport
+      ? { height: window.visualViewport.height, offsetTop: window.visualViewport.offsetTop, pageTop: window.visualViewport.pageTop, scale: window.visualViewport.scale }
+      : null,
+    dvh: length("100dvh"),
+    svh: length("100svh"),
+    lvh: length("100lvh"),
+    vh: length("100vh"),
+    insetTop: length("env(safe-area-inset-top, 0px)"),
+    insetBottom: length("env(safe-area-inset-bottom, 0px)"),
+    appHeight: document.documentElement.style.getPropertyValue("--app-height") || null,
+    frame: rect('[data-frame="phone"]'),
+    body: rect("body"),
+    lastField: (() => {
+      const fields = document.querySelectorAll('[data-frame="phone"] :is(input, textarea)');
+      const box = fields[fields.length - 1]?.getBoundingClientRect();
+      return box ? { top: box.top, bottom: box.bottom } : null;
+    })(),
+    scroll: [window.scrollX, window.scrollY],
+    standalone: (navigator as Navigator & { standalone?: boolean }).standalone ?? null,
+    agent: navigator.userAgent,
+  };
+  probe.remove();
+  return reading;
 }
 
 /** A computed colour as #rrggbb. The tokens are oklch, which not every reader

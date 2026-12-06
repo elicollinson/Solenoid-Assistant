@@ -133,6 +133,14 @@ describe("frame", () => {
     expect(style.boxShadow).toBe("none");
   });
 
+  // iOS gives a home-screen app a viewport shorter than its window; the frame
+  // takes the measured height when there is one, pinned so the page can't scroll.
+  test("installed, it is pinned to the window and takes the measured height", () => {
+    const style = phoneFrame(true);
+    expect(style.position).toBe("fixed");
+    expect(style.height).toBe("var(--app-height, 100dvh)");
+  });
+
   test("the header owns the inset the status bar sits in", () => {
     expect(inFrame(null)).toContain("var(--safe-top)");
   });

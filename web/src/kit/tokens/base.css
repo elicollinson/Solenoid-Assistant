@@ -23,6 +23,12 @@ button { font: inherit; -webkit-appearance: none; appearance: none; }
   border: 0;
 }
 
+/* The phone frame is the whole window, so the page behind it is the app's own
+   surface rather than the canvas a desktop frame sits on. iOS shades an
+   installed app's status bar with this colour and shows it wherever the frame
+   stops short; either reads as a fault when it is not the app's colour. */
+html:has([data-frame="phone"]) body { background: var(--surface-app); }
+
 /* Phone frames scroll, but a device does not show a scrollbar. */
 [data-frame="phone"], [data-frame="phone"] * { scrollbar-width: none; }
 [data-frame="phone"]::-webkit-scrollbar, [data-frame="phone"] *::-webkit-scrollbar { width: 0; height: 0; }

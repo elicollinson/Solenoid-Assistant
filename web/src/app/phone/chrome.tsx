@@ -47,13 +47,8 @@ export const isPhoneTab = (view: string): view is PhoneTab => DESTINATIONS.inclu
  * once the OS is drawing the real window around it, they read as a picture of
  * a phone inside a phone. So they go, and it fills.
  */
-export const phoneFrame = (installed = false): CSSProperties => ({
-  // Installed it is pinned to the window rather than laid out in the page, so
-  // being taller than iOS's short viewport (--app-height, see usePhonePage)
-  // cannot make the page behind it scroll.
-  position: installed ? "fixed" : "relative",
-  top: 0,
-  left: 0,
+export const phoneFrame = (): CSSProperties => ({
+  position: "relative",
   // The border is part of the 390, not added to it. Without this the frame is
   // 392px wide inside a 390px viewport and the whole app scrolls sideways by
   // the width of its own border — which on a phone is a page that slides under
@@ -62,7 +57,7 @@ export const phoneFrame = (installed = false): CSSProperties => ({
   width: "100%",
   // dvh rather than vh: on iOS the visible height changes as the URL bar
   // collapses, and vh is the taller of the two, which hides the bottom edge.
-  height: installed ? "var(--app-height, 100dvh)" : "100dvh",
+  height: "100dvh",
   overflow: "hidden",
   display: "flex",
   flexDirection: "column",
@@ -107,7 +102,7 @@ export function PhoneScreen({
   const voiceBusy = session && (session.voice.active || session.voice.status === "connecting");
   const [menu, setMenu] = useState(false);
   return (
-    <div data-frame="phone" data-installed={installed ? "" : undefined} style={phoneFrame(installed)}>
+    <div data-frame="phone" data-installed={installed ? "" : undefined} style={phoneFrame()}>
       <header
         style={{
           display: "flex",

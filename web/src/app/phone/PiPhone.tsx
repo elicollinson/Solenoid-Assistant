@@ -14,8 +14,7 @@
 // rarely.
 import { useState, type ReactNode } from "react";
 import { Button, Composer, ConversationRow, MonoLabel, StatusMark } from "../../kit";
-import { useFollowBottom } from "../chat";
-import { PiTranscript, StopButton } from "../PiBlocks";
+import { PiScroll, PiTranscript, StopButton } from "../PiBlocks";
 import { pathTail, sessionMark } from "../PiView";
 import { ago, sessionTitle, startPiSession, usePiLists, usePiSession, usePiStatus } from "../pi";
 import { PhoneBody, PhoneNotice, PhoneScreen, PhoneSegments, PhoneTitle, type PhoneTab } from "./chrome";
@@ -67,7 +66,6 @@ export function PiPhone({
   const ready = status.status === "ready" && status.data.reachable;
   const lists = usePiLists(ready, projectId);
   const view = usePiSession(ready && sessionId ? sessionId : null, lists.refresh);
-  const { box, content } = useFollowBottom();
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
 
@@ -110,14 +108,12 @@ export function PiPhone({
             </span>
           ) : null}
         </div>
-        <div ref={box} style={{ flex: 1, minHeight: 0, overflow: "auto", borderTop: "var(--border)", padding: "0 var(--gutter-phone) var(--sp-8)" }}>
-          <div ref={content}>
+        <PiScroll key={sessionId ?? "new"} style={{ borderTop: "var(--border)", padding: "0 var(--gutter-phone) var(--sp-8)" }}>
             {sessionId && view.status === "error" ? <Note>I couldn't read it — {view.message}.</Note> : null}
             {!sessionId ? <Note>Nothing said yet. Whatever you send starts a new pi session in {project.name}.</Note> : null}
             {sessionId ? <PiTranscript view={view} touch /> : null}
             {startError ? <Note>pi did not start — {startError}</Note> : null}
-          </div>
-        </div>
+        </PiScroll>
         <div style={{ padding: "var(--sp-5) var(--gutter-phone) var(--sp-6)", borderTop: "var(--border)", background: "var(--surface-panel)", flexShrink: 0 }}>
           <Composer
             size="touch"
@@ -125,6 +121,7 @@ export function PiPhone({
             busy={starting || state === "running"}
             waiting={state === "waiting"}
             placeholder="Tell pi what to do"
+            label="Message pi"
             style={{ borderTop: "none", padding: 0 }}
           />
         </div>

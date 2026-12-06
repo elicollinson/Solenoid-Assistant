@@ -57,6 +57,7 @@ export function Composer({
   busy = false,
   waiting = false,
   placeholder = "Ask Solenoid",
+  label = "Message Solenoid",
   size = "md",
   voiceActive = false,
   onToggleVoice,
@@ -71,6 +72,8 @@ export function Composer({
   /** A turn is stopped on an approval. Nothing may be said until it is settled. */
   waiting?: boolean;
   placeholder?: string;
+  /** What a screen reader calls the field. */
+  label?: string;
   /** "touch" gives the phone its 44px targets and 16px text — anything smaller
    *  and iOS zooms the whole page on focus. */
   size?: "md" | "touch";
@@ -280,7 +283,7 @@ export function Composer({
       ) : null}
 
       <label htmlFor={inputId} className="sr-only">
-        Message Solenoid
+        {label}
       </label>
       <div style={{ display: "flex", alignItems: "flex-end", gap: "var(--sp-3)" }}>
         <textarea

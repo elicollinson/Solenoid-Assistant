@@ -120,6 +120,20 @@ It compiles the daemon to `~/.local/bin/solenoid-pi-host`, creates
 again to update. Restarting ends open pi processes; sessions are files and
 survive, but a running agent is cut short.
 
+### macOS folder permission
+
+Folders under `~/Documents`, `~/Desktop` and `~/Downloads` are protected by
+macOS. The first time the daemon starts pi in one, the system asks "allow
+solenoid-pi-host to access files in your Documents folder?" **on the Mac's own
+screen** and holds the process until someone answers. Remotely that looks like
+a session that will not start; after 30 seconds the daemon gives up and says
+so. Answer the dialog once at the Mac, or add `solenoid-pi-host` under System
+Settings › Privacy & Security › Files and Folders (or Full Disk Access).
+
+The grant is tied to the built binary. The installer therefore leaves the
+binary alone when the source has not changed, but a real update produces a new
+one and macOS asks again.
+
 Then give the server two values:
 
 | | Server on the Mac | Server in the mini-cloud VM |

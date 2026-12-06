@@ -69,6 +69,8 @@ export interface SupervisorOptions {
   maxLive?: number;
   /** How long a process with nothing to do is kept before it is closed. */
   idleMs?: number;
+  /** How long pi has to answer its first command before the start is abandoned. */
+  startMs?: number;
   now?: () => number;
 }
 
@@ -78,11 +80,13 @@ export class PiSupervisor {
   private reaper: Timer | undefined;
   private readonly maxLive: number;
   private readonly idleMs: number;
+  private readonly startMs: number;
   private readonly now: () => number;
 
   constructor(private readonly options: SupervisorOptions) {
     this.maxLive = options.maxLive ?? 4;
     this.idleMs = options.idleMs ?? 10 * 60_000;
+    this.startMs = options.startMs ?? 30_000;
     this.now = options.now ?? Date.now;
     this.reaper = setInterval(() => void this.reap(), 60_000);
     this.reaper.unref?.();
@@ -144,7 +148,7 @@ export class PiSupervisor {
     const process = this.options.spawn({ cwd: project.path, args: [] });
     let sessionId: string;
     try {
-      const state = (await process.request({ type: "get_state" })) as { sessionId?: unknown };
+      const state = (await this.hello(process)) as { sessionId?: unknown };
       if (typeof state?.sessionId !== "string") throw new Error("pi did not report a session id");
       sessionId = state.sessionId;
     } catch (error) {
@@ -220,7 +224,7 @@ export class PiSupervisor {
     this.requireRoom();
     const process = this.options.spawn({ cwd: file.cwd, args: ["--session", file.path] });
     try {
-      await process.request({ type: "get_state" });
+      await this.hello(process);
     } catch (error) {
       const exit = await this.giveUp(process);
       throw new PiError(502, `pi could not open the session: ${exit || (error as Error).message}`);
@@ -456,6 +460,36 @@ export class PiSupervisor {
   private async shut(live: Live): Promise<void> {
     live.closing = true;
     await live.process.close();
+  }
+
+  /**
+   * pi's first answer, or an error if it never comes.
+   *
+   * pi starts in about a second. One that says nothing has not started at
+   * all, and the case that taught this is macOS: a folder under Documents,
+   * Desktop or Downloads is protected, and the first time this daemon runs
+   * anything there the system asks for permission in a dialog on the Mac's own
+   * screen and holds the process until someone answers. From a phone that was
+   * a start that hung for ever with nothing to say why.
+   */
+  private async hello(process: PiProcess): Promise<unknown> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `no answer after ${Math.round(this.startMs / 1000)}s. If this folder is under Documents, Desktop or Downloads, macOS may be waiting for permission on the Mac's screen — allow it there, or grant solenoid-pi-host access in System Settings › Privacy & Security › Files and Folders`,
+            ),
+          ),
+        this.startMs,
+      );
+    });
+    try {
+      return await Promise.race([process.request({ type: "get_state" }), late]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async giveUp(process: PiProcess): Promise<string> {

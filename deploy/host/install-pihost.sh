@@ -38,7 +38,16 @@ mkdir -p "$(dirname "$BIN")" "$(dirname "$TOKEN")" "$STATE" "$HOME/Library/Logs/
 # Bun's linker signature is not accepted on current macOS: the binary is
 # killed on launch with no message. An ad-hoc signature is enough.
 codesign --force --sign - "$BIN.new" 2>/dev/null
-mv "$BIN.new" "$BIN"
+# macOS ties a Files and Folders grant to this exact binary, so an identical
+# rebuild must not replace it: that would bring the permission dialog back for
+# every folder under ~/Documents. Only a build that differs is installed.
+if [ -x "$BIN" ] && [ "$(codesign -dvvv "$BIN.new" 2>&1 | grep '^CDHash=')" = "$(codesign -dvvv "$BIN" 2>&1 | grep '^CDHash=')" ]; then
+  rm "$BIN.new"
+  echo "Binary unchanged; keeping the installed one and its macOS permissions"
+else
+  mv "$BIN.new" "$BIN"
+  echo "Installed a new binary. macOS will ask again, on this Mac's screen, before pi can run under ~/Documents"
+fi
 
 if [ ! -s "$TOKEN" ]; then
   echo "Creating a token at $TOKEN"

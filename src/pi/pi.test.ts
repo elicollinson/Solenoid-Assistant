@@ -254,4 +254,19 @@ describe("supervisor and its HTTP surface", () => {
     expect(events).toContainEqual({ type: "exit", error: "model unreachable" });
     expect(supervisor.isLive("live-1")).toBe(false);
   });
+
+  test("a pi that never answers is given up on, with a reason, and takes no slot", async () => {
+    const silent = fakePi();
+    silent.process.request = () => new Promise(() => {});
+    const impatient = new PiSupervisor({
+      spawn: () => silent.process,
+      sessions: new SessionStore(join(dir, "sessions")),
+      projects: new ProjectStore(join(dir, "projects.json"), [join(dir, "work")]),
+      startMs: 20,
+    });
+    expect(impatient.start(projectId, "go")).rejects.toThrow(/no answer after .* macOS may be waiting for permission/);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(await impatient.summaries()).toSatisfy((all: { state: string }[]) => all.every((one) => one.state === "idle"));
+    await impatient.close();
+  });
 });

@@ -111,6 +111,29 @@ describe("memory reflection as skills", () => {
     expect(await Bun.file(join(root, "memories/preferences.md")).text()).not.toContain("Related overview");
   });
 
+  test("a memory goes to one group a run, so groups do not overlap", async () => {
+    dir = mkdtempSync(join(tmpdir(), "solenoid-reflect-"));
+    root = join(dir, "okf");
+    const store = new OkfStore({ root, actor: "human:test" });
+    for (const name of ["a", "b", "c"]) await store.create({ id: `memories/${name}`, type: "Memory", title: `Dad ${name}`, body: `Dad account ${name}.` });
+    // a is nearest b, b is nearest c, c is nearest b: without the rule, {a,b} and {b,c}.
+    const nearest: Record<string, string> = { "memories/a": "memories/b", "memories/b": "memories/c", "memories/c": "memories/b" };
+    const { hash } = await import("../../writeHistory/history");
+    const neighbors: DreamNeighbors = async (id) => {
+      const other = nearest[id]!;
+      return { status: "ready", candidates: [{ id: other, sourceSha256: hash(await Bun.file(join(root, `${other}.md`)).text()), score: 0.9 }] };
+    };
+    w = await testWorld({ reflection: { root, neighbors } });
+    w.model.scripts.set("memory-reflection", parent);
+    const groups: string[][] = [];
+    w.model.scripts.set("reflect-memories", ({ opening }) => {
+      groups.push(given(opening).sources.map((source) => source.id));
+      return call("submit_result", { outcome: "kept_separate", reason: "Only counting." });
+    });
+    await run();
+    expect(groups).toEqual([["memories/a", "memories/b"]]);
+  });
+
   test("an uncertain identity cannot be saved", async () => {
     await world();
     let refusal = "";

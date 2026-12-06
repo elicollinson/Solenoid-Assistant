@@ -145,6 +145,14 @@ const textOf = (value: unknown): string | null => (typeof value === "string" && 
  * not traced or logged, and this is the owner reading their own run record,
  * which already carries the parent's result.
  */
+/** The run page is re-read every two seconds while a run goes, for every run kept: a long answer is cut. */
+const MAX_SUBAGENT_OUTPUT_CHARS = 4000;
+function shown(output: unknown): unknown {
+  if (output === undefined || output === null) return null;
+  const text = typeof output === "string" ? output : JSON.stringify(output, null, 2);
+  return text.length <= MAX_SUBAGENT_OUTPUT_CHARS ? output : `${text.slice(0, MAX_SUBAGENT_OUTPUT_CHARS)}\n… (cut; ${text.length} characters in all)`;
+}
+
 export function runSubagents(children: readonly HeadlessRun[]): WorkflowSubagentResult[] {
   return children.map((child) => {
     const answer = child.output && typeof child.output === "object" && !Array.isArray(child.output)
@@ -161,7 +169,7 @@ export function runSubagents(children: readonly HeadlessRun[]): WorkflowSubagent
       outcome: textOf(answer?.outcome),
       reason: textOf(answer?.reason),
       error: asideOf(child),
-      output: child.output ?? null,
+      output: shown(child.output),
       private: Boolean(child.private),
     };
   });

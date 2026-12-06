@@ -137,6 +137,19 @@ describe("the run view's payload", () => {
     expect(subagents.every((run) => run.private === false)).toBe(true);
   });
 
+  test("a very long answer is cut for the page, and still says how it ended", async () => {
+    await world();
+    w.addScreenshot("shot-1", 1);
+    await post("/api/workflows/screenshot-ingestion/run", { args: WINDOW });
+    await w.runtime.queue.idle();
+    w.db.update(s.agentRuns).set({ output: { outcome: "saved", notes: "n".repeat(9000) } }).where(eq(s.agentRuns.role, "child")).run();
+    const [run] = (await detail()).executions[0]!.detail!.subagents;
+    expect(run!.outcome).toBe("saved");
+    expect(typeof run!.output).toBe("string");
+    expect((run!.output as string).length).toBeLessThan(4100);
+    expect(run!.output as string).toContain("characters in all");
+  });
+
   test("a failed subagent carries its error, and a private one still carries its answer", async () => {
     await world();
     w.addScreenshot("shot-1", 2);

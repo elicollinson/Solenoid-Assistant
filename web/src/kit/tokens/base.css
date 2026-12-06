@@ -29,6 +29,14 @@ button { font: inherit; -webkit-appearance: none; appearance: none; }
    stops short; either reads as a fault when it is not the app's colour. */
 html:has([data-frame="phone"]) body { background: var(--surface-app); }
 
+/* iOS zooms the page in when a focused field's text is under 16px and does not
+   zoom back out when the keyboard closes, which leaves the app wider than the
+   screen and sliding sideways. The design's phone fields are 14 and 15px, so
+   on the phone they are drawn at 16. Inline `font` shorthands set the size,
+   hence !important. Capping zoom in the viewport tag would also stop it, and
+   would take pinch-zoom away from anyone who needs it. */
+[data-frame="phone"] :is(input, textarea, select) { font-size: 16px !important; }
+
 /* Phone frames scroll, but a device does not show a scrollbar. */
 [data-frame="phone"], [data-frame="phone"] * { scrollbar-width: none; }
 [data-frame="phone"]::-webkit-scrollbar, [data-frame="phone"] *::-webkit-scrollbar { width: 0; height: 0; }

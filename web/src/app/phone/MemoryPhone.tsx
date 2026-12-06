@@ -55,6 +55,11 @@ export function MemoryPhone({
   onOpen: (id: string | null) => void;
 }) {
   const [group, setGroup] = useState<string | null>(null);
+  // Eight groups wrap to five rows of chips, which with the title is the whole
+  // first screen and leaves no list. So they are folded behind one chip that
+  // names the group in force, and picking one folds them away again.
+  const [choosing, setChoosing] = useState(false);
+  const current = knowledge.filters.find((filter) => filter.group === group)?.label ?? "All";
 
   const shown = group ? knowledge.rows.filter((row) => row.group === group) : knowledge.rows;
   const open = openId ? knowledge.rows.find((row) => row.id === openId) : undefined;
@@ -64,19 +69,26 @@ export function MemoryPhone({
       <PhoneTitle title="Things I know" lede={knowledge.lede} />
 
       <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--sp-2)", padding: "0 var(--gutter-phone) var(--sp-6)", flexShrink: 0 }}>
-        {knowledge.filters.map((filter) => (
-          <Chip
-            key={filter.label}
-            selected={group === filter.group}
-            onClick={() => {
-              setGroup(filter.group);
-              onOpen(null);
-            }}
-            style={{ flexShrink: 0, minHeight: 34 }}
-          >
-            {filter.label}
-          </Chip>
-        ))}
+        <Chip selected={group !== null && !choosing} onClick={() => setChoosing(!choosing)} style={{ flexShrink: 0, minHeight: 34 }}>
+          Filter · {current} {choosing ? "−" : "+"}
+        </Chip>
+        {choosing ? <div style={{ flexBasis: "100%", height: 0 }} /> : null}
+        {choosing
+          ? knowledge.filters.map((filter) => (
+              <Chip
+                key={filter.label}
+                selected={group === filter.group}
+                onClick={() => {
+                  setGroup(filter.group);
+                  setChoosing(false);
+                  onOpen(null);
+                }}
+                style={{ flexShrink: 0, minHeight: 34 }}
+              >
+                {filter.label}
+              </Chip>
+            ))
+          : null}
       </div>
 
       <PhoneBody style={{ borderTop: "var(--border)", background: "var(--surface-panel)" }}>

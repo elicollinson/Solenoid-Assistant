@@ -12,6 +12,8 @@ import { requestSkillRun } from "../../../src/workflows/v2/runs";
 import { NOW, call, childScript, parentScript, say, testWorld, type TestWorld } from "../../../src/workflows/v2/testing";
 import { TracePane, WorkflowDetail, runGoing, type WorkflowEdits, type WorkflowTrigger } from "./WorkflowDetail";
 import { WorkflowSkillTree } from "./WorkflowSkillTree";
+import { SubagentResults } from "./WorkflowSubagents";
+import type { WorkflowSubagentResult } from "./api";
 
 let w: TestWorld;
 afterEach(async () => {
@@ -119,5 +121,95 @@ describe("the trace of a skill-run workflow", () => {
     // The reference, never the content: kind, id and hash in mono.
     expect(html).toMatch(/photo · shot-1 · sha256 [a-f0-9]{12}/);
     expect(html).toContain("given to ingest-screenshot");
+  });
+});
+
+describe("what each subagent came back with", () => {
+  const result = (over: Partial<WorkflowSubagentResult>): WorkflowSubagentResult => ({
+    id: over.key ?? "run", skill: "ingest-screenshot", state: "done", mark: "ok", key: "shot-1", items: 1, attempts: 1,
+    outcome: "saved", reason: null, error: null, output: { outcome: "saved" }, private: false, ...over,
+  });
+
+  test("a real run: each subagent's key, outcome and reason, on the trace", async () => {
+    await world();
+    w.addScreenshot("shot-1", 2);
+    w.addScreenshot("shot-2", 1);
+    w.model.scripts.set("ingest-screenshot", (turn) =>
+      /uuid: shot-2/.test(turn.opening.content) ? call("submit_result", { outcome: "rejected", reason: "a settings screen" }) : childScript(turn));
+    requestSkillRun(w.db, w.workflow, WINDOW, { now: NOW });
+    await w.runtime.queue.idle();
+
+    const workflow = payload();
+    const html = renderToStaticMarkup(<TracePane workflow={workflow} run={workflow.executions[0]!} />);
+    expect(html).toContain("What each subagent came back with");
+    expect(html).toContain("saved 1 · rejected 1");
+    // The rejected one leads, with its reason in the open.
+    expect(html).toMatch(/shot-2.*rejected.*a settings screen.*shot-1/s);
+    // The saved one answered with more than an outcome, so its answer can be opened.
+    expect(html.match(/Read its answer/g)).toHaveLength(1);
+  });
+
+  test("a failed one shows its error, a kept-separate one its reason, without opening anything", () => {
+    const html = renderToStaticMarkup(
+      <SubagentResults
+        subagents={[
+          result({ key: "shot-1" }),
+          result({ key: "shot-2", outcome: "kept_separate", reason: "not the same film", output: { outcome: "kept_separate", reason: "not the same film" } }),
+          result({ key: "shot-3", state: "dead", mark: "failed", outcome: null, error: "the image could not be read", output: null, attempts: 3 }),
+        ]}
+      />,
+    );
+    expect(html).toMatch(/shot-3.*dead.*3 attempts.*the image could not be read.*shot-2.*kept_separate.*not the same film.*shot-1/s);
+    expect(html).toContain("saved 1 · kept_separate 1 · dead 1");
+    // An answer that is only an outcome and a reason has nothing more to open.
+    expect(html).not.toContain("Read its answer");
+  });
+
+  test("a reducer's answer arrives open and is drawn to be read, not as JSON", () => {
+    const html = renderToStaticMarkup(
+      <SubagentResults
+        subagents={[
+          result({ key: "shot-1" }),
+          result({
+            id: "digest", skill: "digest-conversations", key: "batch-1", items: 2, private: true, outcome: null,
+            output: { summary: "Two invented conversations.", action_items: [{ what: "Reply about the picnic", due_by: "Friday" }], openQuestions: [] },
+          }),
+        ]}
+      />,
+    );
+    expect(html).toContain("digest-conversations");
+    expect(html).toContain("private source · not traced");
+    expect(html).toContain("2 items");
+    expect(html).toContain("Two invented conversations.");
+    expect(html).toContain(">action items<");
+    expect(html).toContain(">due by<");
+    expect(html).toContain("Reply about the picnic");
+    expect(html).toContain(">open questions<");
+    expect(html).not.toContain("&quot;summary&quot;");
+  });
+
+  test("a long list shows the first ten, attention first, and offers the rest", () => {
+    const many = Array.from({ length: 14 }, (_, i) => result({ id: `r${i}`, key: `shot-${i + 1}` }));
+    many[13] = result({ id: "r13", key: "shot-14", outcome: "rejected", reason: "a blank page" });
+    const html = renderToStaticMarkup(<SubagentResults subagents={many} />);
+    expect(html).toContain("Show all 14");
+    expect(html).toContain("a blank page");
+    expect(html).not.toContain(">shot-13<");
+  });
+
+  test("a run with no subagents draws nothing", () => {
+    expect(renderToStaticMarkup(<SubagentResults subagents={[]} />)).toBe("");
+  });
+});
+
+describe("the permission question's buttons", () => {
+  test("wrap rather than run past the card", async () => {
+    await world();
+    w.addScreenshot("shot-1");
+    requestSkillRun(w.db, w.workflow, WINDOW, { now: NOW });
+    revoke();
+    await w.runtime.queue.idle();
+    const html = summary(payload());
+    expect(html).toMatch(/<div style="display:flex;flex-wrap:wrap;[^"]*"><button[^>]*>Allow for this run<\/button>/);
   });
 });

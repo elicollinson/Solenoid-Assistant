@@ -31,6 +31,7 @@ import {
 import { WorkflowPermissions } from "../WorkflowPermissions";
 import { WorkflowRunForm } from "../WorkflowRunForm";
 import { WorkflowSkillTree } from "../WorkflowSkillTree";
+import { SubagentResults } from "../WorkflowSubagents";
 import { PhoneBody, PhoneRestraint, PhoneTitle } from "./chrome";
 
 export type { WorkflowEdits, WorkflowTrigger };
@@ -649,6 +650,7 @@ function Runs({ workflow, run, onSelect }: { workflow: WorkflowDetailPayload; ru
             ) : null}
             {run.detail.calls.length ? <ToolCalls calls={run.detail.calls} /> : null}
             {run.detail.output ? <Output json={run.detail.output} /> : null}
+            <SubagentResults subagents={run.detail.subagents} />
             {run.state === "running" && run.detail.prose.length > 0 ? (
               <p style={{ ...PROSE, color: "var(--text-3)" }}>I&rsquo;ll finish the remaining steps and write the closing summary when this pass ends.</p>
             ) : null}

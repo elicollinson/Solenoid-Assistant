@@ -19,6 +19,7 @@ import {
 import { WorkflowSkillTree } from "./WorkflowSkillTree";
 import { WorkflowRunForm } from "./WorkflowRunForm";
 import { WorkflowPermissions } from "./WorkflowPermissions";
+import { SubagentResults } from "./WorkflowSubagents";
 import { useRunLogs } from "./api";
 import type {
   HomeAction,
@@ -420,14 +421,17 @@ function SummaryPane({
 
         {workflow.gate ? (
           <Panel tone="alert" style={{ maxWidth: 560 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ font: "var(--text-title)", color: "var(--text-1)" }}>{workflow.gate.title}</span>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "var(--sp-4)" }}>
+              <span style={{ font: "var(--text-title)", color: "var(--text-1)", minWidth: 0 }}>{workflow.gate.title}</span>
               {workflow.gate.pendingCount && workflow.gate.pendingCount > 1 ? (
                 <Badge tone="attention">{`${workflow.gate.pendingCount} waiting`}</Badge>
               ) : null}
             </div>
             {workflow.gate.body ? <span style={{ font: "var(--text-body)", color: "var(--text-2)" }}>{workflow.gate.body}</span> : null}
-            <div style={{ display: "flex", gap: "var(--sp-3)", paddingTop: "var(--sp-2)" }}>
+            {/* Three answers do not fit one line in a narrow pane, and a button
+                never breaks its own label, so the row wraps instead of running
+                past the card's edge. */}
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--sp-3)", paddingTop: "var(--sp-2)" }}>
               {workflow.gate.actions.map((action) => (
                 <Button key={action.id} variant={STANCE_TO_VARIANT[action.stance]} onClick={() => onInvoke(action)}>
                   {action.label}
@@ -623,6 +627,7 @@ function ExecutionsPane({
             ) : null}
             {run.detail.calls.length ? <ToolCalls calls={run.detail.calls} style={{ maxWidth: 560 }} /> : null}
             {run.detail.output ? <Output json={run.detail.output} /> : null}
+            <SubagentResults subagents={run.detail.subagents} />
             {run.state === "running" && run.detail.prose.length > 0 ? (
               <p style={{ ...PROSE, color: "var(--text-3)" }}>
                 I'll finish the remaining steps and write the closing summary when this pass ends.
@@ -788,6 +793,7 @@ export function TracePane({ workflow, run }: { workflow: WorkflowDetailPayload; 
       <p style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--text-3)", maxWidth: "var(--measure)" }}>
         Amber steps are held on purpose, not broken. Grey steps are waiting on something above them.
       </p>
+      <SubagentResults subagents={run.detail?.subagents ?? []} />
       <EvidenceSection items={(run.detail?.references ?? []).map(toEvidence)} label="What its subagents were given" />
     </div>
   );

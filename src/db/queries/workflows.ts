@@ -35,7 +35,7 @@ import { isSkillWorkflow } from "../../workflows/v2/link";
 import { capitalise, clock, duration, logStamp, minutesAgo, shortDay, spell, stamp, stampLong } from "./_format";
 import { narrativeBySubject, narrativeFor } from "./_narrative";
 import { surfaceNote } from "./_surface";
-import { agentRunsOf, runReferences, runTrace, skillTreeOf, subagentCounts } from "./workflowRuns";
+import { agentRunsOf, runReferences, runSubagents, runTrace, skillTreeOf, subagentCounts } from "./workflowRuns";
 
 export type * from "../../shared/workflows";
 
@@ -492,6 +492,7 @@ function detailFor(db: Db, run: Run): WorkflowRunDetail | null {
       logs,
       transcript,
       references: runReferences(agents.children),
+      subagents: runSubagents(agents.children),
     };
   }
 
@@ -538,6 +539,7 @@ function detailFor(db: Db, run: Run): WorkflowRunDetail | null {
     logs,
     transcript,
     references: [],
+    subagents: [],
   };
 }
 

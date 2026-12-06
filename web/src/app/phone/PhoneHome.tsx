@@ -11,7 +11,7 @@ import { CollectionsView } from "../CollectionsView";
 // the state could live in one place — would put seven requests on the wire to
 // draw one screen, on the frame least able to afford them.
 import { useEffect, useReducer, useRef, useState } from "react";
-import { useInstalled, usePhonePage, usePrefersDusk } from "../frame";
+import { usePhonePage, usePrefersDusk } from "../frame";
 import {
   answerDeferredWrite as writeDeferred,
   approveWorkflow,
@@ -198,7 +198,7 @@ export function PhoneHome() {
     setTab("Chat");
   };
 
-  usePhonePage(dusk, useInstalled());
+  usePhonePage(dusk);
 
   return (
     <div data-theme={dusk ? "dusk" : undefined} style={{ display: "contents" }}>

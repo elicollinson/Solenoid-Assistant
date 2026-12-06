@@ -37,14 +37,13 @@
   --sheet-h-tall: 700px;    /* lists of sources, and the artifacts themselves */
 }
 
-/* Installed, the frame is the window and the OS furniture is inside it rather
-   than above it: the status bar and the notch sit over the header, the home
-   indicator over the tab bar. The insets only report a real number when the
-   document asks for viewport-fit=cover, which web/index.html does.
+/* Installed, the frame is the window. On an iPhone the status bar is the
+   system's own, above the page, so the top inset reads 0 there; it is still
+   honoured for any window that does draw under its furniture. The home
+   indicator sits over the bottom edge. The insets only report a real number
+   when the document asks for viewport-fit=cover, which web/index.html does.
 
-   --safe-bottom keeps its 26px floor rather than becoming the inset. On a
-   device without a home indicator the inset is 0, and a tab bar sitting flush
-   on the bottom edge is the design's mistake, not the platform's. */
+   --safe-bottom keeps its 26px floor rather than becoming the inset. */
 @media (display-mode: standalone), (display-mode: fullscreen) {
   :root {
     --safe-top: env(safe-area-inset-top, 0px);

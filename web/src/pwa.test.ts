@@ -87,10 +87,11 @@ describe("the document", () => {
     expect(await Bun.file(join(publicDir, match?.[1] ?? "")).exists()).toBe(true);
   });
 
-  test("asks iOS for a window and for the status bar to be its own", () => {
+  test("asks iOS for a window, with the system's status bar above the page rather than over it", () => {
     expect(html).toContain('name="apple-mobile-web-app-capable" content="yes"');
     expect(html).toContain('name="mobile-web-app-capable" content="yes"');
-    expect(html).toContain('name="apple-mobile-web-app-status-bar-style"');
+    // Over the page, iOS 26.1 lays a blur on the app's top edge that it cannot turn off.
+    expect(html).toContain('name="apple-mobile-web-app-status-bar-style" content="default"');
   });
 
   test("asks for the insets, without which the tab bar sits under the home indicator", () => {

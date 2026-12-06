@@ -9,6 +9,7 @@
 // standing instruction) and the lifetime tallies, which count runs the database
 // keeps no rows for. Those are read as written.
 import { screeningOfRun } from "./screening";
+import { pendingOneOffRuns } from "../mutations/workflows";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "../index";
 import * as s from "../schema";
@@ -221,6 +222,12 @@ function tally(rows: readonly WorkflowRow[]): string {
   return `${capitalise(clauses.join("; "))}.`;
 }
 
+/** The id behind a slug, or null when there is no such workflow. */
+export function loadWorkflowId(db: Db, slug: string): string | null {
+  const [workflow] = db.select({ id: s.workflows.id }).from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
+  return workflow?.id ?? null;
+}
+
 export function loadWorkflow(
   db: Db,
   slug: string,
@@ -353,6 +360,8 @@ export function loadWorkflow(
     subagents: agents ? subagentCounts(agents.children) : null,
     stopped: agents?.parent.state === "stopped" ? (agents.parent.error ?? "it stopped") : null,
     screening: screeningOf(db, runs[0]?.id),
+    // What each will run with stays on the server: the screen only needs when.
+    oneOffRuns: pendingOneOffRuns(db, workflow.id).map((run) => ({ id: run.id, runAt: run.runAt.toISOString() })),
   };
 }
 

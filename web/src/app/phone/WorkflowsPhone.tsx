@@ -23,13 +23,16 @@ import {
   TracePane,
   Transcript,
   WITHOUT_WRITEUP,
+  laterForm,
   ranAs,
   runGoing,
+  type Asking,
   type WorkflowEdits,
   type WorkflowTrigger,
 } from "../WorkflowDetail";
 import { WorkflowPermissions } from "../WorkflowPermissions";
 import { WorkflowRunForm } from "../WorkflowRunForm";
+import { OneOffRuns, type WorkflowLater } from "../WorkflowRunLater";
 import { WorkflowSkillTree } from "../WorkflowSkillTree";
 import { SubagentResults } from "../WorkflowSubagents";
 import { PhoneBody, PhoneRestraint, PhoneTitle } from "./chrome";
@@ -103,6 +106,7 @@ export function WorkflowsPhone({
   onTogglePause,
   onInvoke,
   trigger,
+  later,
   edits,
   nonce = 0,
 }: {
@@ -123,6 +127,8 @@ export function WorkflowsPhone({
   onInvoke: (action: HomeAction) => void;
   /** Starting a run: the same three states the desktop's detail carries. */
   trigger: WorkflowTrigger;
+  /** Running it once at a later time. Absent where that cannot be asked for. */
+  later?: WorkflowLater;
   /** Stopping a run, rewriting the rule, setting a permission — the desktop's
    *  three edits, with the same one `busy` and the same refusal line. */
   edits: WorkflowEdits;
@@ -192,6 +198,7 @@ export function WorkflowsPhone({
           resolved={resolved}
           busy={busy}
           trigger={trigger}
+          later={later}
           edits={edits}
           nonce={nonce}
           onClose={() => onOpen(null)}
@@ -286,6 +293,7 @@ function Detail({
   resolved,
   busy,
   trigger,
+  later,
   edits,
   nonce,
   onClose,
@@ -300,6 +308,7 @@ function Detail({
   resolved: ReadonlySet<string>;
   busy: boolean;
   trigger: WorkflowTrigger;
+  later?: WorkflowLater;
   edits: WorkflowEdits;
   nonce: number;
   onClose: () => void;
@@ -312,7 +321,7 @@ function Detail({
   // mark idle, but the execution it started before the hold is still moving
   // — and Kill run is the only way to stop THAT, so it goes by this.
   const going = loaded ? runGoing(loaded) : row.state === "running";
-  const [asking, setAsking] = useState(false);
+  const [asking, setAsking] = useState<Asking>(false);
   const [selected, setSelected] = useState("");
   const run = loaded?.executions.find((e) => e.id === selected) ?? loaded?.executions[0];
   const held = busy || edits.busy;
@@ -321,17 +330,25 @@ function Detail({
      nothing to ask about, so the button starts it; one that does opens the
      form here in the sheet. Once the run is on the record the form has
      nothing left to ask, so it closes itself. */
-  if (asking && trigger.started && !trigger.pending && !trigger.error) setAsking(false);
+  if (asking === "now" && trigger.started && !trigger.pending && !trigger.error) setAsking(false);
   const canRun = Boolean(loaded?.runnable) && !paused && !going && !trigger.pending;
   const press = () => {
     if (!loaded) return;
     trigger.onClear();
     if (loaded.inputs.length === 0) {
+      setAsking(false);
       trigger.onRun({});
       return;
     }
     onTab("Summary");
-    setAsking(true);
+    setAsking("now");
+  };
+  // Always the form: a run later has at least its time to ask for.
+  const pressLater = () => {
+    trigger.onClear();
+    later?.onClear();
+    onTab("Summary");
+    setAsking("later");
   };
 
   return (
@@ -395,12 +412,15 @@ function Detail({
           resolved={resolved}
           held={held}
           trigger={trigger}
+          later={later}
           edits={edits}
           asking={asking}
           canRun={canRun}
           onPress={press}
+          onPressLater={pressLater}
           onCloseForm={() => {
             trigger.onClear();
+            later?.onClear();
             setAsking(false);
           }}
           onTogglePause={onTogglePause}
@@ -429,10 +449,12 @@ function Summary({
   resolved,
   held,
   trigger,
+  later,
   edits,
   asking,
   canRun,
   onPress,
+  onPressLater,
   onCloseForm,
   onTogglePause,
   onInvoke,
@@ -445,10 +467,12 @@ function Summary({
   resolved: ReadonlySet<string>;
   held: boolean;
   trigger: WorkflowTrigger;
+  later?: WorkflowLater;
   edits: WorkflowEdits;
-  asking: boolean;
+  asking: Asking;
   canRun: boolean;
   onPress: () => void;
+  onPressLater: () => void;
   onCloseForm: () => void;
   onTogglePause: () => void;
   onInvoke: (action: HomeAction) => void;
@@ -497,12 +521,17 @@ function Summary({
           error={trigger.error}
           onRun={(args) => trigger.onRun(args)}
           onCancel={onCloseForm}
+          later={laterForm(asking, later, onCloseForm)}
         />
       ) : trigger.error ? (
         <div style={ALERT}>
           <span style={{ font: "var(--text-title)", color: "var(--text-1)" }}>I couldn&rsquo;t start it.</span>
           <span style={PROSE}>{trigger.error}</span>
         </div>
+      ) : null}
+
+      {loaded ? (
+        <OneOffRuns touch runs={loaded.oneOffRuns} later={later} error={asking === "later" ? null : (later?.error ?? null)} />
       ) : null}
 
       {loaded?.gate && !paused && !resolved.has(loaded.gate.id) ? (
@@ -570,6 +599,13 @@ function Summary({
         <Button variant="affirm" size="touch" disabled={!canRun} onClick={onPress}>
           {trigger.pending ? "Starting…" : going ? "Running" : "Run it now"}
         </Button>
+        {/* Offered while paused or running too: the run waits for its time,
+            and then for the workflow to be free. */}
+        {loaded?.runnable && later ? (
+          <Button size="touch" disabled={later.pending} onClick={onPressLater}>
+            Run later
+          </Button>
+        ) : null}
         {/* Stopping is the desktop's Kill run: the run is written down as
             stopped now, and whatever the work returns afterwards is dropped.
             Offered by the run, not the mark: a schedule held off does not stop

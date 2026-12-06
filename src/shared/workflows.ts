@@ -314,6 +314,15 @@ export interface WorkflowDetailPayload {
   stopped: string | null;
   /** Set when screening withheld or stopped something in the latest run: which run, and how many times. */
   screening: { runId: string; count: number } | null;
+  /** Runs asked for once at a later time and still waiting for it, soonest first. `runAt` is an ISO time. */
+  oneOffRuns: Array<{ id: string; runAt: string }>;
+}
+
+/** What POST /api/workflows/:slug/run-at answers with: the one-off run now waiting for its time. */
+export interface WorkflowRunLaterAccepted {
+  id: string;
+  /** ISO time. */
+  runAt: string;
 }
 
 /** What POST /api/workflows/:slug/run answers with. The run is under way by

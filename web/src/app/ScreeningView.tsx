@@ -1,17 +1,19 @@
-import { useState, type CSSProperties } from "react";
-import { Button, MonoLabel } from "../kit";
-import { useScreening, useScreeningEvent } from "./api";
+import { useEffect, useState, type CSSProperties } from "react";
+import { Badge, Button, MonoLabel } from "../kit";
+import { actOnScreening, useScreening, useScreeningEvent } from "./api";
 import {
   SCREENING_OUTCOMES,
   SCREENING_OUTCOME_LABELS,
+  type ScreeningDetail,
   type ScreeningEvent,
   type ScreeningOutcomeName,
 } from "../../../src/shared/screening";
 
 /* What prompt-injection screening withheld, stopped a run on, or could not
-   judge. Read-only: the page exists so a person can look at what the screener
-   caught and decide whether it was right. The text shown here was kept from a
-   model and is drawn as plain text, never as markup or links. */
+   judge. The page exists so a person can look at what the screener caught and
+   decide whether it was right, and then say so: release a text they have read,
+   take that back, or move a stuck log scan on. The text shown here was kept
+   from a model and is drawn as plain text, never as markup or links. */
 
 const PAGE = 30;
 
@@ -90,6 +92,7 @@ export function ScreeningView({ run, onAll }: { run: string | null; onAll: () =>
           </h1>
           <p style={{ margin: 0, font: "var(--text-body)", color: "var(--text-3)", maxWidth: "var(--measure)", textWrap: "pretty" }}>
             What prompt-injection screening kept from a model, stopped a run on, or could not judge. Nothing here was shown to an agent.
+            Open an event to read the text, and release it if it is safe.
           </p>
         </div>
         <Button size="sm" variant="quiet" onClick={() => setNonce((n) => n + 1)}>Refresh</Button>
@@ -142,7 +145,13 @@ export function ScreeningView({ run, onAll }: { run: string | null; onAll: () =>
               </p>
             ) : null}
             {result.data.events.map((event) => (
-              <ScreeningRow key={event.id} event={event} open={open === event.id} onOpen={() => setOpen(open === event.id ? null : event.id)} />
+              <ScreeningRow
+                key={event.id}
+                event={event}
+                open={open === event.id}
+                onOpen={() => setOpen(open === event.id ? null : event.id)}
+                onChanged={() => setNonce((n) => n + 1)}
+              />
             ))}
             <div style={{ display: "flex", gap: "var(--sp-3)" }}>
               <Button size="sm" disabled={offset === 0} onClick={() => { setOffset(Math.max(0, offset - PAGE)); setOpen(null); }}>Newer</Button>
@@ -155,12 +164,27 @@ export function ScreeningView({ run, onAll }: { run: string | null; onAll: () =>
   );
 }
 
-export function ScreeningRow({ event, open, onOpen }: { event: ScreeningEvent; open: boolean; onOpen: () => void }) {
+export function ScreeningRow({
+  event,
+  open,
+  onOpen,
+  onChanged,
+}: {
+  event: ScreeningEvent;
+  open: boolean;
+  onOpen: () => void;
+  /** Something was released, taken back or skipped: the list should be read again. */
+  onChanged?: () => void;
+}) {
   return (
     <article style={{ borderTop: "var(--border)", paddingTop: "var(--sp-5)", display: "flex", flexDirection: "column", gap: "var(--sp-3)", overflowWrap: "anywhere" }}>
-      <MonoLabel>
-        {SCREENING_OUTCOME_LABELS[event.outcome]} · {when(event.at)} · {whereOf(event)}
-      </MonoLabel>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--sp-3)" }}>
+        <MonoLabel>
+          {SCREENING_OUTCOME_LABELS[event.outcome]} · {when(event.at)} · {whereOf(event)}
+        </MonoLabel>
+        {event.textReleased ? <Badge>released</Badge> : null}
+        {event.resolution === "skipped" ? <Badge>skipped</Badge> : null}
+      </div>
       <h2 style={{ margin: 0, font: "var(--text-body)", color: "var(--text-1)" }}>
         {event.tool ? `Output of ${event.tool}` : event.boundary ? `Text at the ${event.boundary.replace(/_/g, " ")} boundary` : "Screened text"}
       </h2>
@@ -175,12 +199,12 @@ export function ScreeningRow({ event, open, onOpen }: { event: ScreeningEvent; o
           {open ? "Hide what was screened" : `Show what was screened · ${event.contentChars.toLocaleString()} characters`}
         </Button>
       </div>
-      {open ? <ScreenedText event={event} /> : null}
+      {open ? <ScreenedText event={event} onChanged={onChanged} /> : null}
     </article>
   );
 }
 
-function ScreenedText({ event }: { event: ScreeningEvent }) {
+function ScreenedText({ event, onChanged }: { event: ScreeningEvent; onChanged?: () => void }) {
   const detail = useScreeningEvent(event.id);
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-3)" }}>
@@ -201,8 +225,137 @@ function ScreenedText({ event }: { event: ScreeningEvent }) {
               Only the first {detail.data.content.length.toLocaleString()} of {event.contentChars.toLocaleString()} characters were kept.
             </p>
           ) : null}
+          {/* Under the text, so the buttons come after what they are about. */}
+          <ScreeningActions event={event} onActed={onChanged} />
         </>
       ) : null}
+    </div>
+  );
+}
+
+type ScreeningAction = "release" | "unrelease" | "skip";
+
+const NOTE: CSSProperties = { margin: 0, font: "var(--text-body-sm)", color: "var(--text-3)", maxWidth: "var(--measure)", textWrap: "pretty" };
+const ACTION: CSSProperties = { display: "flex", flexDirection: "column", gap: "var(--sp-2)" };
+const BUTTONS: CSSProperties = { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--sp-3)" };
+
+/**
+ * What a person can do about one event, each said in a line before it is done.
+ *
+ * Release and skip both take a second press: one lets a text through from then
+ * on, the other leaves logs unread, and neither should follow from a slip. The
+ * second press is drawn here in place of the first, never in a browser dialog.
+ * What the server answers replaces the event on screen, and its refusals are
+ * shown as it wrote them.
+ */
+export function ScreeningActions({
+  event,
+  act = actOnScreening,
+  onActed,
+}: {
+  event: ScreeningEvent;
+  act?: (id: string, action: ScreeningAction) => Promise<ScreeningDetail>;
+  /** Called once the server has answered, so the list can be read again. */
+  onActed?: () => void;
+}) {
+  // The server's answer to the last action here, shown until the list is
+  // read again. After that the row's own event is the newer of the two: it
+  // also carries a release made or undone on another row holding this text.
+  const [answered, setAnswered] = useState<ScreeningEvent | null>(null);
+  useEffect(() => setAnswered(null), [event]);
+  const [confirming, setConfirming] = useState<"release" | "skip" | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [refused, setRefused] = useState<string | null>(null);
+  const now = answered ?? event;
+
+  const send = (action: ScreeningAction) => {
+    setBusy(true);
+    setRefused(null);
+    act(event.id, action)
+      .then((updated) => {
+        setAnswered(updated);
+        onActed?.();
+      })
+      .catch((error: unknown) => setRefused(error instanceof Error ? error.message : String(error)))
+      .finally(() => {
+        setBusy(false);
+        setConfirming(null);
+      });
+  };
+
+  const releasable = !now.textReleased && now.outcome !== "observed";
+  const skippable = now.workflow === "log-monitoring" && (now.outcome === "blocked" || now.outcome === "error") && now.resolution !== "skipped";
+  if (!releasable && !skippable && !now.textReleased && !now.resolutionNote && !refused) return null;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-5)", paddingTop: "var(--sp-2)" }}>
+      {now.textReleased ? (
+        <div style={ACTION}>
+          <div style={BUTTONS}>
+            <span style={{ font: "var(--text-body)", color: "var(--text-1)" }}>
+              {now.resolution === "released" && now.resolvedAt ? `Released ${when(now.resolvedAt)}` : "Released"}
+            </span>
+            <Button size="sm" variant="quiet" disabled={busy} onClick={() => send("unrelease")}>
+              Undo release
+            </Button>
+          </div>
+          <p style={NOTE}>
+            This exact text is let through without being screened.
+            {now.resolution === "released" ? "" : " It was released from another event that holds the same text."}
+          </p>
+        </div>
+      ) : null}
+
+      {releasable ? (
+        <div style={ACTION}>
+          {confirming === "release" ? (
+            <div style={BUTTONS}>
+              <Button size="sm" variant="danger" disabled={busy} onClick={() => send("release")}>
+                {busy ? "Releasing…" : "Yes, release it"}
+              </Button>
+              <Button size="sm" variant="bare" disabled={busy} onClick={() => setConfirming(null)}>
+                Cancel
+              </Button>
+            </div>
+          ) : (
+            <div style={BUTTONS}>
+              <Button size="sm" disabled={busy} onClick={() => { setRefused(null); setConfirming("release"); }}>
+                Release this text
+              </Button>
+            </div>
+          )}
+          <p style={NOTE}>
+            Only if you have read it and it is safe. This exact text will be let through from now on, in any run, without being screened again.
+          </p>
+        </div>
+      ) : null}
+
+      {skippable ? (
+        <div style={ACTION}>
+          {confirming === "skip" ? (
+            <div style={BUTTONS}>
+              <Button size="sm" variant="danger" disabled={busy} onClick={() => send("skip")}>
+                {busy ? "Skipping…" : "Yes, skip it"}
+              </Button>
+              <Button size="sm" variant="bare" disabled={busy} onClick={() => setConfirming(null)}>
+                Cancel
+              </Button>
+            </div>
+          ) : (
+            <div style={BUTTONS}>
+              <Button size="sm" disabled={busy} onClick={() => { setRefused(null); setConfirming("skip"); }}>
+                Skip this scan window
+              </Button>
+            </div>
+          )}
+          <p style={NOTE}>
+            Moves the log scan past the window it is stuck on. The logs in that window will not be reviewed.
+          </p>
+        </div>
+      ) : null}
+
+      {now.resolutionNote ? <p style={{ ...NOTE, color: "var(--text-2)" }}>{now.resolutionNote}</p> : null}
+      {refused ? <p role="alert" style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--danger-text)", maxWidth: "var(--measure)" }}>{refused}</p> : null}
     </div>
   );
 }

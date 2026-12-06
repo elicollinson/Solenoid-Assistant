@@ -2,7 +2,10 @@
 // added here and never asked of the browser, the daemon's answer comes back as
 // it was given, and a deployment without a pi host says so instead of failing.
 import { describe, expect, test } from "bun:test";
+import { Elysia } from "elysia";
+import { tmpdir } from "node:os";
 import { createPiRoutes } from "./pi";
+import { createWebRoutes } from "./web";
 
 const CONFIG = { url: "http://pi-host:8505", token: "t".repeat(40) };
 
@@ -59,5 +62,33 @@ describe("/api/pi", () => {
     expect(((await read.json()) as { error: string }).error).toContain("not answering");
     const status = await routes.handle(new Request("http://localhost/api/pi/status"));
     expect(await status.json()).toMatchObject({ configured: true, reachable: false });
+  });
+
+  // In production the built web app is mounted last with a `GET /*`. That
+  // route once answered every pi read with "No route", because the
+  // pass-through was an any-method route and those are matched second.
+  test("reads reach the daemon with the web app mounted behind them", async () => {
+    const seen: string[] = [];
+    const app = new Elysia()
+      .use(
+        createPiRoutes(
+          () => CONFIG,
+          async (url, init) => {
+            seen.push(`${init?.method ?? "GET"} ${url}`);
+            return Response.json({ projects: [] });
+          },
+        ),
+      )
+      .use(createWebRoutes(tmpdir()));
+    for (const [method, path] of [["GET", "/api/pi/projects"], ["GET", "/api/pi/sessions/s1/stream"], ["POST", "/api/pi/sessions/s1/abort"], ["DELETE", "/api/pi/projects/p1"]] as const) {
+      const response = await app.handle(new Request(`http://localhost${path}`, { method }));
+      expect(response.status).toBe(200);
+    }
+    expect(seen).toEqual([
+      "GET http://pi-host:8505/projects",
+      "GET http://pi-host:8505/sessions/s1/stream",
+      "POST http://pi-host:8505/sessions/s1/abort",
+      "DELETE http://pi-host:8505/projects/p1",
+    ]);
   });
 });

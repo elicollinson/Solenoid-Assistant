@@ -20,52 +20,58 @@ export function createPiRoutes(
   resolveConfig: () => PiHostConfig | null = piHostConfig,
   fetcher: Fetcher = fetch,
 ) {
-  return new Elysia({ name: "routes.pi" })
-    .get("/api/pi/status", () => piStatus(resolveConfig(), fetcher), {
-      detail: { summary: "Whether this server has a pi host daemon, and whether it answers" },
-    })
-    .all(
-      "/api/pi/*",
-      async ({ request, params, set }) => {
-        const url = new URL(request.url);
-        const hasBody = request.method !== "GET" && request.method !== "HEAD";
-        try {
-          const upstream = await piHostFetch(
-            `/${params["*"]}${url.search}`,
-            {
-              method: request.method,
-              // Aborting with the browser is what ends a live stream upstream
-              // when its tab closes, instead of leaving a subscriber behind.
-              signal: request.signal,
-              ...(hasBody
-                ? {
-                    body: await request.arrayBuffer(),
-                    headers: { "content-type": request.headers.get("content-type") ?? "application/json" },
-                  }
-                : {}),
-            },
-            resolveConfig(),
-            fetcher,
-          );
-          const headers = new Headers();
-          for (const name of PASSED_HEADERS) {
-            const value = upstream.headers.get(name);
-            if (value) headers.set(name, value);
-          }
-          return new Response(upstream.body, { status: upstream.status, headers });
-        } catch (error) {
-          if (error instanceof PiHostUnavailable) {
-            set.status = error.status;
-            return { error: error.message };
-          }
-          throw error;
-        }
-      },
-      {
-        // The body is forwarded as it came; parsing it here would only be to
-        // serialise it again.
-        parse: "none",
-        detail: { summary: "Pass-through to the pi host daemon: projects, sessions, messages, live stream" },
-      },
-    );
+  const app = new Elysia({ name: "routes.pi" }).get("/api/pi/status", () => piStatus(resolveConfig(), fetcher), {
+    detail: { summary: "Whether this server has a pi host daemon, and whether it answers" },
+  });
+
+  const pass = async ({ request, params, set }: { request: Request; params: Record<string, string>; set: { status?: number | string } }) => {
+    const url = new URL(request.url);
+    const hasBody = request.method !== "GET" && request.method !== "HEAD";
+    try {
+      const upstream = await piHostFetch(
+        `/${params["*"]}${url.search}`,
+        {
+          method: request.method,
+          // Aborting with the browser is what ends a live stream upstream
+          // when its tab closes, instead of leaving a subscriber behind.
+          signal: request.signal,
+          ...(hasBody
+            ? {
+                body: await request.arrayBuffer(),
+                headers: { "content-type": request.headers.get("content-type") ?? "application/json" },
+              }
+            : {}),
+        },
+        resolveConfig(),
+        fetcher,
+      );
+      const headers = new Headers();
+      for (const name of PASSED_HEADERS) {
+        const value = upstream.headers.get(name);
+        if (value) headers.set(name, value);
+      }
+      return new Response(upstream.body, { status: upstream.status, headers });
+    } catch (error) {
+      if (error instanceof PiHostUnavailable) {
+        set.status = error.status;
+        return { error: error.message };
+      }
+      throw error;
+    }
+  };
+
+  // One route per method, not `.all`. A method-specific route is matched
+  // before an any-method one whatever their paths, so with the built web app
+  // mounted its `GET /*` answered every read here with "No route" — the page
+  // could ask whether pi was set up and nothing else. These are the methods
+  // the daemon has (src/pi/hostApp.ts).
+  for (const method of ["GET", "POST", "DELETE"] as const) {
+    app.route(method, "/api/pi/*", pass, {
+      // The body is forwarded as it came; parsing it here would only be to
+      // serialise it again.
+      parse: "none",
+      detail: { summary: `Pass-through to the pi host daemon (${method}): projects, sessions, messages, live stream` },
+    });
+  }
+  return app;
 }

@@ -87,7 +87,11 @@ export function turnFromMessage(message: RawMessage): PiTurn | null {
     }
     case "assistant": {
       const blocks = assistantBlocks(message.content);
-      if (typeof message.errorMessage === "string" && message.errorMessage) {
+      // A reply you stopped is not an error, though pi records it with one
+      // ("This operation was aborted").
+      if (message.stopReason === "aborted") {
+        blocks.push({ kind: "text", text: "Stopped." });
+      } else if (typeof message.errorMessage === "string" && message.errorMessage) {
         blocks.push({ kind: "text", text: `Error: ${message.errorMessage}` });
       }
       return blocks.length ? { id, role: "assistant", blocks, at } : null;

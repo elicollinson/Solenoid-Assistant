@@ -4,13 +4,14 @@
 // is a fake that speaks the RPC records pi was observed to send, so every
 // test here is offline and none of them starts an agent.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PiEvent } from "../shared/pi";
 import { createPiHostApp } from "./hostApp";
 import { ProjectStore, isWithin } from "./projects";
-import type { PiExit, PiProcess, PiRecord } from "./rpc";
+import { childEnv, createSpawnPi, type PiExit, type PiProcess, type PiRecord } from "./rpc";
 import { SessionStore, parseSession, sessionTurns } from "./sessionFiles";
 import { PiSupervisor } from "./supervisor";
 
@@ -182,7 +183,7 @@ describe("supervisor and its HTTP surface", () => {
     expect(response.status).toBe(201);
     expect(await response.json()).toEqual({ sessionId: "live-1" });
     expect(spawned).toEqual([{ cwd: join(dir, "work", "app"), args: [] }]);
-    expect(pi.sent.at(-1)).toEqual({ type: "prompt", message: "hello" });
+    expect(pi.sent.at(-1)).toEqual({ type: "prompt", message: "hello", streamingBehavior: "steer" });
     // The limit is one, and it is taken.
     expect((await call(`/projects/${projectId}/sessions`, { method: "POST", body: JSON.stringify({ message: "again" }) })).status).toBe(429);
   });
@@ -190,7 +191,7 @@ describe("supervisor and its HTTP surface", () => {
   test("a message to a session with no process opens its file first", async () => {
     await supervisor.prompt("s1", "carry on");
     expect(spawned[0]!.args).toEqual(["--session", join(dir, "sessions", "--work-app--", "2026_s1.jsonl")]);
-    expect(pi.sent.at(-1)).toEqual({ type: "prompt", message: "carry on" });
+    expect(pi.sent.at(-1)).toEqual({ type: "prompt", message: "carry on", streamingBehavior: "steer" });
   });
 
   test("a message during a run is steered rather than refused", async () => {
@@ -242,6 +243,58 @@ describe("supervisor and its HTTP surface", () => {
     expect(supervisor.stateOf("live-1")).toBe("idle");
     // Answered once. A second answer has nothing to go to.
     expect((await call("/sessions/live-1/dialogs/q1", { method: "POST", body: JSON.stringify({ confirmed: true }) })).status).toBe(409);
+  });
+
+  test("stop empties the queue first, and takes the run's unanswered question with it", async () => {
+    await supervisor.start(projectId, "go");
+    // Asked before the run, by a command: not the run's, so it outlives it.
+    pi.say({ type: "extension_ui_request", id: "cmd", method: "input", title: "Name?" });
+    pi.say({ type: "agent_start" });
+    pi.say({ type: "extension_ui_request", id: "gate", method: "select", title: "Allow write?", options: ["Allow once", "Block"] });
+    const events: PiEvent[] = [];
+    supervisor.subscribe("live-1", (event) => events.push(event));
+    const answer = pi.process.request;
+    pi.process.request = async (command, options) => {
+      const data = await answer(command, options);
+      return command.type === "clear_queue" ? { steering: ["and then deploy"], followUp: [] } : data;
+    };
+
+    await supervisor.abort("live-1");
+    // pi carries on with queued messages after an abort unless they are cleared.
+    expect(pi.sent.slice(-2).map((record) => record.type)).toEqual(["clear_queue", "abort"]);
+    // pi says nothing when the run's question dies; it is withdrawn here.
+    expect(events).toContainEqual({ type: "dialog_closed", id: "gate" });
+    expect(events).not.toContainEqual({ type: "dialog_closed", id: "cmd" });
+    expect(events.find((event) => event.type === "notice")).toMatchObject({ level: "warning", text: expect.stringContaining("and then deploy") });
+
+    // With the other question answered nothing holds the session as waiting.
+    supervisor.answer("live-1", "cmd", { value: "x" });
+    pi.say({ type: "agent_settled" });
+    expect(supervisor.stateOf("live-1")).toBe("idle");
+  });
+
+  test("a question the run asked is withdrawn when the run ends without an answer", async () => {
+    await supervisor.start(projectId, "go");
+    pi.say({ type: "agent_start" });
+    pi.say({ type: "extension_ui_request", id: "gate", method: "confirm", title: "Run rm?" });
+    expect(supervisor.stateOf("live-1")).toBe("waiting");
+    pi.say({ type: "agent_settled" });
+    expect(supervisor.stateOf("live-1")).toBe("idle");
+    expect(() => supervisor.answer("live-1", "gate", { confirmed: true })).toThrow("no longer waiting");
+  });
+
+  test("what pi said with nobody connected is told to the first who connects, once", async () => {
+    await supervisor.start(projectId, "go");
+    pi.say({ type: "extension_ui_request", id: "n", method: "notify", message: "config ignored", notifyType: "warning" });
+    pi.say({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "529 overloaded" });
+    const first: PiEvent[] = [];
+    supervisor.subscribe("live-1", (event) => first.push(event));
+    expect(first.map((event) => event.type)).toEqual(["snapshot", "notice", "notice"]);
+    expect(first[1]).toEqual({ type: "notice", level: "warning", text: "config ignored" });
+    expect(first[2]).toMatchObject({ level: "warning", text: expect.stringContaining("529 overloaded") });
+    const second: PiEvent[] = [];
+    supervisor.subscribe("live-1", (event) => second.push(event));
+    expect(second.map((event) => event.type)).toEqual(["snapshot"]);
   });
 
   test("a process that dies says why and leaves the session openable", async () => {
@@ -296,5 +349,53 @@ describe("supervisor and its HTTP surface", () => {
     await call(`/projects/${projectId}/commands`);
     expect(asked).toBe(1);
     expect((await call("/projects/nope/commands")).status).toBe(404);
+  });
+});
+
+test("a reply you stopped reads as stopped, not as an error", () => {
+  const stopped = parseSession(
+    "/x/stop.jsonl",
+    [
+      JSON.stringify({ type: "session", version: 3, id: "s", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/w" }),
+      JSON.stringify({ type: "message", id: "a", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", message: { role: "assistant", content: [], stopReason: "aborted", errorMessage: "This operation was aborted", timestamp: 1 } }),
+      JSON.stringify({ type: "message", id: "b", parentId: "a", timestamp: "2026-01-01T00:00:02.000Z", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "529 overloaded", timestamp: 2 } }),
+    ].join("\n"),
+    "now",
+  )!;
+  expect(sessionTurns(stopped, true).map((turn) => turn.blocks)).toEqual([
+    [{ kind: "text", text: "Stopped." }],
+    [{ kind: "text", text: "Error: 529 overloaded" }],
+  ]);
+});
+
+describe("the pipe to pi", () => {
+  test("pi inherits the environment without the daemon's own settings", () => {
+    expect(childEnv({ HOME: "/h", PATH: "/bin", PI_HOST_TOKEN: "secret", PI_HOST_TOKEN_FILE: "/t", PI_BINARY: "/pi" })).toEqual({
+      HOME: "/h",
+      PATH: "/bin",
+      PI_BINARY: "/pi",
+    });
+  });
+
+  test("records from before anyone listened are kept, and every pi gets the daemon's arguments", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "solenoid-pi-rpc-"));
+    const binary = join(dir, "pi");
+    // Says two things at once, as pi does while a session starts, then waits.
+    writeFileSync(
+      binary,
+      `#!/bin/sh\necho '{"type":"extension_error","error":"boom"}'\necho "{\\"type\\":\\"args\\",\\"args\\":\\"$*\\",\\"token\\":\\"$PI_HOST_TOKEN\\"}"\ncat > /dev/null\n`,
+      { mode: 0o755 },
+    );
+    const spawn = createSpawnPi(binary, { PATH: process.env.PATH, PI_HOST_TOKEN: "secret" }, ["--extension", "/x/ask.ts"]);
+    const pi = spawn({ cwd: dir, args: ["--no-session"] });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const heard: PiRecord[] = [];
+    pi.onRecord((record) => heard.push(record));
+    expect(heard).toEqual([
+      { type: "extension_error", error: "boom" },
+      { type: "args", args: "--mode rpc --extension /x/ask.ts --no-session", token: "" },
+    ]);
+    await pi.close();
+    rmSync(dir, { recursive: true, force: true });
   });
 });

@@ -20,11 +20,18 @@ export interface PiExit {
 }
 
 export interface PiProcess {
-  /** Send a command and wait for its response's `data`. Rejects on `success: false`. */
-  request(command: PiRecord): Promise<unknown>;
+  /**
+   * Send a command and wait for its response's `data`. Rejects on
+   * `success: false`, and after two minutes unanswered unless `timeoutMs` says
+   * otherwise; null waits for as long as the process lives.
+   */
+  request(command: PiRecord, options?: { timeoutMs?: number | null }): Promise<unknown>;
   /** Write a record that gets no response, such as an extension UI answer. */
   write(record: PiRecord): void;
-  /** Every record that is not a response to `request`. One listener. */
+  /**
+   * Every record that is not a response to `request`. One listener. Records
+   * that arrived before it was set are handed over first, in order.
+   */
   onRecord(listener: (record: PiRecord) => void): void;
   readonly exited: Promise<PiExit>;
   /** Ask it to finish, and insist if it does not. Resolves once it has gone. */
@@ -39,23 +46,46 @@ const REQUEST_TIMEOUT_MS = 120_000;
 const CLOSE_GRACE_MS = 10_000;
 const STDERR_TAIL = 4_000;
 
-export function createSpawnPi(binary: string, env: Record<string, string | undefined>): SpawnPi {
+/** Records kept for a listener that has not been set yet. Startup emits a handful. */
+const EARLY_RECORDS = 200;
+
+/**
+ * What pi and everything it runs inherits. The daemon's own settings stay
+ * behind: one of them is where its token is, and a session's `bash` has no
+ * business being able to read how to drive the daemon it runs under.
+ */
+export function childEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("PI_HOST_")));
+}
+
+export function createSpawnPi(
+  binary: string,
+  env: Record<string, string | undefined>,
+  /** Arguments every pi gets, ahead of a call's own: extensions the daemon brings. */
+  always: readonly string[] = [],
+): SpawnPi {
+  const inherited = childEnv(env);
   return ({ cwd, args }) => {
-    const child = Bun.spawn([binary, "--mode", "rpc", ...args], {
+    const child = Bun.spawn([binary, "--mode", "rpc", ...always, ...args], {
       cwd,
-      env,
+      env: inherited,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
     });
 
-    let listener: (record: PiRecord) => void = () => {};
+    // pi starts talking before anyone knows which session this is: extensions
+    // report problems, and may ask something, while the session starts. Its
+    // docs say to subscribe before sending for that reason. What arrives ahead
+    // of the listener is kept rather than dropped.
+    let listener: ((record: PiRecord) => void) | null = null;
+    let early: PiRecord[] = [];
     let nextId = 0;
     let stderr = "";
     let gone = false;
     const waiting = new Map<
       string,
-      { resolve: (data: unknown) => void; reject: (error: Error) => void; timer: Timer }
+      { resolve: (data: unknown) => void; reject: (error: Error) => void; timer: Timer | undefined }
     >();
 
     const settle = (record: PiRecord) => {
@@ -86,7 +116,8 @@ export function createSpawnPi(binary: string, env: Record<string, string | undef
             continue; // Not protocol. pi keeps diagnostics on stderr, so this is rare.
           }
           if (record.type === "response") settle(record);
-          else listener(record);
+          else if (listener) listener(record);
+          else if (early.length < EARLY_RECORDS) early.push(record);
         }
       }
     };
@@ -125,15 +156,22 @@ export function createSpawnPi(binary: string, env: Record<string, string | undef
       write,
       onRecord(next) {
         listener = next;
+        const held = early;
+        early = [];
+        for (const record of held) next(record);
       },
-      request(command) {
+      request(command, options) {
         if (gone) return Promise.reject(new Error("pi is not running"));
         const id = `r${++nextId}`;
+        const timeoutMs = options?.timeoutMs === undefined ? REQUEST_TIMEOUT_MS : options.timeoutMs;
         return new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            waiting.delete(id);
-            reject(new Error(`pi did not answer ${String(command.type)} in time`));
-          }, REQUEST_TIMEOUT_MS);
+          const timer =
+            timeoutMs == null
+              ? undefined
+              : setTimeout(() => {
+                  waiting.delete(id);
+                  reject(new Error(`pi did not answer ${String(command.type)} in time`));
+                }, timeoutMs);
           waiting.set(id, { resolve, reject, timer });
           write({ ...command, id });
         });

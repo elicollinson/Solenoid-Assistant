@@ -11,7 +11,7 @@ import { CollectionsView } from "../CollectionsView";
 // the state could live in one place — would put seven requests on the wire to
 // draw one screen, on the frame least able to afford them.
 import { useEffect, useReducer, useRef, useState } from "react";
-import { usePrefersDusk } from "../frame";
+import { useInstalled, usePhonePage, usePrefersDusk } from "../frame";
 import {
   answerDeferredWrite as writeDeferred,
   approveWorkflow,
@@ -54,7 +54,7 @@ import { useRunLater } from "../WorkflowRunLater";
 import { runGoing } from "../WorkflowDetail";
 import { ChatPhone } from "./ChatPhone";
 import { useChatSession } from "../ChatSession";
-import { PhoneAlert, PhoneNotice, PhoneScreen, PhoneSegments, isPhoneTab, type PhoneTab } from "./chrome";
+import { PhoneAlert, PhoneNotice, PhoneScreen, isPhoneTab, type PhoneTab } from "./chrome";
 
 /** What each screen has open, kept per screen rather than as one field: coming
  *  back to Workflows should find the sheet you left open there. */
@@ -198,7 +198,7 @@ export function PhoneHome() {
     setTab("Chat");
   };
 
-  const goto = (next: PhoneTab) => () => setTab(next);
+  usePhonePage(dusk, useInstalled());
 
   return (
     <div data-theme={dusk ? "dusk" : undefined} style={{ display: "contents" }}>
@@ -226,7 +226,6 @@ export function PhoneHome() {
           openId={openOn("Calendar")}
           onOpen={setOpenOn("Calendar")}
           onInvoke={invoke}
-          onReminders={goto("Reminders")}
         />
       ) : null}
       {tab === "Reminders" ? (
@@ -240,7 +239,6 @@ export function PhoneHome() {
           onMark={markReminder}
           onInvoke={invoke}
           onResolve={resolve}
-          onCalendar={goto("Calendar")}
         />
       ) : null}
       {tab === "Things I know" ? (
@@ -250,15 +248,9 @@ export function PhoneHome() {
           onAsk={ask}
           openId={openOn("Things I know")}
           onOpen={setOpenOn("Things I know")}
-          onRecommendations={goto("Recommendations")}
         />
       ) : null}
       {tab === "Collections" ? <PhoneScreen tab={tab} onTab={setTab} onAsk={ask}>
-        <PhoneSegments items={[
-          { label: "Memories", selected: false, onSelect: goto("Things I know") },
-          { label: "Suggestions", selected: false, onSelect: goto("Recommendations") },
-          { label: "Collections", selected: true, onSelect: () => {} },
-        ]} />
         <CollectionsView phone />
       </PhoneScreen> : null}
       {tab === "Recommendations" ? (
@@ -270,7 +262,6 @@ export function PhoneHome() {
           onOpen={setOpenOn("Recommendations")}
           stances={recommendationStances}
           onAnswer={answerRecommendation}
-          onMemory={goto("Things I know")}
         />
       ) : null}
       {tab === "Workflows" ? (
@@ -291,10 +282,9 @@ export function PhoneHome() {
           onInvoke={invoke}
           onResolve={resolve}
           onDeferred={answerDeferred}
-          onPi={goto("Pi")}
         />
       ) : null}
-      {tab === "Pi" ? <PiPhone tab={tab} onTab={setTab} onWorkflows={goto("Workflows")} /> : null}
+      {tab === "Pi" ? <PiPhone tab={tab} onTab={setTab} /> : null}
     </div>
   );
 }
@@ -419,12 +409,10 @@ function Calendar({
   openId,
   onOpen,
   onInvoke,
-  onReminders,
 }: Chrome & {
   openId: string | null;
   onOpen: (id: string | null) => void;
   onInvoke: (action: HomeAction) => void;
-  onReminders: () => void;
 }) {
   const list = useCalendar("phone");
   const one = useCalendarItem(openId);
@@ -433,12 +421,6 @@ function Calendar({
   // disc floating over a sheet sits on its last rows and its buttons.
   return (
     <PhoneScreen meta={list.status === "ready" ? list.data.range : undefined} tab={tab} onTab={onTab} onAsk={openId ? undefined : onAsk}>
-      <PhoneSegments
-        items={[
-          { label: "Week", selected: true, onSelect: () => {} },
-          { label: "Reminders", selected: false, onSelect: onReminders },
-        ]}
-      />
       {list.status === "loading" ? <PhoneNotice label="Reading" text="Laying out your week." /> : null}
       {list.status === "error" ? <PhoneNotice label="No answer" text={`I couldn't read the week — ${list.message}.`} /> : null}
       {list.status === "ready" ? (
@@ -458,7 +440,6 @@ function Reminders({
   onMark,
   onInvoke,
   onResolve,
-  onCalendar,
 }: Chrome & {
   openId: string | null;
   onOpen: (id: string | null) => void;
@@ -466,7 +447,6 @@ function Reminders({
   onMark: (id: string, mark: LocalMark) => void;
   onInvoke: (action: HomeAction) => void;
   onResolve: (id: string) => void;
-  onCalendar: () => void;
 }) {
   const list = useReminders();
   const one = useReminder(openId);
@@ -481,12 +461,6 @@ function Reminders({
 
   return (
     <PhoneScreen meta={list.status === "ready" ? `${due} due` : undefined} tab={tab} onTab={onTab} onAsk={openId ? undefined : onAsk}>
-      <PhoneSegments
-        items={[
-          { label: "Week", selected: false, onSelect: onCalendar },
-          { label: "Reminders", selected: true, onSelect: () => {} },
-        ]}
-      />
       {list.status === "loading" ? <PhoneNotice label="Reading" text="Listing what I'm holding for you." /> : null}
       {list.status === "error" ? <PhoneNotice label="No answer" text={`I couldn't list them — ${list.message}.`} /> : null}
       {list.status === "ready" ? (
@@ -510,21 +484,13 @@ function Memory({
   onAsk,
   openId,
   onOpen,
-  onRecommendations,
-}: Chrome & { openId: string | null; onOpen: (id: string | null) => void; onRecommendations: () => void }) {
+}: Chrome & { openId: string | null; onOpen: (id: string | null) => void }) {
   const list = useKnowledge("phone");
   const one = useKnowledgeObject(openId);
   const facts = list.status === "ready" ? list.data.rows.reduce((sum, row) => sum + row.facts, 0) : 0;
 
   return (
     <PhoneScreen meta={list.status === "ready" ? `${facts} facts` : undefined} tab={tab} onTab={onTab} onAsk={openId ? undefined : onAsk}>
-      <PhoneSegments
-        items={[
-          { label: "Memories", selected: true, onSelect: () => {} },
-          { label: "Suggestions", selected: false, onSelect: onRecommendations },
-          { label: "Collections", selected: false, onSelect: () => onTab("Collections") },
-        ]}
-      />
       {list.status === "loading" ? <PhoneNotice label="Reading" text="Going through what I've written down." /> : null}
       {list.status === "error" ? <PhoneNotice label="No answer" text={`I couldn't read the store — ${list.message}.`} /> : null}
       {list.status === "ready" ? <MemoryPhone knowledge={list.data} detail={one} openId={openId} onOpen={onOpen} /> : null}
@@ -540,13 +506,11 @@ function Recommendations({
   onOpen,
   stances,
   onAnswer,
-  onMemory,
 }: Chrome & {
   openId: string | null;
   onOpen: (id: string | null) => void;
   stances: ReadonlyMap<string, LocalStance>;
   onAnswer: (id: string, stance: LocalStance, wasOpen: boolean, action: HomeAction) => void;
-  onMemory: () => void;
 }) {
   const list = useRecommendations();
   const one = useRecommendation(openId);
@@ -554,13 +518,6 @@ function Recommendations({
 
   return (
     <PhoneScreen meta={list.status === "ready" ? `${waiting} open` : undefined} tab={tab} onTab={onTab} onAsk={openId ? undefined : onAsk}>
-      <PhoneSegments
-        items={[
-          { label: "Memories", selected: false, onSelect: onMemory },
-          { label: "Suggestions", selected: true, onSelect: () => {} },
-          { label: "Collections", selected: false, onSelect: () => onTab("Collections") },
-        ]}
-      />
       {list.status === "loading" ? <PhoneNotice label="Reading" text="Listing what I'd change about how I work." /> : null}
       {list.status === "error" ? <PhoneNotice label="No answer" text={`I couldn't list them — ${list.message}.`} /> : null}
       {list.status === "ready" ? (
@@ -587,9 +544,7 @@ function Workflows({
   onInvoke,
   onResolve,
   onDeferred,
-  onPi,
 }: Chrome & {
-  onPi: () => void;
   nonce: number;
   openSlug: string | null;
   onOpen: (slug: string | null) => void;
@@ -711,12 +666,6 @@ function Workflows({
 
   return (
     <PhoneScreen meta={list.status === "ready" ? `${count} workflows` : undefined} tab={tab} onTab={onTab} onAsk={openSlug ? undefined : onAsk}>
-      <PhoneSegments
-        items={[
-          { label: "Workflows", selected: true, onSelect: () => {} },
-          { label: "Pi", selected: false, onSelect: onPi },
-        ]}
-      />
       {list.status === "loading" ? <PhoneNotice label="Reading" text="Listing everything I run." /> : null}
       {list.status === "error" ? <PhoneNotice label="No answer" text={`I couldn't list them — ${list.message}.`} /> : null}
       {pauseError ? <PhoneAlert label="Not changed">{pauseError} The schedule is as it was.</PhoneAlert> : null}

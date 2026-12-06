@@ -1,0 +1,60 @@
+// ask_user: how a pi session run from Solenoid's Pi page asks its person a question.
+//
+// Written out and loaded by solenoid-pi-host (`pi -e <this file>`). It is kept
+// in the daemon rather than in ~/.pi/agent/extensions so that it exists only
+// where there is a page to draw the question: pi's dialogs travel over RPC as
+// select and input requests, and the Pi page shows them as a panel of buttons.
+//
+// Why it exists. pi has no tool for this at the top level. pi-subagents shows
+// every session a `contact_supervisor` tool that only works inside a subagent,
+// and a model that needs a decision reaches for it and is refused.
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+const OTHER = "Something else…";
+
+export default function askUser(pi: ExtensionAPI) {
+  pi.registerTool({
+    name: "ask_user",
+    label: "Ask the user",
+    description:
+      "Ask the person you are working for one question and wait for their answer. Give `options` when the answer is a choice between a few things; leave them out for a free-text answer.",
+    promptSnippet: "Ask the user a question and wait for the answer",
+    promptGuidelines: [
+      "Use ask_user when you need a decision or a missing fact from the user before continuing. In this session contact_supervisor does not reach anyone: it only works inside a subagent.",
+      "Ask with ask_user before a destructive or hard-to-undo step whose scope is ambiguous, rather than guessing.",
+    ],
+    parameters: Type.Object({
+      question: Type.String({ description: "The question, complete enough to answer without other context" }),
+      options: Type.Optional(
+        Type.Array(Type.String(), { description: "Two to six short, mutually exclusive answers to choose from" }),
+      ),
+      allowOther: Type.Optional(
+        Type.Boolean({ description: "With options: also let the user type their own answer. Default true." }),
+      ),
+    }),
+    // One question on screen at a time.
+    executionMode: "sequential",
+
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const say = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], details: {}, isError });
+      if (!ctx.hasUI) return say("Nobody can be asked in this session. Say what you need in your reply and stop.", true);
+
+      const options = (params.options ?? []).map((option) => option.trim()).filter(Boolean);
+      let answer: string | undefined;
+      if (options.length) {
+        const choices = params.allowOther === false ? options : [...options, OTHER];
+        answer = await ctx.ui.select(params.question, choices, { signal });
+        if (answer === OTHER) answer = await ctx.ui.input(params.question, "Your answer", { signal });
+      } else {
+        answer = await ctx.ui.input(params.question, "Your answer", { signal });
+      }
+
+      if (signal?.aborted) return say("The user stopped the run before answering.", true);
+      if (answer === undefined || !answer.trim()) {
+        return say("The user dismissed the question without answering. Do not guess: stop and say what you need.");
+      }
+      return say(`The user answered: ${answer.trim()}`);
+    },
+  });
+}

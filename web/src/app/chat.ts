@@ -689,15 +689,28 @@ export function useFollowBottom(): {
     // opened is one you want the end of.
     let following = true;
 
+    // Where the box was last seen scrolled to, by a scroll or by `follow`.
+    let lastTop = node.scrollTop;
+
     const onScroll = () => {
       const gap = node.scrollHeight - node.scrollTop - node.clientHeight;
+      const top = node.scrollTop;
       // A few pixels of slack: sub-pixel layout means an untouched container
       // frequently reports a gap of 0.5 and would otherwise unstick itself.
-      following = gap < 40;
+      if (gap < 40) following = true;
+      // Away from the end is only your doing if the box moved UP. A scroll
+      // event is delivered a frame after the scroll it reports — including the
+      // ones `follow` causes — and anything added in between shows up here as
+      // a gap nobody scrolled: a tool row and then, a moment later, the
+      // question it asks left the question below the fold for good. Following
+      // only ever moves the box down, and new content does not move it at all.
+      else if (top < lastTop) following = false;
+      lastTop = top;
     };
     const follow = () => {
       if (!following) return;
       node.scrollTop = node.scrollHeight;
+      lastTop = node.scrollTop;
     };
 
     node.addEventListener("scroll", onScroll, { passive: true });

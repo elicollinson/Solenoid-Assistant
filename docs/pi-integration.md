@@ -81,6 +81,39 @@ approval panel Chat uses. A question with a timeout is withdrawn when pi
 answers it itself. Status lines, widgets and titles are terminal furniture and
 are dropped; `notify` becomes a line under the transcript.
 
+pi tells nobody when a question dies with its run: on Stop it resolves the
+question on its own side and emits nothing. The daemon withdraws a run's
+unanswered questions when the run settles or is stopped; a question asked
+outside a run, by a command, is left.
+
+### Asking you something: `ask_user`
+
+pi has no tool for a top-level session to ask its person a question.
+`pi-subagents` shows every session `contact_supervisor`, which only works
+inside a subagent, and a model that needs a decision reaches for it and is
+refused. So the daemon brings one extension of its own,
+`src/pi/askUser.extension.txt`: it is written to
+`<state dir>/extensions/ask-user.ts` on every start and every pi the daemon
+runs is given `--extension` with that path. It registers `ask_user`
+(question, optional options, optional free text) on pi's `select` and `input`
+dialogs, so the question arrives on the page as the same panel an approval
+does. A `pi` run in a terminal does not load it.
+
+### Stop
+
+Stop sends `clear_queue` and then `abort`. pi's `abort` ends the current run
+and carries on with anything queued behind it, so without the first a queued
+message starts instead of the session stopping. What was dropped is said in a
+notice.
+
+### What pi inherits
+
+pi and everything it runs get the daemon's environment without its own
+`PI_HOST_*` settings, one of which is where the token is. The LaunchAgent sets
+`HOME`, `PATH` and `LANG` and nothing from a shell profile: a provider key or
+`GH_TOKEN` exported in `~/.zprofile` is not there unless it is added to the
+plist.
+
 ## Security
 
 Read this section before exposing the server anywhere new.
@@ -159,4 +192,13 @@ that contains this code.
 - A count or dot for Pi in the rail: the rail is the database's read and the
   daemon is another program.
 - Model switching, forking, the session tree, images in prompts.
+- pi's own `/compact`, `/model` and `/new`: they are terminal commands, not
+  RPC ones, and typed here they go to the model as text.
+- Extension commands whose interface is a terminal panel (`ctx.ui.custom`).
+  They are listed by the `/` picker because pi lists them, and do nothing.
+- Project trust. pi cannot ask about it in RPC mode, so a folder pi does not
+  already trust runs without its project-level `.pi` resources; run `pi` once
+  in the folder in a terminal to answer it.
+- A lock on a session file. A terminal `pi` and the daemon can both write the
+  same session.
 - pi-web's terminals, file browser, git worktree workspaces and plugins.

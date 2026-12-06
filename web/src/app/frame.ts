@@ -53,6 +53,51 @@ export function useInstalled(): boolean {
   return byDisplayMode || APPLE_STANDALONE;
 }
 
+/**
+ * Make the page behind the phone frame the frame's own colour, and tell the
+ * frame how tall the window really is.
+ *
+ * The theme is set on a wrapper inside the app, so `body` kept Paper's canvas
+ * whatever the phone was drawing. Installed on an iPhone that showed twice:
+ * iOS shades the status bar with the page's colour, which over a Dusk header
+ * is a pale fog, and anywhere the frame stops short of the window the page
+ * shows as a pale band. Putting the theme on <html> makes both the same
+ * colour as the app (base.css paints the phone's page with --surface-app).
+ *
+ * The band itself is iOS: a home-screen app whose status bar is drawn over
+ * the page is given a viewport shorter than its window by the status bar's
+ * height, so 100dvh ends that far above the bottom edge. When the window is
+ * short of the screen by no more than a status bar, the screen's height is
+ * the true one and is published as --app-height for the frame to use.
+ */
+export function usePhonePage(dusk: boolean, installed: boolean): void {
+  useEffect(() => {
+    const root = document.documentElement;
+    if (dusk) root.dataset.theme = "dusk";
+    else delete root.dataset.theme;
+    return () => {
+      delete root.dataset.theme;
+    };
+  }, [dusk]);
+
+  useEffect(() => {
+    if (!installed) return;
+    const root = document.documentElement;
+    const measure = () => {
+      const short = window.screen.height - window.innerHeight;
+      const portrait = window.innerHeight > window.innerWidth;
+      if (portrait && short > 0 && short <= 100) root.style.setProperty("--app-height", `${window.screen.height}px`);
+      else root.style.removeProperty("--app-height");
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => {
+      window.removeEventListener("resize", measure);
+      root.style.removeProperty("--app-height");
+    };
+  }, [installed]);
+}
+
 const APPLE_STANDALONE =
   typeof navigator !== "undefined" && (navigator as Navigator & { standalone?: boolean }).standalone === true;
 

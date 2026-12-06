@@ -30,6 +30,10 @@
 		     needs everything a terminal would have: node, git, gh, rg. -->
 		<key>PATH</key>
 		<string>__HOME__/.local/bin:__HOME__/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<!-- launchd gives no locale, and without one tools a session runs fall
+		     back to ASCII: git and ls mangle non-ASCII file names. -->
+		<key>LANG</key>
+		<string>en_US.UTF-8</string>
 		<key>PI_HOST_TOKEN_FILE</key>
 		<string>__HOME__/.config/solenoid/pi-host.token</string>
 		<!-- Loopback. Containers in the Lima VM reach it as host.lima.internal,

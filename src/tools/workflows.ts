@@ -39,7 +39,7 @@ import * as s from "../db/schema";
 import { describeTable } from "../db/schemaDoc";
 import { loadWorkflow, loadWorkflows } from "../db/queries/workflows";
 import { removeWorkflow } from "../db/mutations/pruneWorkflows";
-import { NotApprovableError, approveWorkflowTree, workflowTree } from "../workflows/v2/link";
+import { NotApprovableError, approveWorkflowTree, workflowSkill, workflowTree } from "../workflows/v2/link";
 import {
   cancelOneOffRun,
   createWorkflow,
@@ -77,6 +77,12 @@ export function workflowsGroup(context: ToolGroupContext): ToolGroup {
    *  answering "no such workflow" is better than a stack trace in a loop. */
   const bySlug = (slug: string) =>
     db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all()[0];
+
+  /** The parent skill of a workflow, if it has one. */
+  const skillBehind = (slug: string) => {
+    const workflow = bySlug(slug);
+    return workflow ? workflowSkill(db, workflow) : undefined;
+  };
 
   /** The single schedule row, flattened for the wire. */
   const scheduleFor = (workflowId: string) => {
@@ -203,7 +209,8 @@ export function workflowsGroup(context: ToolGroupContext): ToolGroup {
         .slice(0, limit)
         .map((row) => ({
           ...row,
-          description: catalogEntry(row.slug)?.description ?? null,
+          // One a person made has no catalog entry: its parent skill says what it is for.
+          description: catalogEntry(row.slug)?.description ?? skillBehind(row.slug)?.description ?? null,
           inputs: catalogEntry(row.slug)?.inputs ?? [],
         }));
       return { lede: payload.lede, restraint: payload.restraint, count: rows.length, rows };
@@ -560,6 +567,13 @@ export function workflowsGroup(context: ToolGroupContext): ToolGroup {
     execute: ({ slug }) => {
       if (!bySlug(slug)) return { error: `No workflow called ${slug}` };
       if (catalogEntry(slug)) return { error: `${slug} ships with this build and cannot be deleted. Pause it instead.` };
+      const going = db
+        .select({ id: s.workflowRuns.id })
+        .from(s.workflowRuns)
+        .where(and(eq(s.workflowRuns.workflowId, bySlug(slug)!.id), inArray(s.workflowRuns.state, ["queued", "running", "attention"])))
+        .limit(1)
+        .all();
+      if (going.length) return { error: `${slug} has a run going. Stop it first, then delete the workflow.` };
       removeWorkflow(db, slug);
       return { slug, deleted: true };
     },

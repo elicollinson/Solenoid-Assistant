@@ -389,6 +389,13 @@ function SummaryPane({
           </Panel>
         ) : null}
 
+        {workflow.screening ? (
+          <p style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--text-2)", maxWidth: 560 }}>
+            Screening withheld or stopped on {workflow.screening.count === 1 ? "one thing" : `${workflow.screening.count} things`} in the latest run.{" "}
+            <a href={`#/Screening/${encodeURIComponent(workflow.screening.runId)}`}>See what and why</a>
+          </p>
+        ) : null}
+
         {workflow.stopped ? (
           <Panel tone="alert" style={{ maxWidth: 560 }}>
             <span style={{ font: "var(--text-title)", color: "var(--text-1)" }}>This run stopped: {workflow.stopped}.</span>

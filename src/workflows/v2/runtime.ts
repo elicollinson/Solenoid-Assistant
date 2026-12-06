@@ -40,6 +40,11 @@ import * as s from "../../db/schema";
 import { workflowSkillSource } from "../../db/skills";
 import { sendPush } from "../../pushover/delivery";
 import { createSecurityScreener } from "../../safety/modelArmor";
+import { withScreeningScope } from "../../safety/screeningRecord";
+import type { AppSkill } from "../../skills/builtins";
+import type { ReadMessages } from "../../tools/conversations";
+import type { LogScanDeps } from "../../tools/logScan";
+import type { ReflectionDeps } from "../../tools/reflection";
 import { compileToolCatalog, type ToolGroupName } from "../../tools/groupAdapter";
 import { chatBusy, inferenceHeld } from "../inferenceHold";
 import { resolvePermission } from "../permissions";
@@ -66,6 +71,14 @@ export interface WorkflowRuntimeOptions {
   /** Tell a person's phone that a run is waiting on them. The push service, unless a test says otherwise. */
   notify?: (question: { id: string; title: string }) => Promise<void>;
   now?: () => Date;
+  /** Stand-ins for the log scan's services. For tests. */
+  logScan?: LogScanDeps;
+  /** Where the memory tools write, when not the default bundle. For tests. */
+  okf?: { root: string; actor: string };
+  /** A stand-in for the collected messages. For tests. */
+  messages?: ReadMessages;
+  /** Stand-ins for the memory bundle and its neighbour index. For tests. */
+  reflection?: ReflectionDeps;
 }
 
 export interface WorkflowRuntime {
@@ -106,7 +119,7 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
   const store = new DrizzleQueueStore(db, now);
   const lists = new DrizzleListStore(db);
   const scratch = new DrizzleScratchStore(db);
-  const references = createReferences(db, { queue: store, scratch });
+  const references = createReferences(db, { queue: store, scratch }, { messages: options.messages, reflection: options.reflection });
   const checkpoints = new DrizzleCheckpointStore(db);
 
   let harness: Pick<Harness, "checkpoints" | "createSession" | "resumeSession">;
@@ -146,7 +159,7 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
    */
   const profileFor = (skill: Skill, run: HeadlessRun): AgentProfile => {
     const groups = compileToolCatalog(
-      { db, lists, runId: run.rootId },
+      { db, lists, runId: run.rootId, okf: options.okf, logScan: options.logScan, messages: options.messages, reflection: options.reflection },
       { groups: (skill.toolGroups ?? []) as ToolGroupName[] },
     );
     const held = new Map<string, AgentTool>();
@@ -159,6 +172,8 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
       systemPrompt: headlessSystemPrompt(skill, groups),
       tools: [...held.values()],
       abortOnWriteQuarantine: true,
+      // A skill may ask for a flagged tool result to end the run instead of being withheld.
+      ...((skill as AppSkill).onFlaggedOutput === "stop" ? { onToolOutputInjection: "abort" as const } : {}),
       shouldTrace: () => !privateSourceContext.getStore(),
       turnContext: () => today(now()),
     };
@@ -226,7 +241,9 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
           ),
         ),
       );
-    return surroundings.private ? privateSourceContext.run(true, traced) : traced();
+    // One scope per run, so a screen of a tool's output can say which call it was.
+    const scoped = () => withScreeningScope(traced);
+    return surroundings.private ? privateSourceContext.run(true, scoped) : scoped();
   };
 
   const notify = options.notify ?? (async (question: { id: string; title: string }) => {

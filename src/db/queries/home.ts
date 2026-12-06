@@ -183,6 +183,9 @@ export function loadHome(db: Db, now: Date = new Date(), surface: Surface = "des
           // Coding sessions on the Mac. No count: what is running there is the
           // pi host's to say, and this read is the database's alone.
           { label: "Pi", count: null, dot: null },
+          // What screening withheld or stopped on, for a person to look over. No count:
+          // a row here is a record, not something waiting on an answer.
+          { label: "Screening", count: null, dot: null },
         ],
       },
     ],

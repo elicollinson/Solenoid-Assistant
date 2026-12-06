@@ -5,6 +5,8 @@ import {
   createSecurity,
 } from "@elicollinson/solenoid-security";
 import { loadRuntimeConfig, type RuntimeConfig } from "../core/config";
+import { getDb } from "../db";
+import { recordScreening } from "./screeningRecord";
 import {
   ModelArmorScanner,
   type ModelArmorAssessment,
@@ -29,7 +31,8 @@ export function createModelArmorScanner(
 
 /**
  * Build a solenoid-engine `Screener` backed by `@elicollinson/solenoid-security`'s
- * `ModelArmorScanner` and singleton `authoredText` registry. Returns `undefined`
+ * `ModelArmorScanner` and singleton `authoredText` registry, recording what it
+ * withholds, stops or cannot judge (see ./screeningRecord.ts). Returns `undefined`
  * when Model Armor is explicitly disabled in config (`MODEL_ARMOR_ENABLED=false`).
  */
 export function createSecurityScreener(
@@ -46,7 +49,8 @@ export function createSecurityScreener(
     credentialsBase64: config.modelArmor.credentialsBase64,
     fetchFn: (input, init) => globalThis.fetch(input, init),
   });
-  return createSecurity({ provider: scanner, authoredText }).screen;
+  // Every answer that is not "allow" is written down for a person to review.
+  return recordScreening(createSecurity({ provider: scanner, authoredText }).screen, getDb);
 }
 
 let defaultScanner: ModelArmorScanner | undefined;

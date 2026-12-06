@@ -9,6 +9,8 @@ const schema = z.object({
   lookbackMinutes: integer(60, 10080),
   overlapMinutes: integer(5, 1440),
   lagSeconds: integer(60, 3600),
+  // Past this, a scan stops trying to read the backlog and starts from the present.
+  maxBehindMinutes: integer(1440, 43200),
   maxRows: integer(50000, 500000),
   maxGroups: integer(300, 2000),
   expectedServices: z.array(z.string()),
@@ -30,6 +32,7 @@ export function loadMonitorConfig(env = process.env): MonitorConfig {
     lookbackMinutes: env.LOG_MONITOR_LOOKBACK_MINUTES || undefined,
     overlapMinutes: env.LOG_MONITOR_OVERLAP_MINUTES || undefined,
     lagSeconds: env.LOG_MONITOR_LAG_SECONDS || undefined,
+    maxBehindMinutes: env.LOG_MONITOR_MAX_BEHIND_MINUTES || undefined,
     maxRows: env.LOG_MONITOR_MAX_ROWS || undefined,
     maxGroups: env.LOG_MONITOR_MAX_GROUPS || undefined,
     expectedServices: (env.LOG_MONITOR_EXPECTED_SERVICES || "").split(",").map(s => s.trim()).filter(Boolean),

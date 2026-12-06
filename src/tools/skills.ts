@@ -123,6 +123,7 @@ export function skillsGroup(context: ToolGroupContext) {
         inputs: "JSON list of its input fields: plain parameters, and at most one 'ref' field for content",
         output: "JSON list of the fields of its unattended answer, or null when its answer is its text",
         maxSteps: "Model calls per turn when it runs unattended",
+        onFlaggedOutput: "What a flagged tool result does to a run of it: withhold keeps the result from the model and carries on, stop ends the run",
         subagentSkills: "JSON list of skill slugs it may queue as subagents",
         revision: "Incremented on every edit to what the skill is or does",
         createdAt: null,

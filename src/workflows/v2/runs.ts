@@ -158,6 +158,27 @@ export async function cancelActiveRun(runtime: WorkflowRuntime, db: Db, workflow
   return going.id;
 }
 
+/**
+ * Before a scheduled firing: if the workflow's run is stopped, waiting on a
+ * person to press Continue, end it so the firing can run. A schedule is a
+ * standing request to run again, and a stopped run that nobody has looked at
+ * would otherwise hold every later firing off for as long as nobody does.
+ * A run that is going, or paused on a question, is left alone.
+ * Answers the ordinal of the run it ended.
+ */
+export async function supersedeStoppedRun(
+  runtime: WorkflowRuntime,
+  db: Db,
+  workflow: Workflow,
+  now: Date = new Date(),
+): Promise<number | undefined> {
+  const going = activeRun(db, workflow.id);
+  if (!going || new DrizzleQueueStore(db).get(going.id)?.state !== "stopped") return undefined;
+  writeRunLog(db, going.id, "warn", "The next scheduled run started while this one was stopped, so this one was ended. What it had not finished is the next run's to do.", now);
+  await runtime.queue.cancel(going.id, "ended to let the next scheduled run start");
+  return going.ordinal;
+}
+
 /** Continue the stopped run of this workflow. */
 export async function continueStoppedRun(runtime: WorkflowRuntime, db: Db, workflow: Workflow): Promise<string> {
   const going = activeRun(db, workflow.id);

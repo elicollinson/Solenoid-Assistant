@@ -13,7 +13,7 @@ export const RAIL_SHAPE: HomePayload["rail"] = {
   groups: [
     { label: "Today", items: ["Chat", "Activity", "Calendar", "Reminders"].map((label) => ({ label, count: null, dot: null })) },
     { label: "Memory", items: ["Things I know", "Recommendations", "Collections"].map((label) => ({ label, count: null, dot: null })) },
-    { label: "Automation", items: ["Workflows", "Pi"].map((label) => ({ label, count: null, dot: null })) },
+    { label: "Automation", items: ["Workflows", "Pi", "Screening"].map((label) => ({ label, count: null, dot: null })) },
   ],
   agent: { line: "Nothing running", running: 0 },
 };

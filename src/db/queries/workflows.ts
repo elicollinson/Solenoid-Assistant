@@ -8,6 +8,7 @@
 // What is not derivable is the agent's prose (the summary, the write-up, the
 // standing instruction) and the lifetime tallies, which count runs the database
 // keeps no rows for. Those are read as written.
+import { screeningOfRun } from "./screening";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "../index";
 import * as s from "../schema";
@@ -349,7 +350,15 @@ export function loadWorkflow(
     skill,
     subagents: agents ? subagentCounts(agents.children) : null,
     stopped: agents?.parent.state === "stopped" ? (agents.parent.error ?? "it stopped") : null,
+    screening: screeningOf(db, runs[0]?.id),
   };
+}
+
+/** How many times screening withheld or stopped something in this run, for the link to the Screening page. */
+function screeningOf(db: Db, runId: string | undefined): { runId: string; count: number } | null {
+  if (!runId) return null;
+  const count = screeningOfRun(db, runId).reduce((sum, row) => sum + row.n, 0);
+  return count ? { runId, count } : null;
 }
 
 /**

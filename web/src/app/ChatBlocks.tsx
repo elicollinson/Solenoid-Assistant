@@ -411,9 +411,10 @@ export function StoredTurn({
       note={turn.note}
       approval={approvalNode}
     >
-      {/* An approval's own turn IS the ask, and the bubble says it.
-          Repeating the body above would print it twice. */}
-      {turn.approval ? null : turn.body}
+      {/* When the turn's words ARE the ask, the bubble says them, and
+          repeating them above would print them twice. Anything else it said
+          around the approval is still the turn's prose. */}
+      {turn.approval && turn.body.trim() === turn.approval.title ? null : turn.body}
     </ChatTurn>
   );
 

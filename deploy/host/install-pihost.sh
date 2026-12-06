@@ -61,7 +61,14 @@ fi
 
 sed "s|__HOME__|$HOME|g" "$REPO/deploy/host/$LABEL.plist" > "$PLIST"
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+# bootout returns before the job is gone, and bootstrap fails with "5:
+# Input/output error" until it is — which left the daemon down after an update.
+tries=0
+until launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 10 ] || { echo "Could not load $LABEL. Try: launchctl bootstrap gui/$(id -u) $PLIST" >&2; exit 1; }
+  sleep 1
+done
 launchctl enable "gui/$(id -u)/$LABEL"
 
 sleep 2

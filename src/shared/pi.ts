@@ -142,3 +142,13 @@ export interface PiStatus {
   /** Why not, in a sentence, when either is false. */
   detail: string | null;
 }
+
+/**
+ * Something pi can be told to run by name: an extension's command, a prompt
+ * template or a skill. Sent as a message, `/` and the name.
+ */
+export interface PiCommand {
+  name: string;
+  description: string;
+  source: "extension" | "prompt" | "skill";
+}

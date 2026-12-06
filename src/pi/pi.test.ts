@@ -269,4 +269,32 @@ describe("supervisor and its HTTP surface", () => {
     expect(await impatient.summaries()).toSatisfy((all: { state: string }[]) => all.every((one) => one.state === "idle"));
     await impatient.close();
   });
+
+  test("a folder's commands are asked of pi once, then kept", async () => {
+    let asked = 0;
+    pi.process.request = async (command) => {
+      if (command.type !== "get_commands") return { sessionId: "probe" };
+      asked++;
+      return {
+        commands: [
+          { name: "skill:review", description: "Review the diff", source: "skill" },
+          { name: "automode", source: "extension" },
+          { nonsense: true },
+        ],
+      };
+    };
+    const response = await call(`/projects/${projectId}/commands`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      commands: [
+        { name: "automode", description: "", source: "extension" },
+        { name: "skill:review", description: "Review the diff", source: "skill" },
+      ],
+    });
+    // Asked in a pi that keeps no session file, in the project's folder.
+    expect(spawned).toEqual([{ cwd: join(dir, "work", "app"), args: ["--no-session"] }]);
+    await call(`/projects/${projectId}/commands`);
+    expect(asked).toBe(1);
+    expect((await call("/projects/nope/commands")).status).toBe(404);
+  });
 });

@@ -6,6 +6,7 @@ import {
   sessionTitle,
   startPiSession,
   usePiLists,
+  usePiCommands,
   usePiSession,
   usePiStatus,
   type PiLists,
@@ -46,6 +47,7 @@ export function PiView({ route, go }: { route: PiRoute; go: (route: PiRoute) => 
   const ready = status.status === "ready" && status.data.reachable;
   const lists = usePiLists(ready, route.projectId);
   const view = usePiSession(ready ? route.sessionId : null, lists.refresh);
+  const commands = usePiCommands(ready, route.projectId);
   const [startError, setStartError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
 
@@ -168,6 +170,7 @@ export function PiView({ route, go }: { route: PiRoute; go: (route: PiRoute) => 
                 waiting={state === "waiting"}
                 placeholder={route.sessionId ? "Tell pi what to do next" : "Tell pi what to do"}
                 label="Message pi"
+                commands={commands}
                 style={{ borderTop: "none", padding: 0 }}
               />
             </div>

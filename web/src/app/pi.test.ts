@@ -1,7 +1,8 @@
 // The stream reducer and the merge with the file — the two places a pi
 // transcript could draw a turn twice, lose one, or leave a tool spinning.
 import { describe, expect, test } from "bun:test";
-import { EMPTY_LIVE, applyPiEvent, mergeTurns, sessionTitle, type PiEvent, type PiTurn } from "./pi";
+import { filterSlashCommands } from "../kit/agent/Composer";
+import { EMPTY_LIVE, applyPiEvent, mergeTurns, piHash, piRouteFromHash, sessionTitle, type PiEvent, type PiTurn } from "./pi";
 
 const play = (events: PiEvent[]) => events.reduce(applyPiEvent, EMPTY_LIVE);
 const user: PiTurn = { id: "user:1", role: "user", blocks: [{ kind: "text", text: "go" }], at: null };
@@ -63,4 +64,24 @@ test("a session is titled by its name, else the first line of its first prompt",
   expect(sessionTitle({ name: "Refactor", firstPrompt: "x" })).toBe("Refactor");
   expect(sessionTitle({ name: null, firstPrompt: "Fix the bug\nand more" })).toBe("Fix the bug");
   expect(sessionTitle({ name: null, firstPrompt: null })).toBeNull();
+});
+
+test("the address names the folder and the session, the same on either frame", () => {
+  expect(piRouteFromHash("#/Pi/p%201/s1")).toEqual({ projectId: "p 1", sessionId: "s1" });
+  expect(piRouteFromHash("#/Pi/p1")).toEqual({ projectId: "p1", sessionId: null });
+  expect(piRouteFromHash("#/Pi")).toEqual({ projectId: null, sessionId: null });
+  expect(piRouteFromHash("#/Workflows/x")).toBeNull();
+  expect(piRouteFromHash("")).toBeNull();
+  expect(piHash({ projectId: "p 1", sessionId: "s1" })).toBe("#/Pi/p%201/s1");
+  expect(piHash({ projectId: "p1", sessionId: null })).toBe("#/Pi/p1");
+  expect(piHash({ projectId: null, sessionId: null })).toBe("#/Pi");
+});
+
+test("the picker follows a pi skill's name through its colon", () => {
+  const commands = [
+    { name: "skill:code-review", description: "Review code" },
+    { name: "automode-classifier", description: "" },
+  ];
+  expect(filterSlashCommands("/skill:co", commands)?.matches.map((c) => c.name)).toEqual(["skill:code-review"]);
+  expect(filterSlashCommands("/auto", commands)?.matches.map((c) => c.name)).toEqual(["automode-classifier"]);
 });

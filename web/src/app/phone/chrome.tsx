@@ -1,70 +1,39 @@
 // What every phone screen has in common.
 //
-// The four screens the design draws at 390px share a frame, a header, a title
-// block and a tab bar, and differ only in what sits between the title and the
-// bar. Extracted here so a change to the frame is one change rather than four,
-// and so the tab bar's destinations are named in exactly one place — a screen
-// that disagreed with the others about what the phone can reach would be a bug
-// nobody notices until they tap it.
-import { useContext, type CSSProperties, type ReactNode } from "react";
-import { AskDock, Chip, TabBar } from "../../kit";
+// The screens share a frame, a header and the way between them, and differ
+// only in what sits under the header. Extracted here so a change to the frame
+// is one change, and so the phone's destinations are named in exactly one
+// place — a screen that disagreed with the others about what the phone can
+// reach would be a bug nobody notices until they tap it.
+import { useContext, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { AskDock, RailGroup, RailItem } from "../../kit";
 import { useInstalled } from "../frame";
 import { ChatSessionContext } from "../ChatSession";
 import { VoiceIndicator } from "../VoiceIndicator";
 
 /**
- * The five destinations, in the order the bar draws them.
+ * Everywhere the phone can go, grouped as the desktop rail groups it.
  *
- * Chat is first and it is a tab, which is the design's own arrangement — the
- * ask button is a way to SAY something from wherever you are, not the way to
- * get to the conversation. Building it as the only route was a guess, and a
- * wrong one; the disc is an `AskDock` now and this is the door.
+ * This was a five-entry bar along the bottom, with the other destinations
+ * behind a row of chips on the screen each was filed under. Nine places do not
+ * fit a 390px bar, and the filing had to be learned: Pi was a chip on
+ * Workflows. So the bar is gone and the list is the rail's own, behind the
+ * menu button in the header — every destination is one tap from the drawer
+ * and is called what the desktop calls it.
  *
- * The rail carries seven on the desktop. The design deletes two of them here
- * rather than shrinking them: Reminders and Recommendations have no phone
- * screen drawn, and the aside they lived beside disappears below 700px. They
- * are absent, not hidden — nothing on the phone claims they exist.
+ * Screening has no phone screen drawn, so it is absent, not hidden.
  */
-export const PHONE_TABS = ["Chat", "Activity", "Calendar", "Things I know", "Workflows"] as const;
-export type PhoneBarTab = (typeof PHONE_TABS)[number];
+export const PHONE_NAV = [
+  { label: "Today", items: ["Chat", "Activity", "Calendar", "Reminders"] },
+  { label: "Memory", items: ["Things I know", "Recommendations", "Collections"] },
+  { label: "Automation", items: ["Workflows", "Pi"] },
+] as const;
 
-/**
- * Every destination the phone can reach — the desktop's seven.
- *
- * Reminders and Recommendations have no bar entry of their own: seven labels
- * do not fit a 390px bar, and the design's tab bar was drawn with five. They
- * sit where the rail already groups them — Reminders under Today beside the
- * Calendar, Recommendations under Memory beside the store — and each pair is
- * one bar entry with a segment row under the header to move between them. A
- * navigation effect naming either is followed, not dropped.
- */
-export type PhoneTab = PhoneBarTab | "Reminders" | "Recommendations" | "Collections" | "Pi";
+export type PhoneTab = (typeof PHONE_NAV)[number]["items"][number];
 
-/** Which bar entry lights for each destination. */
-export const BAR_OF: Record<PhoneTab, PhoneBarTab> = {
-  Chat: "Chat",
-  Activity: "Activity",
-  Calendar: "Calendar",
-  Reminders: "Calendar",
-  "Things I know": "Things I know",
-  Recommendations: "Things I know",
-  Collections: "Things I know",
-  Workflows: "Workflows",
-  // Automation, like Workflows: the other thing that runs without you.
-  Pi: "Workflows",
-};
+const DESTINATIONS: readonly string[] = PHONE_NAV.flatMap((group) => [...group.items]);
 
-export const isPhoneTab = (view: string): view is PhoneTab => view in BAR_OF;
-
-/** What the bar calls each one. "Things I know" is the rail's name for the
- *  store and does not fit a quarter of 390px, so the bar says Memory. */
-const TAB_LABEL: Record<PhoneBarTab, string> = {
-  Chat: "Chat",
-  Activity: "Activity",
-  Calendar: "Calendar",
-  "Things I know": "Memory",
-  Workflows: "Workflows",
-};
+export const isPhoneTab = (view: string): view is PhoneTab => DESTINATIONS.includes(view);
 
 /**
  * The design's phone frame is 390×844.
@@ -87,11 +56,14 @@ export const phoneFrame = (): CSSProperties => ({
   boxSizing: "border-box",
   width: "100%",
   // dvh rather than vh: on iOS the visible height changes as the URL bar
-  // collapses, and vh is the taller of the two, which hides the tab bar.
+  // collapses, and vh is the taller of the two, which hides the bottom edge.
   height: "100dvh",
   overflow: "hidden",
   display: "flex",
   flexDirection: "column",
+  // The home indicator sits over the bottom edge once installed; whatever a
+  // screen ends in — a composer, the last row of a list — stops above it.
+  paddingBottom: "var(--phone-foot)",
   background: "var(--surface-app)",
   color: "var(--text-2)",
   border: "none",
@@ -100,8 +72,8 @@ export const phoneFrame = (): CSSProperties => ({
   font: "var(--text-body)",
 });
 
-/** The frame, the header, and the tab bar. Everything a screen passes as
- *  children scrolls or sits between them. */
+/** The frame, the header, and the drawer behind its menu button. Everything a
+ *  screen passes as children scrolls or sits under the header. */
 export function PhoneScreen({
   meta,
   tab,
@@ -119,8 +91,8 @@ export function PhoneScreen({
    * Every screen gets the disc, because the design puts one on every screen:
    * asking is not a destination you navigate to, it is something you do from
    * wherever you already are. It is not how you REACH Chat — that is the first
-   * tab — and the dock says so before you type: "Sending starts a new
-   * conversation."
+   * entry in the drawer — and the dock says so before you type: "Sending
+   * starts a new conversation."
    */
   onAsk?: (text: string) => void;
   children?: ReactNode;
@@ -128,23 +100,49 @@ export function PhoneScreen({
   const installed = useInstalled();
   const session = useContext(ChatSessionContext);
   const voiceBusy = session && (session.voice.active || session.voice.status === "connecting");
+  const [menu, setMenu] = useState(false);
   return (
     <div data-frame="phone" data-installed={installed ? "" : undefined} style={phoneFrame()}>
       <header
         style={{
           display: "flex",
           alignItems: "center",
-          gap: "var(--sp-5)",
+          gap: "var(--sp-4)",
           // The status bar and the notch sit over the header once installed, so
-          // the header owns the inset. It is 0 in a browser tab.
-          padding: "calc(var(--sp-8) + var(--safe-top)) var(--gutter-phone) var(--sp-6)",
+          // the header owns the inset. It is 0 in a browser tab. The button is
+          // a full touch target, so the row is padded less than it was and the
+          // button is pulled left until its lines sit on the gutter.
+          padding: "calc(var(--sp-5) + var(--safe-top)) var(--gutter-phone) var(--sp-3)",
           flexShrink: 0,
         }}
       >
-        {/* The product name beside two geometric marks. There is no logo in
-            this system and drawing one would read as foreign immediately. */}
-        <span aria-hidden="true" style={{ width: 11, height: 11, borderRadius: "50%", background: "var(--signal-rust)" }} />
-        <span aria-hidden="true" style={{ width: 11, height: 11, background: "var(--accent)" }} />
+        <button
+          type="button"
+          aria-label="Menu"
+          aria-haspopup="dialog"
+          aria-expanded={menu}
+          onClick={() => setMenu(true)}
+          style={{
+            all: "unset",
+            boxSizing: "border-box",
+            cursor: "pointer",
+            width: "var(--touch)",
+            height: "var(--touch)",
+            marginLeft: -12,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 5,
+            flexShrink: 0,
+          }}
+        >
+          {/* Three rules. There are no icons in this system; a line is one of
+              the things it does draw. */}
+          {[0, 1, 2].map((line) => (
+            <span key={line} aria-hidden="true" style={{ width: 20, height: 1.5, background: "var(--text-2)" }} />
+          ))}
+        </button>
         <span style={{ font: "var(--text-title)", color: "var(--text-1)" }}>Solenoid</span>
         {meta ? (
           <span
@@ -166,38 +164,131 @@ export function PhoneScreen({
       {onAsk && !voiceBusy ? <AskDock onSend={onAsk} /> : null}
       {session && tab !== "Chat" ? <VoiceIndicator voice={session.voice} phone onReturn={() => onTab("Chat")} /> : null}
 
-      <TabBar
-        items={PHONE_TABS.map((label) => ({ label: TAB_LABEL[label], selected: label === BAR_OF[tab] }))}
-        onSelect={(_item, index) => {
-          const next = PHONE_TABS[index];
-          if (next) onTab(next);
+      <PhoneDrawer
+        open={menu}
+        tab={tab}
+        onClose={() => setMenu(false)}
+        onTab={(next) => {
+          setMenu(false);
+          onTab(next);
         }}
-        style={{ flexShrink: 0 }}
       />
     </div>
   );
 }
 
 /**
- * Two destinations behind one bar entry, and the way between them.
+ * The way between screens: the desktop's rail, kept off-screen to the left
+ * until the menu button asks for it.
  *
- * Drawn under the header and above the title, so the title still says which
- * one you are on. The row is the same chips every list filter uses; what makes
- * it a switch rather than a filter is that the whole screen changes.
+ * It is always in the document and slides, rather than being mounted when
+ * opened, so it can move; `inert` is what keeps a closed one out of the tab
+ * order and away from a screen reader. The rest of the screen is dimmed and is
+ * one large close button — the one place this system puts a scrim, because a
+ * drawer beside a live, tappable screen reads as two screens.
  */
-export function PhoneSegments({ items }: { items: readonly { label: string; selected: boolean; onSelect: () => void }[] }) {
+function PhoneDrawer({
+  open,
+  tab,
+  onClose,
+  onTab,
+}: {
+  open: boolean;
+  tab: PhoneTab;
+  onClose: () => void;
+  onTab: (tab: PhoneTab) => void;
+}) {
+  const close = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    close.current?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   return (
-    <div role="tablist" style={{ display: "flex", gap: "var(--sp-2)", padding: "0 var(--gutter-phone) var(--sp-6)", flexShrink: 0 }}>
-      {items.map((item) => (
-        <Chip
-          key={item.label}
-          selected={item.selected}
-          onClick={item.onSelect}
-          style={{ flexShrink: 0, minHeight: 34 }}
-        >
-          {item.label}
-        </Chip>
-      ))}
+    <div inert={!open} style={{ position: "absolute", inset: 0, zIndex: 20, pointerEvents: open ? "auto" : "none" }}>
+      <button
+        type="button"
+        aria-label="Close menu"
+        tabIndex={-1}
+        onClick={onClose}
+        style={{
+          all: "unset",
+          position: "absolute",
+          inset: 0,
+          background: "var(--surface-app)",
+          opacity: open ? 0.72 : 0,
+          transition: "opacity var(--dur) var(--ease)",
+        }}
+      />
+      <nav
+        role="dialog"
+        aria-modal="true"
+        aria-label="Menu"
+        style={{
+          position: "absolute",
+          top: 0,
+          bottom: 0,
+          left: 0,
+          width: "min(300px, 82%)",
+          boxSizing: "border-box",
+          display: "flex",
+          flexDirection: "column",
+          background: "var(--surface-panel)",
+          borderRight: "var(--border-strong)",
+          transform: open ? "none" : "translateX(-100%)",
+          transition: "transform var(--dur) var(--ease)",
+          padding: "calc(var(--sp-5) + var(--safe-top)) var(--sp-6) calc(var(--sp-8) + var(--phone-foot))",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: "var(--sp-5)", minHeight: "var(--touch)", padding: "0 var(--sp-3) var(--sp-3)", flexShrink: 0 }}>
+          {/* The product name beside two geometric marks. There is no logo in
+              this system and drawing one would read as foreign immediately. */}
+          <span aria-hidden="true" style={{ width: 11, height: 11, borderRadius: "50%", background: "var(--signal-rust)" }} />
+          <span aria-hidden="true" style={{ width: 11, height: 11, background: "var(--accent)" }} />
+          <span style={{ font: "var(--text-title)", color: "var(--text-1)" }}>Solenoid</span>
+          <button
+            ref={close}
+            type="button"
+            onClick={onClose}
+            style={{
+              all: "unset",
+              cursor: "pointer",
+              marginLeft: "auto",
+              minHeight: "var(--touch)",
+              display: "flex",
+              alignItems: "center",
+              font: "var(--text-mono-control)",
+              letterSpacing: "var(--tracking-control)",
+              textTransform: "uppercase",
+              color: "var(--text-3)",
+            }}
+          >
+            Close
+          </button>
+        </div>
+        <div style={{ flex: 1, minHeight: 0, overflow: "auto", display: "flex", flexDirection: "column", gap: "var(--sp-7)", paddingTop: "var(--sp-5)" }}>
+          {PHONE_NAV.map((group) => (
+            <RailGroup key={group.label} label={group.label}>
+              {group.items.map((label) => (
+                <RailItem
+                  key={label}
+                  label={label}
+                  selected={label === tab}
+                  onClick={() => onTab(label)}
+                  // A thumb, not a pointer: the rail's rows at touch height
+                  // and in the phone's own size.
+                  style={{ minHeight: "var(--touch)", font: "var(--text-phone-lede)", gap: "var(--sp-5)", padding: "0 var(--sp-4)" }}
+                />
+              ))}
+            </RailGroup>
+          ))}
+        </div>
+      </nav>
     </div>
   );
 }
@@ -231,7 +322,7 @@ export function PhoneRestraint({ children }: { children?: ReactNode }) {
 }
 
 /**
- * The scrolling body between the title and the tab bar.
+ * The scrolling body under the title.
  *
  * The foot is padded by `--phone-scroll-pad`, which is the ask button plus
  * clearance: the disc floats over the bottom-right of the list, so the last row

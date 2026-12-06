@@ -142,7 +142,7 @@ function Detail({
   const loaded = detail.status === "ready" && detail.data.id === item.id ? detail.data : null;
 
   return (
-    <Sheet label={KIND_LABEL[item.kind]} onClose={onClose} height="var(--sheet-h-short)" style={{ bottom: "var(--tabbar-total)" }}>
+    <Sheet label={KIND_LABEL[item.kind]} onClose={onClose} height="var(--sheet-h-short)">
       <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-3)" }}>
         <h2
           style={{

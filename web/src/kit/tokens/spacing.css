@@ -22,15 +22,15 @@
      because there is no column structure left to do the framing. */
   --touch: 44px;          /* minimum hit target on a phone */
   --gutter-phone: 22px;   /* single content gutter, edge to edge */
-  --safe-bottom: 26px;    /* home-indicator inset under the tab bar */
+  --safe-bottom: 26px;    /* home-indicator inset under a tab bar, for a frame that draws one */
+  --phone-foot: 0px;      /* what the OS draws over the bottom edge; nothing in a browser tab */
   --safe-top: 0px;        /* nothing above the header in a browser tab */
   --tabbar-h: 44px;       /* row height inside the tab bar, before insets */
   --fab: 56px;            /* floating ask button */
   --timeline-gap: 22px;   /* between timeline entries */
 
-  /* Derived, so nothing measures the tab bar by hand. */
-  --tabbar-total: calc(var(--sp-4) + var(--touch) + var(--safe-bottom));  /* 80px */
-  --ask-bottom: calc(var(--tabbar-total) + var(--sp-8));                  /* ask button clears the bar */
+  /* Derived, so nothing measures the foot by hand. */
+  --ask-bottom: calc(var(--phone-foot) + var(--sp-8));                    /* ask button clears the bottom edge */
   --phone-scroll-pad: calc(var(--fab) + var(--sp-11));                    /* last row clears the ask button */
   --sheet-h-short: 462px;   /* a detail that fits in one screen */
   --sheet-h: 640px;         /* the standard object sheet */
@@ -49,5 +49,6 @@
   :root {
     --safe-top: env(safe-area-inset-top, 0px);
     --safe-bottom: max(26px, env(safe-area-inset-bottom, 0px));
+    --phone-foot: env(safe-area-inset-bottom, 0px);
   }
 }

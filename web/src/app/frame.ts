@@ -84,6 +84,45 @@ export function usePhonePage(dusk: boolean): void {
   }, [dusk]);
 }
 
+/**
+ * Tell the installed frame how tall the window really is.
+ *
+ * An iPhone home-screen app is laid out from the top of the screen, under the
+ * status bar, but iOS 26 reports its viewport one status bar shorter than the
+ * screen: 100dvh ends that far above the bottom edge, about where the screen's
+ * corners start to curve, and the composer floats above an empty strip. When
+ * the page is under the status bar (the top inset is not 0) and the window is
+ * short of the screen by no more than a status bar, the screen's height is the
+ * true one and is published as --app-height for the frame.
+ *
+ * Both conditions are there so this stops by itself: a window that really does
+ * start below the status bar has no top inset, and a fixed iOS has no
+ * shortfall.
+ */
+export function useAppHeight(installed: boolean): void {
+  useEffect(() => {
+    if (!installed) return;
+    const root = document.documentElement;
+    const probe = document.createElement("div");
+    probe.style.cssText = "position:fixed;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top,0px)";
+    document.body.appendChild(probe);
+    const measure = () => {
+      const under = Number.parseFloat(getComputedStyle(probe).paddingTop) > 0;
+      const short = window.screen.height - window.innerHeight;
+      const portrait = window.innerHeight > window.innerWidth;
+      if (under && portrait && short > 0 && short <= 100) root.style.setProperty("--app-height", `${window.screen.height}px`);
+      else root.style.removeProperty("--app-height");
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => {
+      window.removeEventListener("resize", measure);
+      probe.remove();
+      root.style.removeProperty("--app-height");
+    };
+  }, [installed]);
+}
+
 /** A computed colour as #rrggbb. The tokens are oklch, which not every reader
  *  of a meta tag parses; a canvas does the conversion the browser would. */
 function asHex(colour: string): string | null {

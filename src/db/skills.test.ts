@@ -274,6 +274,16 @@ describe("skills tool group & GET /api/chat/skills route", () => {
       commit() {},
     };
 
+    // An input's default is a real value of its kind, or it is left out.
+    const withInput = (input: Record<string, unknown>) =>
+      createTool.schema.safeParse({ slug: "x-skill", title: "X", description: "d", instructions: "i", inputs: [{ name: "start", label: "From", ...input }] }).success;
+    expect(withInput({ kind: "text" })).toBe(true);
+    expect(withInput({ kind: "text", default: "today" })).toBe(true);
+    expect(withInput({ kind: "boolean", default: false })).toBe(true);
+    expect(withInput({ kind: "text", default: "false" })).toBe(false);
+    expect(withInput({ kind: "text", default: "" })).toBe(false);
+    expect(withInput({ kind: "number", default: "3" })).toBe(false);
+
     const initialList = (await listTool.execute({}, toolCtx)) as {
       skills: Array<{ slug: string }>;
     };

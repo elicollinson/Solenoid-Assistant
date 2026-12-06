@@ -31,9 +31,14 @@ const inputFieldSchema = z.union([
     label: z.string().min(1),
     kind: z.enum(["text", "number", "boolean"]),
     required: z.boolean().optional(),
-    default: paramValue.optional(),
+    default: paramValue
+      .optional()
+      .describe("The value a run gets when none is given, of the input's own kind. Leave the field out when there is no default: an optional input with none is simply absent from the run. Never the text 'false', 'none' or an empty string to mean no default."),
     help: z.string().optional(),
-  }),
+  }).refine(
+    (field) => field.default === undefined || (field.kind === "text" ? typeof field.default === "string" && !["", "false", "none", "null"].includes(field.default.trim().toLowerCase()) : typeof field.default === field.kind),
+    { message: "default must be a value of the input's kind. Leave default out when the input has none.", path: ["default"] },
+  ),
   z.strictObject({
     name: z.string().min(1),
     label: z.string().min(1),

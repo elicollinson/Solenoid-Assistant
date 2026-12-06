@@ -57,7 +57,7 @@ export function workflowSkill(db: Db, workflow: Pick<Workflow, "skillId" | "slug
   return named ? getSkillBySlug(db, named, { includeDisabled: true }) : undefined;
 }
 
-/** Whether a workflow is run by a skill rather than by code. */
+/** Whether a workflow has a skill behind it, which is what makes it something that can run. */
 export const isSkillWorkflow = (db: Db, workflow: Pick<Workflow, "skillId" | "slug">): boolean =>
   workflowSkill(db, workflow) !== undefined;
 
@@ -145,18 +145,17 @@ export function approveWorkflowTree(db: Db, slug: string, now: Date = new Date()
 }
 
 /**
- * Point each catalogued workflow that has moved to a skill at that skill.
+ * Point each catalogued workflow at the skill its entry names.
  *
  * Additive, like seeding the built-in skills it follows: a workflow already
  * linked is left alone, and so is one a person has approved. A workflow linked
  * here for the first time is approved at the revisions the skills ship with:
- * it is the same work the code workflow did, under the permissions it already
- * has. An edit to either skill afterwards asks for approval again.
+ * it is the work this build ships, under the permissions the row already has.
+ * An edit to either skill afterwards asks for approval again.
  */
 export function linkCatalogSkills(db: Db, now: Date = new Date()): { linked: string[] } {
   const linked: string[] = [];
   for (const entry of WORKFLOW_CATALOG) {
-    if (!entry.skill) continue;
     const [workflow] = db.select().from(s.workflows).where(eq(s.workflows.slug, entry.slug)).limit(1).all();
     const skill = getSkillBySlug(db, entry.skill, { includeDisabled: true });
     if (!workflow || !skill || workflow.skillId) continue;

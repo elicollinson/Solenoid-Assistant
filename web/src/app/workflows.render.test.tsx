@@ -11,6 +11,8 @@ import { createDb, runMigrations, type Db } from "../../../src/db";
 import { loadWorkflow, loadWorkflows, type WorkflowDetailPayload, type WorkflowsPayload } from "../../../src/db/queries/workflows";
 import { seedDesignFixtures } from "../../../src/db/seed/design";
 import { syncWorkflowCatalog } from "../../../src/workflows/sync";
+import { linkCatalogSkills } from "../../../src/workflows/v2/link";
+import { ensureBuiltinSkills } from "../../../src/db/skills";
 import { zonedTime } from "../../../src/db/seed/time";
 import { LogsPane, WorkflowDetail, type WorkflowEdits, type WorkflowTrigger } from "./WorkflowDetail";
 import { WorkflowsView } from "./WorkflowsView";
@@ -309,12 +311,14 @@ describe("one workflow", () => {
  * product does — the design's rows and the real ones share the surface, and the
  * difference between them has to read on screen rather than in a comment.
  */
-describe("a workflow with code behind it", () => {
+describe("a workflow with a skill behind it", () => {
   let runnable: WorkflowDetailPayload;
 
   beforeAll(() => {
     syncWorkflowCatalog(db, MORNING);
-    const found = loadWorkflow(db, "safety-classification", MORNING);
+    ensureBuiltinSkills(db, MORNING);
+    linkCatalogSkills(db, MORNING);
+    const found = loadWorkflow(db, "log-monitoring", MORNING);
     if (!found) throw new Error("the catalog did not reach the database");
     runnable = found;
   });
@@ -324,26 +328,26 @@ describe("a workflow with code behind it", () => {
     expect(runnable.runnable).toBe(true);
     expect(markup).toMatch(/<button[^>]*>Run<\/button>/);
     expect(markup).not.toMatch(/<button[^>]*disabled[^>]*>Run<\/button>/);
-    expect(markup).toContain("Chunk a piece of text");
+    expect(markup).toContain("Analyze all VictoriaLogs services together");
   });
 
   test("arriving from the table's Run draws the form, one field per argument", () => {
     const markup = drawn(runnable, "Summary", IDLE, true);
     expect(markup).toContain("Run this now");
-    expect(markup).toContain("Text to screen");
-    expect(markup).toContain("Words per chunk");
+    expect(markup).toContain("Dry run");
+    expect(markup).toContain("Preview incidents without publishing");
     // Prefilled with what the server would have fallen back to anyway.
-    expect(markup).toContain('value="40"');
+    expect(markup).toContain('value="false"');
     expect(markup).toMatch(/<button[^>]*>Run it<\/button>/);
   });
 
   test("a refusal is put in front of you rather than swallowed", () => {
-    const refused = { ...IDLE, error: "give me something to screen" };
+    const refused = { ...IDLE, error: "\"dryRun\" must be true or false" };
     expect(drawn(runnable, "Summary", refused)).toContain("I couldn&#x27;t start it.");
     // Inside the form while it is open, so the field it is about is still there.
     const inForm = drawn(runnable, "Summary", refused, true);
-    expect(inForm).toContain("give me something to screen");
-    expect(inForm).toContain("Text to screen");
+    expect(inForm).toContain("must be true or false");
+    expect(inForm).toContain("Dry run");
   });
 
   test("joins the table beside the design's rows, marked runnable", () => {
@@ -357,11 +361,9 @@ describe("a workflow with code behind it", () => {
       "log-monitoring",
       "message-extraction",
       "okf-reflection",
-      "safety-classification",
       "screenshot-ingestion",
-      "weather-briefing",
     ]);
-    expect(markup).toContain("Prompt-injection screen");
+    expect(markup).toContain("Service log monitoring");
     expect(markup).toContain("Never run");
     // And the fixtures are still there — this is additive, not a replacement.
     expect(markup).toContain("Q3 vendor reconciliation");

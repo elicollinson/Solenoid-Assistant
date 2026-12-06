@@ -117,7 +117,7 @@ function numberIn(raw: string | undefined, low: number, high: number): number | 
  * Everything the worker should be running, read fresh.
  *
  * Four things disqualify a schedule and each is reported rather than dropped:
- * the rule is disabled, the workflow is paused, there is no code behind the
+ * the rule is disabled, the workflow is paused, there is no skill behind the
  * slug, or the rule does not translate. A schedule that silently does nothing
  * is the failure this whole file exists to correct, so nothing here is allowed
  * to fail silently.
@@ -142,8 +142,8 @@ export function readSchedules(db: Db): ScheduleReading {
   const unusable: UnusableSchedule[] = [];
 
   for (const row of rows) {
-    if (!isRunnable(row.slug)) {
-      unusable.push({ scheduleId: row.scheduleId, slug: row.slug, reason: "there is no code behind it" });
+    if (!isRunnable(db, row.slug)) {
+      unusable.push({ scheduleId: row.scheduleId, slug: row.slug, reason: "there is no skill behind it" });
       continue;
     }
     const cron = rruleToCron(row.rrule);

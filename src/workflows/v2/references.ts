@@ -155,7 +155,7 @@ export function messageRangeResolver(read: ReadMessages = readAllTrustedMessageW
   };
 }
 
-/** The most text one synthesis is given. The code workflow's limit. */
+/** The most text one synthesis is given. */
 export const MAX_MEMORY_GROUP_CHARS = 32_000;
 
 /**

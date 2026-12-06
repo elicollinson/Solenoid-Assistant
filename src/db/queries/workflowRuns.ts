@@ -142,7 +142,7 @@ export function agentRunsOf(db: Db, runId: string): { parent: HeadlessRun; child
   return parent ? { parent, children: store.list({ rootId: runId, role: "child" }) } : undefined;
 }
 
-/** The skill tree behind a workflow, as the approval shows it. Null for one still run by code. */
+/** The skill tree behind a workflow, as the approval shows it. Null for one with no skill behind it. */
 export function skillTreeOf(db: Db, workflow: typeof s.workflows.$inferSelect): WorkflowSkillTree | null {
   const tree = workflowTree(db, workflow);
   if (!tree) return null;

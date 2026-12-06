@@ -21,8 +21,9 @@ export const workflows = sqliteTable("workflows", {
   lastRunId: text(),
   createdAt: tsReq(),
   /**
-   * The skill a run of this workflow is a run of. Null for a workflow still
-   * run by code in ../../workflows/registry.ts.
+   * The skill a run of this workflow is a run of. Null until the row is
+   * linked (../../workflows/v2/link.ts), and for a workflow with nothing
+   * behind it, which cannot run.
    */
   skillId: text().references(() => skills.id, { onDelete: "set null" }),
   /** Parameters bound to the skill, under any a trigger passes. */
@@ -241,12 +242,9 @@ export const runEffects = sqliteTable("run_effects", {
 ]);
 
 /**
- * Runs the clock wanted to start while the inference host was lent out.
- *
- * A row exists only while its run is `queued`: the worker deletes it as it
- * starts the run. Arguments live here rather than on the run because a running
- * or finished run has already written them into its first log lines, and this
- * is the only state in which they still have to be acted on.
+ * Unused. It held the arguments of a code-run workflow's run while that run
+ * waited out an inference hold. A run now waits as a queued `agent_runs` row,
+ * which carries its own parameters, so nothing reads or writes this table.
  */
 export const runQueue = sqliteTable("run_queue", {
   runId: text().primaryKey().references(() => workflowRuns.id, { onDelete: "cascade" }),
@@ -258,7 +256,8 @@ export const runQueue = sqliteTable("run_queue", {
 
 /**
  * "The Studio is busy with something else": while any of these is live, the
- * worker queues scheduled work instead of sending it to the model.
+ * worker leaves queued workflow runs unclaimed instead of sending them to the
+ * model.
  *
  * One row per holder rather than a flag, so two eval scripts that overlap do
  * not release each other. Every hold expires, so a script that crashes before

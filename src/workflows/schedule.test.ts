@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDb, runMigrations, ulid, type Db } from "../db";
 import * as s from "../db/schema";
+import { ensureBuiltinSkills } from "../db/skills";
 import { readSchedules, rruleToCron, scheduleFingerprint } from "./schedule";
 
 let dir: string;
@@ -20,6 +21,8 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "schedule-"));
   db = createDb(join(dir, "test.db"));
   runMigrations(db);
+  // What makes a slug something that can run: the skill its catalog entry names.
+  ensureBuiltinSkills(db);
 });
 
 afterEach(() => {
@@ -93,44 +96,44 @@ describe("rruleToCron", () => {
 
 describe("readSchedules", () => {
   test("hands back what can run, with the arguments to run it with", () => {
-    scheduled("weather-briefing", "FREQ=DAILY;BYHOUR=7;BYMINUTE=0", { args: { city: "San Francisco" } });
+    scheduled("log-monitoring", "FREQ=DAILY;BYHOUR=7;BYMINUTE=0", { args: { dryRun: true } });
     const { due, unusable } = readSchedules(db);
 
     expect(unusable).toEqual([]);
     expect(due).toHaveLength(1);
     expect(due[0]).toMatchObject({
-      slug: "weather-briefing",
+      slug: "log-monitoring",
       cron: "0 7 * * *",
-      args: { city: "San Francisco" },
+      args: { dryRun: true },
     });
   });
 
   test("a rule it cannot read is reported, not dropped", () => {
-    scheduled("weather-briefing", "FREQ=MONTHLY;BYMONTHDAY=1;BYHOUR=9");
+    scheduled("log-monitoring", "FREQ=MONTHLY;BYMONTHDAY=1;BYHOUR=9");
     const { due, unusable } = readSchedules(db);
 
     expect(due).toEqual([]);
     expect(unusable).toHaveLength(1);
     expect(unusable[0]).toMatchObject({
-      slug: "weather-briefing",
+      slug: "log-monitoring",
       reason: "this rule does not translate to cron: FREQ=MONTHLY;BYMONTHDAY=1;BYHOUR=9",
     });
     // Carried so the worker can clear its nextRunAt.
     expect(unusable[0]?.scheduleId).toBeTruthy();
   });
 
-  test("a schedule with no code behind it is reported too", () => {
+  test("a schedule with no skill behind it is reported too", () => {
     scheduled("not-a-real-workflow", "FREQ=DAILY;BYHOUR=3;BYMINUTE=0");
     const { due, unusable } = readSchedules(db);
 
     expect(due).toEqual([]);
-    expect(unusable[0]).toMatchObject({ slug: "not-a-real-workflow", reason: "there is no code behind it" });
+    expect(unusable[0]).toMatchObject({ slug: "not-a-real-workflow", reason: "there is no skill behind it" });
   });
 
   // Disabled and paused are the two ways to mean "not now", and neither is a
   // fault, so neither is reported as one.
   test("a disabled rule and a paused workflow are simply absent", () => {
-    scheduled("weather-briefing", "FREQ=DAILY;BYHOUR=7;BYMINUTE=0", { enabled: false });
+    scheduled("log-monitoring", "FREQ=DAILY;BYHOUR=7;BYMINUTE=0", { enabled: false });
     scheduled("message-extraction", "FREQ=DAILY;BYHOUR=3;BYMINUTE=0", { paused: true });
     expect(readSchedules(db)).toEqual({ due: [], unusable: [] });
   });
@@ -156,7 +159,7 @@ describe("scheduleFingerprint", () => {
   // job twice a minute.
   test("does not depend on the order rows come back in", () => {
     scheduled("message-extraction", "FREQ=DAILY;BYHOUR=3;BYMINUTE=0");
-    scheduled("weather-briefing", "FREQ=DAILY;BYHOUR=7;BYMINUTE=0");
+    scheduled("log-monitoring", "FREQ=DAILY;BYHOUR=7;BYMINUTE=0");
     const reading = readSchedules(db);
     const reversed = { ...reading, due: [...reading.due].reverse() };
     expect(scheduleFingerprint(reversed)).toBe(scheduleFingerprint(reading));

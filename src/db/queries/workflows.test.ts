@@ -202,10 +202,10 @@ describe("over HTTP", () => {
   /**
    * Starting one, and the four ways it is refused.
    *
-   * Only the refusals are exercised here: every workflow with code behind it
-   * reaches a model, and the seeded rows have none — which is exactly what
-   * makes them the right subject for "this cannot be started". The accepted
-   * path is in src/workflows/runner.test.ts, against a substituted body.
+   * Only the refusals are exercised here: the seeded rows have no skill behind
+   * them, which is exactly what makes them the right subject for "this cannot
+   * be started". The accepted path is in src/workflows/runner.test.ts and
+   * src/workflows/v2/routes.test.ts.
    */
   const start = (slug: string, body: unknown = {}) =>
     new Elysia().use(createUiRoutes(() => db)).handle(
@@ -216,10 +216,10 @@ describe("over HTTP", () => {
       }),
     );
 
-  test("a workflow with no code behind it is refused, and says so", async () => {
+  test("a workflow with no skill behind it is refused, and says so", async () => {
     const response = await start("vendor-reconciliation");
     expect(response.status).toBe(409);
-    expect(((await response.json()) as { error: string }).error).toContain("no code behind it");
+    expect(((await response.json()) as { error: string }).error).toContain("no skill behind it");
   });
 
   test("starting something that does not exist is the same 404", async () => {

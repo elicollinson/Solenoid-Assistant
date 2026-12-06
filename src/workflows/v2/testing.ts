@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatMessage, ChatOptions, ChatProvider } from "@elicollinson/solenoid-engine";
 import { eq } from "drizzle-orm";
-import { createDb, runMigrations, type Db } from "../../db";
+import { createDb, runMigrations, ulid, type Db } from "../../db";
 import * as s from "../../db/schema";
 import { ensureBuiltinSkills } from "../../db/skills";
 import { assetPath } from "../../sources/assets";
@@ -90,6 +90,22 @@ export interface TestWorld {
 }
 
 export const NOW = new Date("2026-11-30T15:00:00Z");
+
+/**
+ * A workflow the catalog does not name: a row with a daily schedule, no rule
+ * of its own and no skill behind it. For tests of what can be changed about
+ * any row, since every catalogued workflow ships with a permission already
+ * seeded and counts of them would be counting that.
+ */
+export function addPlainWorkflow(db: Db, slug: string, now: Date = new Date()): string {
+  const id = ulid(now.getTime());
+  db.insert(s.entities).values({ id, kind: "workflow", createdAt: now, updatedAt: now }).run();
+  db.insert(s.workflows).values({ id, slug, name: slug, triggerKind: "schedule", createdAt: now }).run();
+  db.insert(s.workflowSchedules)
+    .values({ id: ulid(now.getTime()), workflowId: id, rrule: "FREQ=DAILY;BYHOUR=7;BYMINUTE=0", label: "Daily, 07:00", enabled: true })
+    .run();
+  return id;
+}
 
 /**
  * A migrated database with the catalog synced, the built-in skills seeded and

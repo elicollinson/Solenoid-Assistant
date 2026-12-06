@@ -12,25 +12,21 @@ import { loadRecommendation, loadRecommendations } from "../../db/queries/recomm
 import { loadReminder, loadReminders } from "../../db/queries/reminders";
 import { loadWorkflow, loadWorkflows } from "../../db/queries/workflows";
 import {
-  NoSuchWorkflowDecisionError,
   NoSuchWorkflowError,
   grantWorkflowPermission,
-  readDeferredWrite,
-  settleDeferredWrite,
   setWorkflowInstructions,
   setWorkflowPaused,
 } from "../../db/mutations/workflows";
-import { autoSettleWorkflowWrites, runDeferredWrite } from "../../workflows/deferred";
 import {
   NoSuchRecommendationError,
   RecommendationSettledError,
   answerRecommendation,
 } from "../../db/mutations/recommendations";
-import { WorkflowArgsError } from "../../workflows/registry";
 import {
   NotRunnableError,
   NotRunningError,
   UnknownWorkflowError,
+  WorkflowArgsError,
   continueWorkflow,
   requestWorkflowRun,
   stopWorkflow,
@@ -48,9 +44,9 @@ import { answerRunPermission, readRunPermission } from "../../workflows/v2/runs"
  * detail pane can change — start a run, stop it, pause the workflow, and
  * rewrite its standing instruction.
  *
- * Starting answers 202 and the id of a run that is already under way rather
- * than holding the request open: a screenshot sweep outlives any sensible
- * timeout, and the screen it came from is already reading run state on a timer.
+ * Starting answers 202 and the id of a run queued for the worker rather than
+ * holding the request open: a screenshot sweep outlives any sensible timeout,
+ * and the screen it came from is already reading run state on a timer.
  * The other three answer with what they set and leave the caller to re-read,
  * because that same timer is about to ask anyway.
  *
@@ -58,13 +54,13 @@ import { answerRunPermission, readRunPermission } from "../../workflows/v2/runs"
  * instead of the real one.
  */
 /**
- * The deferred writes being made right now, by decision id.
+ * The paused writes being answered right now, by run and capability.
  *
- * A double click is two requests, and both read the same open decision before
+ * A double click is two requests, and both read the same open question before
  * either has settled it — so the row is not enough on its own and this is the
- * thing that actually stops the tool running twice. Module-level for the same
- * reason `inFlight` is in ../../workflows/runner.ts: what is in flight is a
- * property of the process, not of a request or of the database.
+ * thing that actually stops one answer being given twice. Module-level because
+ * what is in flight is a property of the process, not of a request or of the
+ * database.
  */
 const answering = new Set<string>();
 
@@ -202,11 +198,14 @@ export function createUiRoutes(
         try {
           const started = requestWorkflowRun(resolveDb(), params.slug, body?.args ?? {});
           set.status = 202;
-          return { runId: started.runId, ordinal: started.ordinal, label: `Run ${started.ordinal}`, queued: started.queued };
+          // Always queued: the worker starts it, so the screen is never told a
+          // run is going before one is.
+          return { runId: started.runId, ordinal: started.ordinal, label: `Run ${started.ordinal}`, queued: true };
         } catch (error) {
-          // Four refusals, and each one is a different thing to say on screen:
-          // no such workflow, nothing behind it, you paused it, or the
-          // arguments are wrong. A 502 would collapse all four into "it broke".
+          // Each refusal is a different thing to say on screen: no such
+          // workflow, nothing behind it, you paused it, a run is still going,
+          // its skills need approving, or the arguments are wrong. A 502 would
+          // collapse them all into "it broke".
           if (error instanceof UnknownWorkflowError) {
             set.status = 404;
             return { error: error.message };
@@ -226,10 +225,8 @@ export function createUiRoutes(
       {
         params: t.Object({ slug: t.String() }),
         body: t.Optional(t.Object({ args: t.Optional(t.Record(t.String(), t.Unknown())) })),
-        detail: { summary: "Start a run of one workflow and answer with the run it opened" },
+        detail: { summary: "Queue a run of one workflow for the worker and answer with the run it opened" },
         response: {
-          // `queued` was computed and then dropped by this schema, so the
-          // screen was never told a run was waiting rather than going.
           202: t.Object({ runId: t.String(), ordinal: t.Number(), label: t.String(), queued: t.Boolean() }),
           400: t.Object({ error: t.String() }),
           404: t.Object({ error: t.String() }),
@@ -391,9 +388,6 @@ export function createUiRoutes(
             mode: body.mode,
             by: "user",
           });
-          if (body.mode === "allow") {
-            await autoSettleWorkflowWrites(db, params.slug, body.capability);
-          }
           return { ok: true };
         } catch (error) {
           if (error instanceof NoSuchWorkflowError) {
@@ -458,99 +452,29 @@ export function createUiRoutes(
       "/api/workflows/decisions",
       async ({ body, set }) => {
         const db = resolveDb();
-        // One of the three answers to a paused write in a skill-run workflow.
+        // One of the three answers to a paused write in a workflow run.
         // Nothing is run here: the answer is written down and the subagents
         // waiting on it are released to the worker, or failed.
         const permission = readRunPermission(db, body.actionId);
-        if (permission) {
-          if (!permission.open) {
-            set.status = 409;
-            return { error: "That has already been answered. Re-read; the workflow says what was chosen." };
-          }
-          if (answering.has(`${permission.runId}:${permission.capability}`)) {
-            set.status = 409;
-            return { error: "That is being answered right now. Re-read in a moment." };
-          }
-          answering.add(`${permission.runId}:${permission.capability}`);
-          try {
-            const answered = await answerRunPermission(await workflowCommands(db), db, body.actionId);
-            return { ran: permission.choice !== "deny", outcome: answered.outcome };
-          } finally {
-            answering.delete(`${permission.runId}:${permission.capability}`);
-          }
-        }
-        const call = readDeferredWrite(db, body.actionId);
-        if (!call) {
+        if (!permission) {
           set.status = 404;
-          return { error: `No deferred write is waiting on action ${body.actionId}` };
+          return { error: `No paused write is waiting on action ${body.actionId}` };
         }
-        // Answered already — in another tab, or by this one a moment ago. The
-        // call runs before the outcome is recorded, so without this a replayed
-        // actionId is a SECOND real write, and the 409 arrives from the settle
-        // afterwards, too late to have prevented anything.
-        if (!call.open) {
+        if (!permission.open) {
           set.status = 409;
-          return { error: `That write has already been answered. Re-read; the feed says what was chosen.` };
+          return { error: "That has already been answered. Re-read; the workflow says what was chosen." };
         }
-        // And the same question asked twice at once, which the row above cannot
-        // see: both requests read `open` before either settles. One claim per
-        // decision, held across the call, released whatever happens — the same
-        // shape `inFlight` takes in ../../workflows/runner.ts, and for the same
-        // reason. In-process because this route lives in one process; the row
-        // check above is what survives a restart.
-        if (answering.has(call.decisionId)) {
+        const claim = `${permission.runId}:${permission.capability}`;
+        if (answering.has(claim)) {
           set.status = 409;
-          return { error: "That write is being made right now. Re-read in a moment for what it did." };
+          return { error: "That is being answered right now. Re-read in a moment." };
         }
-        answering.add(call.decisionId);
-
+        answering.add(claim);
         try {
-          // "Leave it" settles without running anything. Nothing was written
-          // when the run wanted to, and nothing is written now.
-          if (!call.approves) {
-            settleDeferredWrite(db, {
-              decisionId: call.decisionId,
-              actionId: body.actionId,
-              ran: false,
-              outcome: "You left it. Nothing was written.",
-            });
-            return { ran: false, outcome: "You left it. Nothing was written." };
-          }
-
-          // The call FIRST, its outcome second. A crash between the two leaves
-          // a question still open over a write that happened, which you can
-          // read and act on — where the reverse leaves the record claiming a
-          // write that never did.
-          const result = await runDeferredWrite(
-            db,
-            { runId: call.runId, tool: call.tool, args: call.args },
-            // Just the handle, as ../routes/chat.ts builds its agent. The OKF
-            // group falls back to the bundle this module ships beside, which
-            // is the same one the run that deferred this was writing to.
-            { db },
-          );
-          settleDeferredWrite(db, {
-            decisionId: call.decisionId,
-            actionId: body.actionId,
-            ran: result.ran,
-            outcome: result.summary,
-            detail: result.detail ?? null,
-            tool: call.tool,
-            args: call.args,
-            durationMs: result.durationMs,
-            failed: !result.ran,
-          });
-          return { ran: result.ran, outcome: result.summary };
-        } catch (error) {
-          if (error instanceof NoSuchWorkflowDecisionError) {
-            // Answered between the check above and the settle below. Not a
-            // failure on this end: re-read and the feed says what was chosen.
-            set.status = 409;
-            return { error: error.message };
-          }
-          throw error;
+          const answered = await answerRunPermission(await workflowCommands(db), db, body.actionId);
+          return { ran: permission.choice !== "deny", outcome: answered.outcome };
         } finally {
-          answering.delete(call.decisionId);
+          answering.delete(claim);
         }
       },
       {
@@ -558,14 +482,14 @@ export function createUiRoutes(
           actionId: t.String({
             minLength: 1,
             description:
-              "The id of the button that was pressed. Never a boolean and never the tool name: " +
-              "a client that could post its own call could run something nobody deferred.",
+              "The id of the button that was pressed. Never a boolean and never the capability: " +
+              "the button says which run and which paused write it answers.",
           }),
         }),
         detail: {
           summary:
-            "Answer a write a workflow deferred, running it if you say so. The rule is checked " +
-            "again first, so a capability narrowed since it was asked is refused now.",
+            "Answer a write a workflow run is paused on: allow it for this run, allow it always, or deny it. " +
+            "Nothing runs here; the worker releases the subagents waiting on the answer, or fails them.",
         },
         response: {
           200: t.Object({ ran: t.Boolean(), outcome: t.String() }),

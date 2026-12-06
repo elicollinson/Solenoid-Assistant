@@ -55,8 +55,8 @@ describe("seeding", () => {
 
   test("gives a workflow the catalog's schedule when it has none", () => {
     syncWorkflowCatalog(db);
-    // The catalog ships this one at 07:00.
-    expect(scheduleFor("weather-briefing")?.rrule).toBe("FREQ=DAILY;BYHOUR=7;BYMINUTE=0");
+    // The catalog ships this one hourly.
+    expect(scheduleFor("log-monitoring")?.rrule).toBe("FREQ=HOURLY;BYMINUTE=0");
   });
 
   test("ships message-extraction unscheduled, and does not invent one", () => {
@@ -94,12 +94,12 @@ describe("what a restart must not do", () => {
     syncWorkflowCatalog(db);
     db.update(s.workflowSchedules)
       .set({ rrule: "FREQ=DAILY;BYHOUR=5;BYMINUTE=30", label: "Daily, 05:30" })
-      .where(eq(s.workflowSchedules.workflowId, idOf("weather-briefing")))
+      .where(eq(s.workflowSchedules.workflowId, idOf("log-monitoring")))
       .run();
 
     syncWorkflowCatalog(db);
 
-    expect(scheduleFor("weather-briefing")).toEqual({
+    expect(scheduleFor("log-monitoring")).toEqual({
       rrule: "FREQ=DAILY;BYHOUR=5;BYMINUTE=30",
       label: "Daily, 05:30",
     });
@@ -107,10 +107,10 @@ describe("what a restart must not do", () => {
 
   test("nor does it un-pause, re-enable, or forget the arguments", () => {
     syncWorkflowCatalog(db);
-    const id = idOf("weather-briefing");
+    const id = idOf("log-monitoring");
     db.update(s.workflows).set({ pausedAt: new Date() }).where(eq(s.workflows.id, id)).run();
     db.update(s.workflowSchedules)
-      .set({ enabled: false, args: { city: "Lisbon" } })
+      .set({ enabled: false, args: { dryRun: true } })
       .where(eq(s.workflowSchedules.workflowId, id))
       .run();
 
@@ -118,7 +118,7 @@ describe("what a restart must not do", () => {
 
     const after = db.select().from(s.workflowSchedules).where(eq(s.workflowSchedules.workflowId, id)).get();
     expect(after?.enabled).toBe(false);
-    expect(after?.args).toEqual({ city: "Lisbon" });
+    expect(after?.args).toEqual({ dryRun: true });
     expect(db.select().from(s.workflows).where(eq(s.workflows.id, id)).get()?.pausedAt).not.toBeNull();
   });
 });
@@ -168,9 +168,9 @@ describe("describeDrift", () => {
     expect(drift.unrunnable).toEqual([]);
   });
 
-  test("names a live schedule with no code behind it — the silent kind of broken", () => {
+  test("names a live schedule with no skill behind it — the silent kind of broken", () => {
     syncWorkflowCatalog(db);
-    expect(describeDrift(db, () => false).unrunnable).toContain("weather-briefing");
+    expect(describeDrift(db, () => false).unrunnable).toContain("log-monitoring");
     expect(describeDrift(db, () => true).unrunnable).toEqual([]);
   });
 

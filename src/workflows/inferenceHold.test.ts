@@ -1,51 +1,31 @@
-// Lending the inference host out: holds, the queue they fill, and the routes
-// another machine's scripts call. The workflow body is substituted, as in
-// runner.test.ts; what is under test is when work waits and in what order it
-// comes back.
+// Lending the inference host out: holds, what they report, and the routes
+// another machine's scripts call. That the worker's queue claims nothing while
+// one is live is ./v2/runtime.test.ts's to check.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { z } from "zod";
 import { createDb, runMigrations, type Db } from "../db";
 import * as s from "../db/schema";
 import { createInferenceRoutes } from "../http/routes/inference";
 import { chatBusy, holdForChat, holdInference, inferenceHeld, inferenceStatus, releaseForChat, releaseInference, type InferenceHoldStatus } from "./inferenceHold";
-import { applyRunGuidance } from "../core/runGuidance";
-import type { RunnableWorkflow } from "./registry";
-import { cancelWorkflowRun, nextQueuedRun, queueWorkflowRun, requestWorkflowRun, startQueuedRun } from "./runner";
+import { ensureBuiltinSkills } from "../db/skills";
+import { requestWorkflowRun } from "./runner";
 import { syncWorkflowCatalog } from "./sync";
+import { linkCatalogSkills } from "./v2/link";
 
 let dir: string;
 let db: Db;
-const ran: string[] = [];
-const guided: (string | undefined)[] = [];
-
-const lookup = (slug: string): RunnableWorkflow | undefined =>
-  slug === "weather-briefing"
-    ? {
-        slug,
-        schema: z.object({ city: z.string().min(1) }),
-        execute: (async ({ city }: { city: string }) => {
-          ran.push(city);
-          guided.push(applyRunGuidance([]).at(-1)?.content);
-          return { output: { city }, effects: [], prose: [] };
-        }) as RunnableWorkflow["execute"],
-      }
-    : undefined;
-
 const at = (minutes: number) => new Date(Date.UTC(2026, 9, 24, 3, minutes));
-const runState = (runId: string) =>
-  db.select({ state: s.workflowRuns.state }).from(s.workflowRuns).where(eq(s.workflowRuns.id, runId)).all()[0]?.state;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "solenoid-hold-"));
   db = createDb(join(dir, "test.db"));
   runMigrations(db);
   syncWorkflowCatalog(db);
-  ran.length = 0;
-  guided.length = 0;
+  ensureBuiltinSkills(db);
+  linkCatalogSkills(db);
 });
 
 afterEach(() => {
@@ -106,68 +86,16 @@ describe("a chat turn's own hold", () => {
   });
 });
 
-describe("the queue", () => {
-  test("keeps each firing, folds identical ones, and drains oldest first", async () => {
-    const lisbon = queueWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, { now: at(0), lookup });
-    const again = queueWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, { now: at(1), lookup });
-    const porto = queueWorkflowRun(db, "weather-briefing", { city: "Porto" }, { now: at(2), lookup });
-    expect(again).toEqual({ ...lisbon, coalesced: true });
-    expect(porto.coalesced).toBe(false);
-    expect(runState(lisbon.runId)).toBe("queued");
-    expect(inferenceStatus(db).queued).toBe(2);
-
-    for (let runId = nextQueuedRun(db); runId; runId = nextQueuedRun(db)) {
-      await startQueuedRun(db, runId, { now: at(30), lookup })?.settled;
-    }
-    expect(ran).toEqual(["Lisbon", "Porto"]);
-    expect(runState(lisbon.runId)).toBe("done");
-    expect(inferenceStatus(db).queued).toBe(0);
-  });
-
-  test("re-checks a run as it leaves, and writes down why one cannot start", () => {
-    const queued = queueWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, { now: at(0), lookup });
-    db.update(s.workflows).set({ pausedAt: at(1) }).where(eq(s.workflows.slug, "weather-briefing")).run();
-    expect(startQueuedRun(db, queued.runId, { now: at(2), lookup })).toBeUndefined();
-    const [run] = db.select().from(s.workflowRuns).where(eq(s.workflowRuns.id, queued.runId)).all();
-    expect(run?.state).toBe("cancelled");
-    expect(run?.error).toContain("you paused it");
-    expect(nextQueuedRun(db)).toBeUndefined();
-  });
-
-  test("lets a person take a run off the queue before it starts", () => {
-    const queued = queueWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, { now: at(0), lookup });
-    cancelWorkflowRun(db, queued.runId, at(1));
-    expect(runState(queued.runId)).toBe("cancelled");
-    expect(nextQueuedRun(db)).toBeUndefined();
-    expect(ran).toEqual([]);
-  });
-});
-
-describe("asking for a run", () => {
-  test("starts it when nothing holds inference", async () => {
-    const run = requestWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, { now: at(0), lookup });
-    expect(run.queued).toBe(false);
-    if (!run.queued) await run.settled;
-    expect(ran).toEqual(["Lisbon"]);
-  });
-
-  test("queues it during a hold whoever asks, and keeps chat guidance until it starts", async () => {
+describe("what a hold reports as queued", () => {
+  test("is the runs asked for and not yet started, whoever asked", () => {
     holdInference(db, { holder: "evals" }, at(0));
-    const fromChat = requestWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, {
-      now: at(1), lookup, guidance: "Mention the wind.", source: { kind: "chat" },
-    });
-    const byHand = requestWorkflowRun(db, "weather-briefing", { city: "Lisbon" }, { now: at(2), lookup });
-    expect(fromChat.queued).toBe(true);
-    // Same arguments, different guidance: two requests, not one.
-    expect(byHand).toMatchObject({ queued: true, coalesced: false });
-    expect(runState(fromChat.runId)).toBe("queued");
-    expect(ran).toEqual([]);
+    const fromChat = requestWorkflowRun(db, "log-monitoring", {}, { now: at(1), source: { kind: "chat" } });
+    requestWorkflowRun(db, "message-extraction", {}, { now: at(2), trigger: "schedule" });
+    expect(inferenceStatus(db, at(3)).queued).toBe(2);
 
-    releaseInference(db, "evals", at(3));
-    for (let runId = nextQueuedRun(db); runId; runId = nextQueuedRun(db)) {
-      await startQueuedRun(db, runId, { now: at(4), lookup })?.settled;
-    }
-    expect(guided).toEqual(["Mention the wind.", undefined]);
+    // Started, as the worker would once the hold lifts.
+    db.update(s.workflowRuns).set({ state: "running" }).where(eq(s.workflowRuns.id, fromChat.runId)).run();
+    expect(releaseInference(db, "evals", at(4)).queued).toBe(1);
   });
 });
 

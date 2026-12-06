@@ -1,6 +1,5 @@
-// Web search as app code: what is sent, what comes back, and the two failures
-// that made it stop being an MCP tool — a search held as a write, and a held
-// search that no build could find again.
+// Web search as app code: what is sent, what comes back, and the failure that
+// made it stop being an MCP tool — a search held as a write.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,10 +9,9 @@ import { AssistantAgent } from "../core/engine";
 import type { ChatMessage, ChatProvider } from "../core/providers";
 import { readOnly } from "../core/toolGroups";
 import type { AgentTool } from "../core/tools";
-import { createDb, runMigrations, ulid, type Db } from "../db";
+import { createDb, runMigrations, type Db } from "../db";
 import * as s from "../db/schema";
-import { resolveDeferredTool } from "../workflows/deferred";
-import { resolvePermission, withRunPermissions } from "../workflows/permissions";
+import { resolvePermission, withWorkflowPermissions } from "../workflows/permissions";
 import { syncWorkflowCatalog } from "../workflows/sync";
 import { tavilyGroup } from "./tavily";
 
@@ -153,7 +151,7 @@ describe("tavily_extract", () => {
   });
 });
 
-describe("inside a workflow run", () => {
+describe("under a workflow's permissions", () => {
   class Scripted implements ChatProvider {
     readonly providerName = "scripted";
     constructor(private readonly script: Partial<ChatMessage>[]) {}
@@ -167,9 +165,6 @@ describe("inside a workflow run", () => {
   // question for the morning and none of them ran.
   test("a search runs under a rule of ask, and leaves no question behind", async () => {
     const workflowId = db.select({ id: s.workflows.id }).from(s.workflows).where(eq(s.workflows.slug, "screenshot-ingestion")).get()!.id;
-    const runId = ulid(), now = new Date();
-    db.insert(s.entities).values({ id: runId, kind: "workflow_run", createdAt: now, updatedAt: now }).run();
-    db.insert(s.workflowRuns).values({ id: runId, workflowId, ordinal: 1, trigger: "manual", triggeredBy: "system", state: "running", startedAt: now }).run();
     expect(resolvePermission(db, workflowId, "tavily.write").mode).toBe("ask");
 
     mockFetch(() => Response.json(searchPage));
@@ -177,21 +172,11 @@ describe("inside a workflow run", () => {
       { finishReason: "tool_calls", toolCalls: [{ id: "c1", name: "tavily_search", arguments: { query: "dune part two" } }] },
       { content: "done" },
     ]) }] });
-    const result = await withRunPermissions({ db, workflowId, runId, slug: "screenshot-ingestion" },
+    const result = await withWorkflowPermissions(db, "screenshot-ingestion",
       () => agent.runMessages([{ role: "user", content: "look it up", origin: "operator" }]));
 
     expect(result.output).toBe("done");
     expect(requests).toHaveLength(1);
     expect(db.select().from(s.decisions).all()).toEqual([]);
-  });
-
-  // The second half: approving a held search said "this build has no tool
-  // called tavily_search", because the tool only existed while MCP was connected.
-  test("a held call can find both tools again", async () => {
-    for (const name of ["tavily_search", "tavily_extract"]) {
-      const tool = await resolveDeferredTool({ db }, name);
-      expect(tool?.definition.function.name).toBe(name);
-      expect(tool?.kind).toBe("read");
-    }
   });
 });

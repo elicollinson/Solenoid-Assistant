@@ -37,14 +37,14 @@ import * as s from "./db/schema";
 import { recordSkippedFiring, supersedeStoppedRun } from "./workflows/v2/runs";
 import { flushLogs, log, shutdownLogging, withLogContext } from "./core/logger";
 import { installShutdownHandler } from "./core/shutdown";
-import { NotRunnableError, hasRunInFlight, isSkillRun, nextQueuedRun, queueWorkflowRun, requestIfSkillRun, startQueuedRun, startWorkflowRun } from "./workflows/runner";
+import { NotRunnableError, requestWorkflowRun } from "./workflows/runner";
 import { ensureBuiltinSkills } from "./db/skills";
 import { useWorkflowRuntime } from "./workflows/v2/commands";
 import { linkCatalogSkills } from "./workflows/v2/link";
 import { sweepScreeningEvents } from "./db/queries/screening";
 import { retentionDays, sweepExpiredRuns } from "./workflows/v2/retention";
 import { createWorkflowRuntime, type WorkflowRuntime } from "./workflows/v2/runtime";
-import { inferenceHeld, inferenceStatus } from "./workflows/inferenceHold";
+import { inferenceHeld } from "./workflows/inferenceHold";
 import {
   noteFiring,
   noteNextRuns,
@@ -57,8 +57,6 @@ const scheduler = log.child("scheduler");
 
 /** How often to notice that a schedule changed. */
 const RELOAD_MS = 30_000;
-/** How soon queued work starts once an inference hold lifts. */
-const DRAIN_MS = 5_000;
 
 const db = getDb();
 const okfCapture = installHistoryRuntime();
@@ -88,10 +86,10 @@ if (seeded.refreshed) {
 // The one place a workflow's agent sessions are opened: two subagents at a
 // time and one parent, whoever asked for the run.
 //
-// Guarded, because everything else this process does (schedules for the
-// workflows still run by code, reminders, the source consumer) must not go
-// down with it: a model route that cannot be built leaves skill-run workflows
-// queued and says so, loudly, rather than restarting the worker in a loop.
+// Guarded, because everything else this process does (noting firings as
+// queued runs, reminders, the source consumer) must not go down with it: a
+// model route that cannot be built leaves workflow runs queued and says so,
+// loudly, rather than restarting the worker in a loop.
 let workflows: WorkflowRuntime | undefined;
 try {
   workflows = await createWorkflowRuntime(db, { execute: true });
@@ -110,7 +108,7 @@ try {
 } catch (error) {
   workflows = undefined;
   scheduler.error(
-    `The workflow queue did not start, so skill-run workflows will stay queued: ${error instanceof Error ? error.message : String(error)}`,
+    `The workflow queue did not start, so workflow runs will stay queued: ${error instanceof Error ? error.message : String(error)}`,
   );
 }
 
@@ -129,7 +127,8 @@ function schedule(entry: DueSchedule): Cron {
       name: entry.slug,
       timezone: entry.tz,
       // croner's own guard, which only covers the handler below — the run it
-      // starts outlives that. `hasRunInFlight` is the real one.
+      // queues outlives that. The run row is the real one: a firing that finds
+      // a run still going is refused by `requestWorkflowRun`.
       protect: true,
       catch: (err: unknown) =>
         scheduler.error(
@@ -145,56 +144,22 @@ function schedule(entry: DueSchedule): Cron {
       // workflow from here, which is what makes `workflow:message-extraction` a
       // useful thing to type into the Logs tab.
       await withLogContext({ component: "task", workflow: entry.slug }, async () => {
-        // A workflow whose work is a skill is queued for the subagent queue
-        // above, which holds for chat and for a lent host on its own. One run
-        // at a time: a firing that finds one still going is refused and noted
-        // on that run.
-        if (isSkillRun(db, entry.slug)) {
-          try {
-            // A run stopped and waiting on a person does not hold the schedule up.
-            const [row] = db.select().from(s.workflows).where(eq(s.workflows.slug, entry.slug)).limit(1).all();
-            const ended = row && workflows ? await supersedeStoppedRun(workflows, db, row) : undefined;
-            if (ended) scheduler.warn(`[${entry.slug}] run ${ended} was stopped; ended it for this firing`, { workflow: entry.slug });
-            const queued = requestIfSkillRun(db, entry.slug, entry.args, { trigger: "schedule" });
-            noteFiring(db, entry.scheduleId, new Date(), self.nextRun());
-            scheduler.info(`[${entry.slug}] queued run ${queued?.ordinal}`, { workflow: entry.slug, run_id: queued?.runId });
-          } catch (error) {
-            if (!(error instanceof NotRunnableError)) throw error;
-            skippedFiring(entry.slug);
-            scheduler.warn(`[${entry.slug}] firing skipped: ${error.message}`, { workflow: entry.slug });
-          }
-          return;
-        }
-        // The inference host is lent out (see inferenceHold.ts). The firing is
-        // kept, not skipped: it waits in the queue and runs when the hold lifts.
-        if (inferenceHeld(db)) {
-          const queued = queueWorkflowRun(db, entry.slug, entry.args, { trigger: "schedule" });
+        // The firing is queued for the subagent queue above, which holds for
+        // chat and for a lent host on its own. One run at a time: a firing
+        // that finds one still going is refused and noted on that run.
+        try {
+          // A run stopped and waiting on a person does not hold the schedule up.
+          const [row] = db.select().from(s.workflows).where(eq(s.workflows.slug, entry.slug)).limit(1).all();
+          const ended = row && workflows ? await supersedeStoppedRun(workflows, db, row) : undefined;
+          if (ended) scheduler.warn(`[${entry.slug}] run ${ended} was stopped; ended it for this firing`, { workflow: entry.slug });
+          const queued = requestWorkflowRun(db, entry.slug, entry.args, { trigger: "schedule" });
           noteFiring(db, entry.scheduleId, new Date(), self.nextRun());
-          scheduler.info(
-            queued.coalesced
-              ? `[${entry.slug}] inference on hold; run ${queued.ordinal} is already queued with these arguments`
-              : `[${entry.slug}] inference on hold; queued run ${queued.ordinal}`,
-            { workflow: entry.slug, run_id: queued.runId },
-          );
-          return;
+          scheduler.info(`[${entry.slug}] queued run ${queued.ordinal}`, { workflow: entry.slug, run_id: queued.runId });
+        } catch (error) {
+          if (!(error instanceof NotRunnableError)) throw error;
+          skippedFiring(entry.slug);
+          scheduler.warn(`[${entry.slug}] firing skipped: ${error.message}`, { workflow: entry.slug });
         }
-        // The run row is the guard, not the handler. `startWorkflowRun` opens
-        // a row and returns; the work continues under its own span, so croner
-        // sees this firing finish in milliseconds and would happily start
-        // another on top of a job still going.
-        if (hasRunInFlight(db, entry.slug)) {
-          scheduler.warn(`[${entry.slug}] previous run still going, skipping this firing`, {
-            workflow: entry.slug,
-          });
-          return;
-        }
-        const started = new Date();
-        const run = startWorkflowRun(db, entry.slug, entry.args, { trigger: "schedule" });
-        noteFiring(db, entry.scheduleId, started, self.nextRun());
-        scheduler.info(`[${entry.slug}] started run ${run.ordinal}`, {
-          workflow: entry.slug,
-          run_id: run.runId,
-        });
       });
     },
   );
@@ -271,7 +236,6 @@ installShutdownHandler(async () => {
   clearInterval(retentionTimer);
   await stopEmbeddings();
   clearInterval(poll);
-  clearInterval(drainTimer);
   clearInterval(sourceTimer);
   clearInterval(reminderTimer);
   reminderAbort.abort();
@@ -281,42 +245,6 @@ installShutdownHandler(async () => {
   await flushLogs();
   await shutdownLogging();
 });
-
-// Queued runs, oldest first and one at a time, once no hold is live. One at a
-// time because the queue is everything that piled up during an eval, and
-// releasing all of it at once onto a host that just came back is its own load
-// spike.
-let draining = false;
-let wasHeld = false;
-async function drainQueue(): Promise<void> {
-  if (draining) return;
-  const held = inferenceHeld(db);
-  if (held !== wasHeld) {
-    const status = inferenceStatus(db);
-    scheduler.info(
-      held
-        ? `Inference on hold (${status.holds.map((hold) => hold.holder).join(", ")}); scheduled runs will queue`
-        : `Inference hold lifted; ${status.queued} queued run(s) to go`,
-      { queued: status.queued },
-    );
-    wasHeld = held;
-  }
-  if (held) return;
-  draining = true;
-  try {
-    for (let runId = nextQueuedRun(db); runId && !inferenceHeld(db); runId = nextQueuedRun(db)) {
-      const started = startQueuedRun(db, runId);
-      if (started) await started.settled;
-    }
-  } finally {
-    draining = false;
-  }
-}
-const drainTimer = setInterval(() => {
-  void drainQueue().catch((error: unknown) =>
-    scheduler.error(`could not drain the run queue: ${error instanceof Error ? error.message : String(error)}`));
-}, DRAIN_MS);
-drainTimer.unref();
 
 // What finished workflow runs left behind expires thirty days after they came
 // to rest (./workflows/v2/retention.ts). Once at start and then daily.
@@ -338,7 +266,7 @@ retentionTimer.unref();
 // Source classification is independent of user workflow schedules.
 let sourceBusy = false;
 const sourceTimer = setInterval(async () => {
-  // A backlog consumer, so a hold needs no queue here: it picks up where it was.
+  // A backlog consumer: it waits out a hold and picks up where it was.
   if (process.env.SOURCE_CONSUMER_ENABLED !== "true" || sourceBusy || inferenceHeld(db)) return;
   sourceBusy = true;
   try { await consumeScreenshot(db); } catch { scheduler.warn("Source consumer unavailable; will retry"); } finally { sourceBusy = false; }

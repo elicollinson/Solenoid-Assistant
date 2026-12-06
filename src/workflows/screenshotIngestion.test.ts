@@ -6,11 +6,9 @@ import type { ClassifiedScreenshot } from "../tools/photos";
 import type { PhotoRecord } from "../utils/osxPhotos";
 import { classifyScreenshotWindow, ingestScreenshotWindow, type ScreenshotIngestionDependencies } from "./screenshotIngestion";
 import { syncWorkflowCatalog } from "./sync";
-import { withWorkflowPermissions, withRunPermissions } from "./permissions";
-import { grantWorkflowPermission, readDeferredWrite } from "../db/mutations/workflows";
-import { runDeferredWrite } from "./deferred";
+import { withWorkflowPermissions } from "./permissions";
+import { grantWorkflowPermission } from "../db/mutations/workflows";
 import * as s from "../db/schema";
-import { eq } from "drizzle-orm";
 
 const WINDOW = { start: new Date("2026-09-12T00:00:00Z"), end: new Date("2026-09-13T00:00:00Z") };
 
@@ -126,34 +124,6 @@ for (const mode of ["allow", "deny", "ask", "missing-context"] as const) {
     } finally { db.$client.close(); }
   });
 }
-
-test("ask defers the full extraction, approval saves once, and a later deny blocks replay", async () => {
-  const db = initDb(":memory:");
-  syncWorkflowCatalog(db);
-  grantWorkflowPermission(db, "screenshot-ingestion", { capability: "collections.write", mode: "ask" });
-  const workflow = db.select().from(s.workflows).where(eq(s.workflows.slug, "screenshot-ingestion")).get()!;
-  const runId = "collection-run";
-  const now = new Date();
-  db.insert(s.entities).values({ id: runId, kind: "workflow_run", createdAt: now, updatedAt: now }).run();
-  db.insert(s.workflowRuns).values({ id: runId, workflowId: workflow.id, ordinal: 1, trigger: "manual", triggeredBy: "user", state: "running", startedAt: now }).run();
-  try {
-    const result = await withRunPermissions({ db, workflowId: workflow.id, runId, slug: workflow.slug }, () => ingestScreenshotWindow(WINDOW, collectionDependencies(db)));
-    expect(result.screenshots[0]!.status).toBe("skipped");
-    expect(db.select().from(s.collectionSources).all()).toHaveLength(0);
-    const action = db.select().from(s.actions).where(eq(s.actions.effectKind, "tool_call")).get()!;
-    const call = readDeferredWrite(db, action.id)!;
-    expect(call.open).toBe(true);
-    expect(call.tool).toBe("collections_save_screenshot");
-    expect((await runDeferredWrite(db, call, { db })).ran).toBe(true);
-    expect((await runDeferredWrite(db, call, { db })).ran).toBe(true);
-    const sources = db.select().from(s.collectionSources).all();
-    expect(sources).toHaveLength(1);
-    expect(sources[0]!.contentCard.description).toBe("A novel");
-    grantWorkflowPermission(db, "screenshot-ingestion", { capability: "collections.write", mode: "deny" });
-    expect(await runDeferredWrite(db, { ...call, args: { ...(call.args as object), uuid: "another" } }, { db })).toMatchObject({ ran: false, reason: "denied" });
-    expect(db.select().from(s.collectionSources).all()).toHaveLength(1);
-  } finally { db.$client.close(); }
-});
 
 function collectionDependencies(db: ReturnType<typeof initDb>) {
   return {

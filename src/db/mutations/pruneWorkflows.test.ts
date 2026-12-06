@@ -20,6 +20,8 @@ import { loadWorkflows } from "../queries/workflows";
 import { seedDesignFixtures } from "../seed/design";
 import { zonedTime } from "../seed/time";
 import { CATALOGUED_SLUGS, syncWorkflowCatalog } from "../../workflows/sync";
+import { linkCatalogSkills } from "../../workflows/v2/link";
+import { ensureBuiltinSkills } from "../skills";
 import { pruneUncataloguedWorkflows, removeWorkflow, uncataloguedWorkflows } from "./pruneWorkflows";
 
 const MORNING = zonedTime(2026, 8, 25, 9, 20);
@@ -33,6 +35,9 @@ beforeEach(() => {
   runMigrations(db);
   seedDesignFixtures(db, { now: MORNING });
   syncWorkflowCatalog(db, MORNING);
+  // A catalogued row is runnable once it is linked to the skill behind it.
+  ensureBuiltinSkills(db, MORNING);
+  linkCatalogSkills(db, MORNING);
 });
 
 afterEach(() => {
@@ -41,7 +46,7 @@ afterEach(() => {
 });
 
 describe("what goes", () => {
-  test("every workflow with no code behind it, and nothing that has any", () => {
+  test("every workflow the catalog does not name, and nothing that it does", () => {
     const before = loadWorkflows(db, MORNING).rows;
     expect(before.length).toBe(8 + CATALOGUED_SLUGS.length);
     expect(before.filter((row) => row.runnable).length).toBe(CATALOGUED_SLUGS.length);

@@ -31,6 +31,7 @@ import type { HomeState } from "../../shared/home";
 import type { Surface } from "../../shared/surface";
 import { catalogEntry, writeCapabilityInfo } from "../../workflows/catalog";
 import { resolvePermission } from "../../workflows/permissions";
+import { isSkillWorkflow } from "../../workflows/v2/link";
 import { capitalise, clock, duration, logStamp, minutesAgo, shortDay, spell, stamp, stampLong } from "./_format";
 import { narrativeBySubject, narrativeFor } from "./_narrative";
 import { surfaceNote } from "./_surface";
@@ -191,7 +192,7 @@ export function loadWorkflows(db: Db, now: Date = new Date(), surface: Surface =
       paused: w.pausedAt != null,
       scheduled: scheduled.has(w.id),
       lede: ledes.get(w.id) ?? null,
-      runnable: catalogEntry(w.slug) != null,
+      runnable: isSkillWorkflow(db, w),
       // Kept only for the sort below; not part of the wire shape.
       _at: recency(w.id),
     };
@@ -284,12 +285,12 @@ export function loadWorkflow(
     : [];
 
   const cadence = cadences(db).get(workflow.id) ?? (workflow.triggerKind === "on_demand" ? "On demand" : "Unscheduled");
-  // What the workflow is and what it takes are properties of the code behind
-  // it, not of the row — a design fixture has neither, and says so by being
+  // What the workflow is for and what its trigger form draws are the catalog's
+  // to say, not the row's — a design fixture has neither, and says so by being
   // absent from the catalog rather than by carrying empty columns.
   const catalogued = catalogEntry(workflow.slug);
 
-  // What the code ships with, plus anything a rule has ever been written for.
+  // What the catalog ships with, plus anything a rule has ever been written for.
   // The second is what makes a capability the agent granted itself show up here
   // rather than only the ones the catalog happened to predict.
   const capabilities = new Set([
@@ -339,7 +340,7 @@ export function loadWorkflow(
     instructions: instruction?.text ?? null,
     gate,
     permissions,
-    runnable: catalogued != null,
+    runnable: skill != null,
     inputs: catalogued ? [...catalogued.inputs] : [],
     progress:
       // A run waiting on you is still part-way through its subagents.

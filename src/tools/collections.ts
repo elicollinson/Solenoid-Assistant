@@ -2,8 +2,8 @@
 // the one write that saves another.
 //
 // The group a screenshot-ingestion subagent holds. The save is the same tool
-// the code workflow uses (../workflows/collectionWrite.ts), so both runtimes
-// write a collection item one way.
+// the HTTP ingestion route's code uses (../workflows/collectionWrite.ts), so
+// a collection item is written one way.
 import { desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { defineTool } from "../core/tools";

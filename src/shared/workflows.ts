@@ -52,7 +52,7 @@ export interface WorkflowRow {
    * Whether this row can actually be started from here.
    *
    * False for the design's demonstration workflows, which have runs on the
-   * record but no code behind them — the Run control is absent rather than
+   * record but no skill behind them — the Run control is absent rather than
    * present and lying about what a click would do.
    */
   runnable: boolean;
@@ -236,8 +236,8 @@ export interface WorkflowExecution {
 export interface WorkflowDetailPayload {
   slug: string;
   name: string;
-  /** What the workflow is for, from the catalog. Null for a workflow with no
-   *  code behind it, which is every design fixture. */
+  /** What the workflow is for, from the catalog. Null for a workflow the
+   *  catalog does not name, which is every design fixture. */
   description: string | null;
   state: HomeState;
   /**
@@ -272,7 +272,7 @@ export interface WorkflowDetailPayload {
   progress: { value: number; total: number } | null;
   /** Newest first. */
   executions: WorkflowExecution[];
-  /** The skill tree behind it. Null for a workflow still run by code. */
+  /** The skill tree behind it. Null for a workflow with no skill behind it, which cannot run. */
   skill: WorkflowSkillTree | null;
   /** The latest run's subagents, counted. Null when it has none. */
   subagents: WorkflowSubagents | null;

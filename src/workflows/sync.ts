@@ -199,7 +199,7 @@ export const CATALOGUED_SLUGS = WORKFLOW_CATALOG.map((entry) => entry.slug);
 export interface Drift {
   /** In the catalog, absent from the database. Run the sync script. */
   unseeded: string[];
-  /** In the database with a schedule, but no code behind the slug. */
+  /** In the database with a schedule, but no skill behind the slug. */
   unrunnable: string[];
 }
 
@@ -209,12 +209,12 @@ export interface Drift {
  * This is what boot does now instead of writing. The two things worth knowing
  * are both silent failures otherwise: a workflow nobody has seeded cannot be
  * run or scheduled and does not appear on the screen to explain why, and a
- * schedule pointing at a slug with no code sits there saying "Daily, 03:00"
+ * schedule pointing at a slug with no skill sits there saying "Daily, 03:00"
  * and never fires.
  *
  * `isRunnable` is passed in rather than imported so this stays as import-light
  * as ./catalog.ts — a caller that only wants the first half should not have to
- * load every workflow implementation to get it.
+ * load the skill and queue code to get it.
  */
 export function describeDrift(db: Db, isRunnable: (slug: string) => boolean): Drift {
   const known = new Set(db.select({ slug: s.workflows.slug }).from(s.workflows).all().map((row) => row.slug));

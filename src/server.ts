@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { installHistoryRuntime } from "./writeHistory/runtime";
 import { loadRuntimeConfig } from "./core/config";
 import { getDb } from "./db";
@@ -26,7 +27,7 @@ initTracing(config);
 // What is left is a report, and both halves of it are failures that are
 // otherwise invisible from the screen.
 installHistoryRuntime();
-const drift = describeDrift(getDb(), isRunnable);
+const drift = describeDrift(getDb(), (slug) => isRunnable(getDb(), slug));
 if (drift.unseeded.length) {
   log.warn(
     `${drift.unseeded.length} workflow(s) in the catalog have no row yet — they will not appear or run. ` +
@@ -35,7 +36,7 @@ if (drift.unseeded.length) {
   );
 }
 for (const slug of drift.unrunnable) {
-  log.warn(`Workflow "${slug}" has a live schedule and no code behind it — it will never fire.`, {
+  log.warn(`Workflow "${slug}" has a live schedule and no skill behind it — it will never fire.`, {
     workflow: slug,
   });
 }
@@ -62,9 +63,18 @@ app.listen({ port: config.port, hostname: config.host });
 // else can get there, which is worth saying out loud every start: "listening on
 // localhost" while bound to every interface is the sort of line that hides an
 // open door for a year.
+//
+// In a container the binding says nothing: it has to be every interface for the
+// container's own network to reach it, and who else can is decided by the
+// networks and published ports outside. Saying "any network" there is a false
+// alarm on every start.
 const loopback = config.host === "127.0.0.1" || config.host === "::1" || config.host === "localhost";
-const reach = loopback ? "this machine only" : "anything that can reach this machine on any network it is on";
-log.info(`Service listening on http://localhost:${app.server?.port} — bound to ${config.host}, ${reach}`);
+if (!loopback && existsSync("/.dockerenv")) {
+  log.info(`Service listening on port ${app.server?.port} inside its container`);
+} else {
+  const reach = loopback ? "this machine only" : "anything that can reach this machine on any network it is on";
+  log.info(`Service listening on http://localhost:${app.server?.port} — bound to ${config.host}, ${reach}`);
+}
 log.info(`API docs at http://localhost:${app.server?.port}/openapi`);
 
 installShutdownHandler(async () => {

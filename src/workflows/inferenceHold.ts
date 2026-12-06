@@ -5,11 +5,12 @@
 // assistant's 3am sweep lands in the middle of them. So another project can
 // put a hold on inference before it starts and release it when it is done.
 //
-// While any hold is live every new run waits in the queue, whoever starts it:
-// the clock (worker.ts), the Run button or chat (requestWorkflowRun). Once the
-// last hold lifts the worker runs the queue oldest first, one at a time. A hold
-// queues work; it does not stop it, so a run already going finishes. Chat
-// replies themselves are not held.
+// A run is always written as `queued` for the worker's subagent queue, whoever
+// asks for it (requestWorkflowRun). While any hold is live that queue claims
+// nothing new (./v2/runtime.ts), so the run waits there, and it is claimed once
+// the last hold lifts. A hold keeps work waiting; it does not stop it, so an
+// agent already mid-call finishes that call. Chat replies themselves are not
+// held.
 //
 // Holds are named and expire. Named, so two overlapping scripts each release
 // only their own. Expiring, so a script that dies before its release costs
@@ -33,7 +34,7 @@ export const releaseRequestSchema = z.object({ holder: holdRequestSchema.shape.h
 export interface InferenceHoldStatus {
   held: boolean;
   holds: { holder: string; reason: string | null; since: string; expiresAt: string }[];
-  /** Runs waiting for the hold to lift. */
+  /** Runs written down and not yet started: during a hold, the ones waiting for it to lift. */
   queued: number;
 }
 
@@ -63,8 +64,8 @@ const CHAT_HOLD_MINUTES = 10;
  *
  * The server marks a conversation as talking for the length of a turn, and the
  * worker's subagent queue claims nothing new while any is. Subagents already
- * mid-call finish that call. This is its own kind of hold and never queues a
- * run a person asks for: `inferenceHeld` does not see it.
+ * mid-call finish that call. This is its own kind of hold, told apart from
+ * the ones another project takes: `inferenceHeld` does not see it.
  */
 export function holdForChat(db: Db, conversationId: string, now: Date = new Date()): void {
   holdInference(db, { holder: `${CHAT_HOLDER}${conversationId}`, reason: "a chat turn is running", minutes: CHAT_HOLD_MINUTES }, now);
@@ -84,14 +85,18 @@ export function chatBusy(db: Db, now: Date = new Date()): boolean {
     .some((hold) => hold.holder.startsWith(CHAT_HOLDER));
 }
 
-/** Whether scheduled inference should wait. */
+/** Whether workflow inference should wait. */
 export function inferenceHeld(db: Db, now: Date = new Date()): boolean {
   return liveHolds(db, now).length > 0;
 }
 
 export function inferenceStatus(db: Db, now: Date = new Date()): InferenceHoldStatus {
   const holds = liveHolds(db, now);
-  const [queued] = db.select({ n: sql<number>`count(*)` }).from(s.runQueue).all();
+  const [queued] = db
+    .select({ n: sql<number>`count(*)` })
+    .from(s.workflowRuns)
+    .where(eq(s.workflowRuns.state, "queued"))
+    .all();
   return {
     held: holds.length > 0,
     holds: holds.map((hold) => ({

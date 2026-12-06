@@ -1,7 +1,5 @@
-import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { currentToolGate } from "@elicollinson/solenoid-security";
 import { defineTool } from "../core/tools";
 import { parseConcept, type Concept } from "../okf/concept";
 import { INDEX_FILENAME, LOG_FILENAME, normalizeConceptId } from "../okf/bundle";
@@ -9,7 +7,7 @@ import { OkfStore } from "../okf/store";
 import { hash, HistoryConflict } from "../writeHistory/history";
 import { snapshot } from "../writeHistory/files";
 import type { HistoryRuntime } from "../writeHistory/runtime";
-import { synthesisSchema, synthesizeDream, validateSynthesis, type DreamSynthesizer } from "./dreamSynthesis";
+import { synthesisSchema, validateSynthesis } from "./dreamSynthesis";
 
 export interface NeighborResult { status: "ready" | "unavailable"; candidates: { id: string; sourceSha256: string; score: number }[] }
 export type DreamNeighbors = (id: string, hash: string, limit: number) => NeighborResult | Promise<NeighborResult>;
@@ -27,8 +25,9 @@ function overview(update: DreamUpdate): string {
     `\n\n## Original accounts\n\n${update.sources.map(s => `- [${label(s.title)}](/${s.id}.md)`).join("\n")}\n`;
 }
 
-/** A deterministic workflow write. Existing workflow permission/deferred-write
- * mechanisms govern it; it is not added to the agent's tool groups. */
+/** The deterministic write behind a reflection. The memory-reflection skill
+ * reaches it through ../tools/reflection.ts, which declares `okf.write`, so the
+ * run's permissions govern it; it is not in any chat tool group. */
 export function reflectionWriteTool(runtime: HistoryRuntime) {
   return defineTool({ name: "okf_apply_reflection", kind: "write", description: "Save a cited memory synthesis and links while retaining all original accounts.",
     schema: updateSchema, execute: async update => {
@@ -147,14 +146,17 @@ export async function selectGroups(runtime: HistoryRuntime, neighbors: DreamNeig
   const checkpoint = db.query("SELECT cursor FROM dream_checkpoints WHERE root=?").get(runtime.root) as { cursor: number } | null;
   const offset = (checkpoint?.cursor ?? 0) % Math.max(1, eligible.length);
   const seeds = [...eligible.slice(offset), ...eligible.slice(0, offset)].slice(0, 12);
-  const seen = new Set<string>(), groups: PreparedGroup[] = [];
+  // A memory goes to one group a run. Groups that share members become
+  // overviews that repeat each other, all about the same subject.
+  const seen = new Set<string>(), taken = new Set<string>(), groups: PreparedGroup[] = [];
   let unavailable = 0, uncertain = 0, unchanged = 0, oversized = 0;
   for (const id of seeds) {
     signal?.throwIfAborted();
     if (groups.length >= max) break;
+    if (taken.has(id)) continue;
     const result = await neighbors(id, memories.get(id)!.sha, 12);
     if (result.status !== "ready") { unavailable++; continue; }
-    const ids = [...new Set([id, ...result.candidates.filter(c => c.id !== id && eligibleIds.has(c.id) &&
+    const ids = [...new Set([id, ...result.candidates.filter(c => c.id !== id && eligibleIds.has(c.id) && !taken.has(c.id) &&
       memories.get(c.id)!.sha === c.sourceSha256).slice(0, 5).map(c => c.id)])].sort();
     if (ids.length < 2) continue;
     const groupKey = hash(JSON.stringify(ids));
@@ -165,50 +167,9 @@ export async function selectGroups(runtime: HistoryRuntime, neighbors: DreamNeig
     else if (prepared.status === "unchanged") unchanged++;
     // Too much text for one synthesis: it would fail whoever was handed it, every time.
     else if (prepared.status === "ready" && groupChars(prepared.group) > MAX_GROUP_CHARS) oversized++;
-    else if (prepared.status === "ready") groups.push(prepared.group);
+    else if (prepared.status === "ready") { groups.push(prepared.group); for (const member of ids) taken.add(member); }
   }
   db.query("INSERT INTO dream_checkpoints(root,cursor) VALUES(?,?) ON CONFLICT(root) DO UPDATE SET cursor=excluded.cursor")
     .run(runtime.root, (offset + seeds.length) % Math.max(1, eligible.length));
   return { groups, seeds: seeds.length, unavailable, uncertain, unchanged, oversized };
-}
-
-/** Existing Workflows runner owns scheduling, guidance, tracing and cancellation.
- * One shared embedding index supplies candidates; no proposal queue or new UI. */
-export class DreamWorkflow {
-  constructor(readonly runtime: HistoryRuntime, readonly neighbors: DreamNeighbors = runtime.neighbors, readonly synthesize: DreamSynthesizer = synthesizeDream) {}
-  async run(signal?: AbortSignal) {
-    const resource = `dream:${this.runtime.root}`, owner = randomUUID();
-    this.runtime.history.lock(resource, owner, true);
-    try { return await this.pass(signal); }
-    finally { this.runtime.history.unlock(resource, owner); }
-  }
-  private async pass(signal?: AbortSignal) {
-    const gate = currentToolGate();
-    if (!gate) throw new HistoryConflict("Reflection requires the existing workflow permission context");
-    const selected = await selectGroups(this.runtime, this.neighbors, signal);
-    const updates: { id: string; title: string; operationId: string }[] = [];
-    let { uncertain, unchanged } = selected, deferred = 0;
-    for (const chosen of selected.groups) {
-      signal?.throwIfAborted();
-      // An earlier write in this pass added backlinks to its sources; read each group as it is now.
-      const prepared = prepareGroup(await loadMemories(this.runtime.root), chosen.ids);
-      if (prepared.status === "unchanged") { unchanged++; continue; }
-      if (prepared.status !== "ready") { uncertain++; continue; }
-      const group = prepared.group;
-      let update;
-      try {
-        const synthesis = validateSynthesis(await this.synthesize(group.sources, group.sources[0]!.title, signal), group.sources);
-        signal?.throwIfAborted();
-        if (synthesis.identity !== "same") { uncertain++; continue; }
-        update = reflectionUpdate(group, synthesis, this.runtime.history.now());
-      } catch (e) { if (e instanceof HistoryConflict) { uncertain++; continue; } throw e; }
-      const tool = reflectionWriteTool(this.runtime);
-      const verdict = await gate({ tool: tool.definition.function.name, kind: "write", args: update, description: tool.definition.function.description });
-      if (!verdict.allow) { deferred++; continue; }
-      signal?.throwIfAborted();
-      try { updates.push(await tool.execute(update) as { id: string; title: string; operationId: string }); }
-      catch (e) { if (e instanceof HistoryConflict) { uncertain++; continue; } throw e; }
-    }
-    return { updates, seeds: selected.seeds, unavailable: selected.unavailable, uncertain, unchanged, deferred };
-  }
 }

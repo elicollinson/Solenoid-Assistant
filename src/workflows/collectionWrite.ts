@@ -14,9 +14,8 @@ import { record } from "../sources/store";
  * Only the uuid names the screenshot. Its filename, capture date and path are
  * read from the collected record when they are not passed, so an agent that
  * was shown the screenshot by reference does not have to copy three fields it
- * could get wrong. A caller that already holds them (the code workflow, and an
- * approved deferred save, which replays the original arguments) still passes
- * them.
+ * could get wrong. A caller that already holds them (./screenshotIngestion.ts)
+ * still passes them.
  */
 export function collectionWriteTool(db: Db) {
   return defineTool({

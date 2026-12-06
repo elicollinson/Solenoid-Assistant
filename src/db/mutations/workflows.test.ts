@@ -16,6 +16,7 @@ import { createDb, runMigrations, type Db } from "../index";
 import * as s from "../schema";
 import { loadWorkflow, loadWorkflows } from "../queries/workflows";
 import { syncWorkflowCatalog } from "../../workflows/sync";
+import { addPlainWorkflow } from "../../workflows/v2/testing";
 import {
   NoSuchWorkflowError,
   NoSuchWorkflowPermissionError,
@@ -42,6 +43,7 @@ beforeEach(() => {
   db = createDb(join(dir, "test.db"));
   runMigrations(db);
   syncWorkflowCatalog(db);
+  addPlainWorkflow(db, "weather-briefing");
 });
 
 afterEach(() => {

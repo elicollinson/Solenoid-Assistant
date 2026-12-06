@@ -1125,7 +1125,7 @@ function createFetchScreenshotsTool(db: Db, lists: ListStore, runId: string | un
       // Read through the handle this group was bound to, not the process-wide one.
       const photos = (await queryScreenshots({ fromDate: windowStart.toISOString(), toDate: windowEnd.toISOString() }, db))
         .sort((a, b) => a.date.localeCompare(b.date) || a.uuid.localeCompare(b.uuid));
-      // Receipts from before Collections existed count as already done, as they do for the code workflow.
+      // Receipts from before Collections existed count as already done, as they do in ../workflows/screenshotIngestion.ts.
       const processed = new Set(
         skipCollected
           ? (db.$client.query("SELECT id FROM source_processed").all() as { id: string }[]).map((row) => row.id)

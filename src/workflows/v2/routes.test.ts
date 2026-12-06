@@ -114,6 +114,51 @@ describe("the run view's payload", () => {
     expect(run.detail!.references[0]!.hash).toMatch(/^[a-f0-9]{64}$/);
   });
 
+  test("lists each subagent with the item it was given and what it answered", async () => {
+    await world();
+    w.addScreenshot("shot-1", 3);
+    w.addScreenshot("shot-2", 2);
+    w.addScreenshot("shot-3", 1);
+    w.model.scripts.set("ingest-screenshot", (turn) => {
+      if (/uuid: shot-2/.test(turn.opening.content)) return call("submit_result", { outcome: "rejected", reason: "a settings screen" });
+      return childScript(turn);
+    });
+    await post("/api/workflows/screenshot-ingestion/run", { args: WINDOW });
+    await w.runtime.queue.idle();
+
+    const subagents = (await detail()).executions[0]!.detail!.subagents;
+    expect(subagents.map((run) => [run.skill, run.key, run.state, run.mark, run.outcome, run.reason, run.error, run.items])).toEqual([
+      ["ingest-screenshot", "shot-1", "done", "ok", "saved", null, null, 1],
+      ["ingest-screenshot", "shot-2", "done", "ok", "rejected", "a settings screen", null, 1],
+      ["ingest-screenshot", "shot-3", "done", "ok", "saved", null, null, 1],
+    ]);
+    // The whole answer comes too, for the ones written to be read.
+    expect(subagents[2]!.output).toEqual({ outcome: "saved", name: "Film shot-3" });
+    expect(subagents.every((run) => run.private === false)).toBe(true);
+  });
+
+  test("a failed subagent carries its error, and a private one still carries its answer", async () => {
+    await world();
+    w.addScreenshot("shot-1", 2);
+    w.addScreenshot("shot-2", 1);
+    await post("/api/workflows/screenshot-ingestion/run", { args: WINDOW });
+    await w.runtime.queue.idle();
+    // Set on the stored rows: the read is what is under test, not how a run comes to fail.
+    const rows = w.db.select().from(s.agentRuns).where(eq(s.agentRuns.role, "child")).all();
+    const byKey = (key: string) => rows.find((row) => row.key === key)!.id;
+    w.db.update(s.agentRuns).set({ state: "failed", output: null, error: "the image could not be read", attempts: 2 }).where(eq(s.agentRuns.id, byKey("shot-1"))).run();
+    w.db.update(s.agentRuns).set({ private: true, output: { outcome: "kept_separate", reason: "not the same film" } }).where(eq(s.agentRuns.id, byKey("shot-2"))).run();
+
+    const subagents = (await detail()).executions[0]!.detail!.subagents;
+    expect(subagents.find((run) => run.key === "shot-1")).toMatchObject({
+      state: "failed", mark: "failed", outcome: null, reason: null, error: "the image could not be read", output: null, attempts: 2,
+    });
+    // Private means untraced and unlogged; the run record still shows its owner the answer.
+    expect(subagents.find((run) => run.key === "shot-2")).toMatchObject({
+      private: true, outcome: "kept_separate", reason: "not the same film", output: { outcome: "kept_separate", reason: "not the same film" },
+    });
+  });
+
   test("serves the image a reference names, and nothing for one it does not hold", async () => {
     await world();
     w.addScreenshot("shot-1");

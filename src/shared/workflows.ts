@@ -196,6 +196,38 @@ export interface WorkflowReference {
   image: string | null;
 }
 
+/**
+ * What one subagent of a run came back with.
+ *
+ * The trace folds subagents that ended the same way into one line; this is
+ * each of them, so a rejected or failed one can be read without counting.
+ * `output` is its whole answer as it was stored, for the ones written to be
+ * read (a digest) rather than tallied. A run marked `private` is untraced and
+ * unlogged, and its answer is still the owner's to read here, the same as the
+ * parent's result is.
+ */
+export interface WorkflowSubagentResult {
+  id: string;
+  skill: string;
+  /** The queue's own word: "done", "failed", "dead", "paused", "queued"… */
+  state: string;
+  mark: WorkflowStepState;
+  /** The key of the item it was given, or its own key when it was given several. */
+  key: string;
+  /** How many items it was given. */
+  items: number;
+  attempts: number;
+  /** The `outcome` and `reason` of its answer, when it gave them. */
+  outcome: string | null;
+  reason: string | null;
+  /** Why it failed, was cancelled or is held. Null for one that ended well. */
+  error: string | null;
+  /** Its answer in full: text, or the JSON value it submitted. Null until it has one. */
+  output: unknown;
+  /** True when it read a private source. */
+  private: boolean;
+}
+
 export interface WorkflowTurn {
   who: "you" | "agent";
   text: string;
@@ -213,6 +245,8 @@ export interface WorkflowRunDetail {
   transcript: WorkflowTurn[];
   /** What the run's subagents were given, by reference. Empty for a run with none. */
   references: WorkflowReference[];
+  /** Each subagent of the run and what it answered, in the order they were queued. Empty for a run with none. */
+  subagents: WorkflowSubagentResult[];
 }
 
 export interface WorkflowExecution {

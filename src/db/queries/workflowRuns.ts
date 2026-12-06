@@ -12,6 +12,7 @@ import type {
   WorkflowReference,
   WorkflowSkillTree,
   WorkflowStepState,
+  WorkflowSubagentResult,
   WorkflowSubagents,
   WorkflowTraceNode,
 } from "../../shared/workflows";
@@ -133,6 +134,37 @@ export function runReferences(children: readonly HeadlessRun[]): WorkflowReferen
     }
   }
   return references;
+}
+
+const textOf = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value : null);
+
+/**
+ * Each subagent and what it came back with, one row apiece.
+ *
+ * The answer is passed through whole, private or not: the flag means a run is
+ * not traced or logged, and this is the owner reading their own run record,
+ * which already carries the parent's result.
+ */
+export function runSubagents(children: readonly HeadlessRun[]): WorkflowSubagentResult[] {
+  return children.map((child) => {
+    const answer = child.output && typeof child.output === "object" && !Array.isArray(child.output)
+      ? (child.output as { outcome?: unknown; reason?: unknown })
+      : null;
+    return {
+      id: child.id,
+      skill: child.skill,
+      state: child.state,
+      mark: mark(child.state),
+      key: child.items.length === 1 ? child.items[0]!.key : child.key,
+      items: child.items.length,
+      attempts: child.attempts,
+      outcome: textOf(answer?.outcome),
+      reason: textOf(answer?.reason),
+      error: asideOf(child),
+      output: child.output ?? null,
+      private: Boolean(child.private),
+    };
+  });
 }
 
 /** The parent and children of a run, when the run is a skill's. */

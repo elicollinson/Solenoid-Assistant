@@ -265,6 +265,13 @@ describe("things I know", () => {
     expect(markup()).not.toContain("discrete facts pulled out of them");
   });
 
+  test("the group filters are folded behind one chip until asked for", () => {
+    const drawn = markup();
+    expect(drawn).toContain("Filter · ");
+    // Folded, the only buttons above the list are that chip: no filter's own.
+    for (const filter of knowledge.filters) expect(drawn).not.toContain(`>${esc(filter.label)}</button>`);
+  });
+
   test("every memory is a row under its own group", () => {
     const drawn = markup();
     for (const group of knowledge.groups) expect(drawn).toContain(esc(group));

@@ -85,6 +85,65 @@ describe("Run", () => {
   });
 });
 
+describe("Run later", () => {
+  const SLUG = "/api/workflows/screenshot-ingestion";
+  const remove = (path: string) => app.handle(new Request(`http://localhost${path}`, { method: "DELETE" }));
+  const inAnHour = () => new Date(Date.now() + 3600_000).toISOString();
+
+  test("leaves one run waiting for its time, listed on the detail without its arguments", async () => {
+    await world();
+    const at = inAnHour();
+    const response = await post(`${SLUG}/run-at`, { at, args: WINDOW });
+    expect(response.status).toBe(200);
+    const waiting = (await response.json()) as { id: string; runAt: string };
+    expect(waiting.runAt).toBe(at);
+
+    const after = await detail();
+    expect(after.oneOffRuns).toEqual([{ id: waiting.id, runAt: at }]);
+    // Nothing started: the worker does that when the time comes.
+    expect(after.executions).toEqual([]);
+    const [row] = w.db.select().from(s.workflowOneOffRuns).all();
+    expect(row).toMatchObject({ createdBy: "user", args: WINDOW });
+  });
+
+  test("takes a time with an offset, and lists the soonest first", async () => {
+    await world();
+    const later = new Date(Date.now() + 2 * 86_400_000).toISOString();
+    const sooner = new Date(Date.now() + 86_400_000).toISOString().replace("Z", "+00:00");
+    expect((await post(`${SLUG}/run-at`, { at: later })).status).toBe(200);
+    expect((await post(`${SLUG}/run-at`, { at: sooner })).status).toBe(200);
+    expect((await detail()).oneOffRuns.map((run) => run.runAt)).toEqual([new Date(sooner).toISOString(), later]);
+  });
+
+  test("refuses a time that has passed or is not one with a 400, and an unknown workflow with a 404", async () => {
+    await world();
+    const past = await post(`${SLUG}/run-at`, { at: new Date(Date.now() - 60_000).toISOString() });
+    expect(past.status).toBe(400);
+    expect((await read(past)).error).toContain("a time still to come");
+    const nonsense = await post(`${SLUG}/run-at`, { at: "next Tuesday-ish" });
+    expect(nonsense.status).toBe(400);
+    expect((await read(nonsense)).error).toContain("a real date and time");
+    expect((await post("/api/workflows/no-such-workflow/run-at", { at: inAnHour() })).status).toBe(404);
+    expect((await detail()).oneOffRuns).toEqual([]);
+  });
+
+  test("a waiting run can be called off once, and only under its own workflow", async () => {
+    await world();
+    const { id } = (await (await post(`${SLUG}/run-at`, { at: inAnHour() })).json()) as { id: string };
+
+    expect((await remove(`/api/workflows/no-such-workflow/run-at/${id}`)).status).toBe(404);
+    expect((await detail()).oneOffRuns).toHaveLength(1);
+
+    const cancelled = await remove(`${SLUG}/run-at/${id}`);
+    expect(cancelled.status).toBe(200);
+    expect(await cancelled.json()).toEqual({ cancelled: true });
+    expect((await detail()).oneOffRuns).toEqual([]);
+
+    expect((await remove(`${SLUG}/run-at/${id}`)).status).toBe(404);
+    expect((await remove(`${SLUG}/run-at/nope`)).status).toBe(404);
+  });
+});
+
 describe("the run view's payload", () => {
   test("draws the parent, its batch and its subagents folded by how they ended", async () => {
     await world();

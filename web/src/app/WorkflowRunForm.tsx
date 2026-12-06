@@ -1,6 +1,7 @@
 import { useState, type CSSProperties } from "react";
 import { Button, MonoLabel, Panel } from "../kit";
 import type { WorkflowInputField } from "./api";
+import { localToIso } from "./WorkflowRunLater";
 
 /**
  * What a workflow needs before it can be started.
@@ -15,6 +16,10 @@ import type { WorkflowInputField } from "./api";
  * Nothing is validated here. The schema on the server is the one that decides,
  * and it is the only one that can — a second opinion in the browser is a second
  * thing to keep in step. What comes back from a refusal is put on screen.
+ *
+ * The same form asks for a run later: with `later` set it adds the time and
+ * its button schedules instead of starting. One form and one set of values,
+ * so what was typed for a run now is still there when it becomes a run later.
  */
 export function WorkflowRunForm({
   inputs,
@@ -22,6 +27,7 @@ export function WorkflowRunForm({
   error,
   onRun,
   onCancel,
+  later,
   touch = false,
 }: {
   inputs: readonly WorkflowInputField[];
@@ -30,20 +36,31 @@ export function WorkflowRunForm({
   error: string | null;
   onRun: (args: Record<string, string>) => void;
   onCancel: () => void;
+  /** Set when the form is asking for one run at a later time rather than now.
+   *  `onSchedule` is given that time as an ISO string. */
+  later?: {
+    pending: boolean;
+    error: string | null;
+    onSchedule: (at: string, args: Record<string, string>) => void;
+  };
   /** Drawn in a phone sheet: buttons at touch height and stacked, and the
    *  controls at 16px so Safari does not zoom the page on focus. */
   touch?: boolean;
 }) {
   const [values, setValues] = useState<Record<string, string>>(() => defaults(inputs));
+  const [when, setWhen] = useState("");
+  const at = localToIso(when);
+  const said = later ? later.error : error;
 
   const missing = inputs.filter((input) => input.required && !values[input.name]?.trim());
   const size = touch ? "touch" : "md";
 
   return (
     <Panel style={{ maxWidth: touch ? undefined : 560, gap: "var(--sp-6)" }}>
-      <MonoLabel>Run this now</MonoLabel>
+      <MonoLabel>{later ? "Run this later" : "Run this now"}</MonoLabel>
 
       <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-5)" }}>
+        {later ? <Field input={WHEN} value={when} touch={touch} onChange={setWhen} /> : null}
         {inputs.map((input) => (
           <Field
             key={input.name}
@@ -55,8 +72,8 @@ export function WorkflowRunForm({
         ))}
       </div>
 
-      {error ? (
-        <p style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--danger-text)", textWrap: "pretty" }}>{error}</p>
+      {said ? (
+        <p style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--danger-text)", textWrap: "pretty" }}>{said}</p>
       ) : null}
 
       <div
@@ -66,14 +83,27 @@ export function WorkflowRunForm({
             : { display: "flex", alignItems: "center", gap: "var(--sp-3)" }
         }
       >
-        <Button
-          variant="affirm"
-          size={size}
-          disabled={pending || missing.length > 0}
-          onClick={() => onRun(values)}
-        >
-          {pending ? "Starting…" : "Run it"}
-        </Button>
+        {later ? (
+          <Button
+            variant="affirm"
+            size={size}
+            disabled={later.pending || missing.length > 0 || at == null}
+            onClick={() => {
+              if (at) later.onSchedule(at, values);
+            }}
+          >
+            {later.pending ? "Scheduling…" : "Schedule it"}
+          </Button>
+        ) : (
+          <Button
+            variant="affirm"
+            size={size}
+            disabled={pending || missing.length > 0}
+            onClick={() => onRun(values)}
+          >
+            {pending ? "Starting…" : "Run it"}
+          </Button>
+        )}
         <Button variant="bare" size={size} onClick={onCancel}>
           Not now
         </Button>
@@ -86,6 +116,17 @@ export function WorkflowRunForm({
     </Panel>
   );
 }
+
+/** The one field the form adds for a run later: when, on this browser's clock. */
+const WHEN: WorkflowInputField = {
+  name: "when",
+  label: "When",
+  kind: "datetime",
+  required: true,
+  placeholder: null,
+  default: null,
+  help: "Your local time. It runs once, then. If the workflow is paused or already running, it starts when it next can.",
+};
 
 /** Everything prefilled the way the server said it would fall back anyway. */
 function defaults(inputs: readonly WorkflowInputField[]): Record<string, string> {

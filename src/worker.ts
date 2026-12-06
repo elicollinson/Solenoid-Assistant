@@ -34,7 +34,7 @@ import { Cron } from "croner";
 import { eq } from "drizzle-orm";
 import { getDb } from "./db";
 import * as s from "./db/schema";
-import { recordSkippedFiring, supersedeStoppedRun } from "./workflows/v2/runs";
+import { recordSkippedFiring, releaseAnsweredPauses, supersedeStoppedRun } from "./workflows/v2/runs";
 import { flushLogs, log, shutdownLogging, withLogContext } from "./core/logger";
 import { installShutdownHandler } from "./core/shutdown";
 import { NotRunnableError, WorkflowArgsError, requestWorkflowRun } from "./workflows/runner";
@@ -269,6 +269,10 @@ const poll = setInterval(() => {
     void okfCapture.files.maintain().catch(() => scheduler.warn("OKF recovery needs attention; current memories preserved"));
     reload(false);
     void fireOneOffRuns().catch(oneOffFailed);
+    if (workflows) {
+      void releaseAnsweredPauses(workflows, db).catch((error: unknown) =>
+        scheduler.error(`could not release answered subagents: ${error instanceof Error ? error.message : String(error)}`));
+    }
   } catch (error) {
     // A bad read must not kill the worker: the jobs already built keep firing,
     // and the next tick tries again.

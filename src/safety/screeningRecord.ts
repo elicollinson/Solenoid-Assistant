@@ -3,10 +3,13 @@
 // `recordScreening` wraps a screener. The verdict passes through untouched:
 // this only writes a row beside it, and a row that cannot be written is a
 // warning in the log, never a reason for the screen to answer differently.
+// The one exception is text a person has read on the Screening page and
+// released: that exact text is allowed without asking the screener.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { Screener } from "@elicollinson/solenoid-engine";
 import { log, logContext } from "../core/logger";
+import { and, eq } from "drizzle-orm";
 import { ulid, type Db } from "../db";
 import * as s from "../db/schema";
 import type { ScreeningOutcome } from "../db/schema";
@@ -83,7 +86,30 @@ export function recordScreening(screen: Screener, db: () => Db, now: () => Date 
     }
   };
 
+  /** Whether a person has read exactly this text and released it. */
+  const released = (input: Parameters<Screener>[0]): boolean => {
+    try {
+      const text = typeof input.content === "string" ? input.content : input.content.join("\n\n");
+      const hash = createHash("sha256").update(text).digest("hex");
+      return Boolean(
+        db()
+          .select({ id: s.screeningEvents.id })
+          .from(s.screeningEvents)
+          .where(and(eq(s.screeningEvents.contentHash, hash), eq(s.screeningEvents.resolution, "released")))
+          .limit(1)
+          .get(),
+      );
+    } catch {
+      // The record could not be read. Screen it as usual.
+      return false;
+    }
+  };
+
   return async (input) => {
+    // Text a person released is not asked about again: the screener would give the same answer.
+    if (released(input)) {
+      return { decision: "allow", boundary: input.boundary ?? "input", origin: input.origin ?? "external", authoredCharsRedacted: 0 };
+    }
     let result: Awaited<ReturnType<Screener>>;
     try {
       result = await screen(input);

@@ -123,13 +123,13 @@ afterEach(() => {
 describe("SQLite skills store and built-in seeding", () => {
   test("ensureBuiltinSkills seeds the built-ins once without overwriting user edits", () => {
     const first = ensureBuiltinSkills(db);
-    expect(first.added).toBe(10);
+    expect(first.added).toBe(11);
 
     const listed = listSkills(db);
-    expect(listed.map((s) => s.slug)).toEqual(["create-skill", "digest-conversations", "extract-conversation", "ingest-screenshot", "intro", "log-monitoring", "memory-reflection", "message-extraction", "reflect-memories", "screenshot-ingestion"]);
+    expect(listed.map((s) => s.slug)).toEqual(["create-skill", "create-workflow", "digest-conversations", "extract-conversation", "ingest-screenshot", "intro", "log-monitoring", "memory-reflection", "message-extraction", "reflect-memories", "screenshot-ingestion"]);
     expect(listed.every((s) => s.source === "builtin" && s.enabled)).toBe(true);
     // The two chat can open are slash commands; the two a workflow runs are not.
-    expect(listed.filter((s) => s.slashCommand).map((s) => s.slug)).toEqual(["create-skill", "intro"]);
+    expect(listed.filter((s) => s.slashCommand).map((s) => s.slug)).toEqual(["create-skill", "create-workflow", "intro"]);
     expect(getSkillBySlug(db, "create-skill")?.toolGroups).toEqual(["skills"]);
     expect(getSkillBySlug(db, "intro")?.toolGroups).toEqual(["workflows", "skills"]);
 
@@ -152,9 +152,9 @@ describe("SQLite skills store and built-in seeding", () => {
 
     // It takes content by reference, or queues subagents: chat has neither.
     const chat = new DrizzleSkillStore(db);
-    expect(chat.list().map((s) => s.slug)).toEqual(["create-skill", "intro"]);
+    expect(chat.list().map((s) => s.slug)).toEqual(["create-skill", "create-workflow", "intro"]);
     expect(chat.get("ingest-screenshot")).toBeUndefined();
-    expect(chat.listSlashCommands().map((s) => s.name)).toEqual(["create-skill", "intro"]);
+    expect(chat.listSlashCommands().map((s) => s.name)).toEqual(["create-skill", "create-workflow", "intro"]);
     // The workflow runtime sees them, switched off or not.
     updateSkill(db, "ingest-screenshot", { enabled: false });
     expect(workflowSkillSource(db).get("ingest-screenshot")?.enabled).toBe(false);
@@ -277,7 +277,7 @@ describe("skills tool group & GET /api/chat/skills route", () => {
     const initialList = (await listTool.execute({}, toolCtx)) as {
       skills: Array<{ slug: string }>;
     };
-    expect(initialList.skills.map((s) => s.slug)).toEqual(["create-skill", "digest-conversations", "extract-conversation", "ingest-screenshot", "intro", "log-monitoring", "memory-reflection", "message-extraction", "reflect-memories", "screenshot-ingestion"]);
+    expect(initialList.skills.map((s) => s.slug)).toEqual(["create-skill", "create-workflow", "digest-conversations", "extract-conversation", "ingest-screenshot", "intro", "log-monitoring", "memory-reflection", "message-extraction", "reflect-memories", "screenshot-ingestion"]);
 
     const created = (await createTool.execute(
       {
@@ -326,7 +326,7 @@ describe("skills tool group & GET /api/chat/skills route", () => {
     const body = (await res.json()) as {
       skills: Array<{ name: string; title: string; description: string; source: string }>;
     };
-    expect(body.skills.map((s) => s.name)).toEqual(["create-skill", "intro"]);
+    expect(body.skills.map((s) => s.name)).toEqual(["create-skill", "create-workflow", "intro"]);
     expect(body.skills[0]?.title.length).toBeGreaterThan(0);
     expect(body.skills[0]?.description.length).toBeGreaterThan(0);
   });

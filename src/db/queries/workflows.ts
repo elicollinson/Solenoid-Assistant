@@ -31,7 +31,8 @@ import type { HomeState } from "../../shared/home";
 import type { Surface } from "../../shared/surface";
 import { catalogEntry, writeCapabilityInfo } from "../../workflows/catalog";
 import { resolvePermission } from "../../workflows/permissions";
-import { isSkillWorkflow } from "../../workflows/v2/link";
+import { isSkillWorkflow, workflowSkill } from "../../workflows/v2/link";
+import type { WorkflowInputField } from "../../shared/workflows";
 import { capitalise, clock, duration, logStamp, minutesAgo, shortDay, spell, stamp, stampLong } from "./_format";
 import { narrativeBySubject, narrativeFor } from "./_narrative";
 import { surfaceNote } from "./_surface";
@@ -327,7 +328,7 @@ export function loadWorkflow(
   return {
     slug: workflow.slug,
     name: workflow.name,
-    description: catalogued?.description ?? null,
+    description: catalogued?.description ?? skill?.skills[0]?.description ?? null,
     state: markFor(latest, workflow.pausedAt != null),
     badge: badgeFor(workflow, latest),
     step: latest && latest.stepIndex != null && latest.stepTotal != null ? `${latest.stepIndex}/${latest.stepTotal}` : null,
@@ -341,7 +342,7 @@ export function loadWorkflow(
     gate,
     permissions,
     runnable: skill != null,
-    inputs: catalogued ? [...catalogued.inputs] : [],
+    inputs: catalogued ? [...catalogued.inputs] : skillInputs(db, workflow),
     progress:
       // A run waiting on you is still part-way through its subagents.
       (latest?.state === "running" || (latest?.state === "attention" && agents)) && latest.stepIndex != null && latest.stepTotal != null
@@ -353,6 +354,27 @@ export function loadWorkflow(
     stopped: agents?.parent.state === "stopped" ? (agents.parent.error ?? "it stopped") : null,
     screening: screeningOf(db, runs[0]?.id),
   };
+}
+
+/**
+ * The run form of a workflow a person made, read off its parent skill: one
+ * field per plain text or number parameter. Content is never typed into a
+ * form, so a reference field has none.
+ */
+function skillInputs(db: Db, workflow: typeof s.workflows.$inferSelect): WorkflowInputField[] {
+  return (workflowSkill(db, workflow)?.inputs ?? []).flatMap((input): WorkflowInputField[] =>
+    input.kind === "text" || input.kind === "number"
+      ? [{
+          name: input.name,
+          label: input.label ?? input.name,
+          kind: input.kind,
+          required: Boolean(input.required),
+          placeholder: null,
+          default: null,
+          help: input.help ?? null,
+        }]
+      : [],
+  );
 }
 
 /** How many times screening withheld or stopped something in this run, for the link to the Screening page. */

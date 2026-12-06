@@ -38,8 +38,11 @@ import { defineToolGroup, type ToolGroup } from "../core/toolGroups";
 import * as s from "../db/schema";
 import { describeTable } from "../db/schemaDoc";
 import { loadWorkflow, loadWorkflows } from "../db/queries/workflows";
+import { removeWorkflow } from "../db/mutations/pruneWorkflows";
+import { NotApprovableError, approveWorkflowTree, workflowTree } from "../workflows/v2/link";
 import {
   cancelOneOffRun,
+  createWorkflow,
   grantWorkflowPermission,
   pendingOneOffRuns,
   revokeWorkflowPermission,
@@ -233,6 +236,7 @@ export function workflowsGroup(context: ToolGroupContext): ToolGroup {
         runCount: executions.length,
         pausedBy: workflow.pausedBy,
         pauseReason: workflow.pauseReason,
+        tree: treeFor(workflow),
         schedule: scheduleFor(workflow.id),
         oneOffRuns: pendingOneOffRuns(db, workflow.id).map((run) => ({ id: run.id, runAt: iso(run.runAt), args: run.args })),
         permissions: permissionsFor(workflow.id),
@@ -452,6 +456,115 @@ export function workflowsGroup(context: ToolGroupContext): ToolGroup {
     },
   });
 
+  /** The tree as a person approves it: each skill, its revision, its tools and its writes. */
+  const treeFor = (workflow: typeof s.workflows.$inferSelect) => {
+    const tree = workflowTree(db, workflow);
+    if (!tree) return null;
+    return {
+      skills: tree.skills.map((skill) => ({
+        slug: skill.slug,
+        role: skill.role,
+        revision: skill.revision,
+        approvedRevision: skill.approvedRevision,
+        toolGroups: skill.toolGroups,
+        capabilities: skill.capabilities.map((item) => ({ capability: item.capability, mode: item.mode })),
+        maxSteps: skill.maxSteps,
+      })),
+      blockers: tree.blockers,
+      approvable: tree.approvable,
+    };
+  };
+
+  const create = defineTool({
+    name: "workflows_create",
+    kind: "write",
+    description:
+      "Make a new workflow out of a skill that is already saved: a name for the Workflows table, the skill " +
+      "a run of it is a run of, and any parameters every run should get. The skill may queue other skills " +
+      "as subagents; save those first too. A new workflow cannot run yet. This answers with its tree: each " +
+      "skill, the tool groups it holds and the writes it declares, and what still stands between it and a " +
+      "run. Set an allow or deny for each declared write with workflows_set_permissions, then ask the " +
+      "person to approve the whole tree with workflows_approve. It is made on demand, with no schedule.",
+    schema: z.object({
+      slug: z.string().regex(/^[a-z][a-z0-9-]{1,63}$/).describe("A short lowercase name with hyphens: 'reading-digest'. It cannot be changed later."),
+      name: z.string().min(1).max(80).describe("What the Workflows table calls it: 'Reading digest'."),
+      skill: z.string().min(1).describe("The slug of the parent skill, as skills_list shows it."),
+      params: z.record(z.string(), z.unknown()).default({}).describe("Parameters bound to every run, by the skill's input names. Usually empty."),
+    }),
+    execute: ({ slug, name, skill, params }) => {
+      createWorkflow(db, { slug, name, skill, params, createdBy: "agent" });
+      return { slug, name, skill, tree: treeFor(bySlug(slug)!) };
+    },
+  });
+
+  const approve = defineTool({
+    name: "workflows_approve",
+    kind: "write",
+    description:
+      "Record the person's approval of a workflow's whole tree, which is what lets it run unattended. Pass " +
+      "the tree exactly as workflows_create or workflows_read gave it, so what the person is shown is what " +
+      "is approved: every skill with its revision, tool groups and declared writes. It is refused if the " +
+      "tree has changed since you read it, if a declared write has no allow or deny yet, or if a skill is " +
+      "missing, switched off or unsound. Editing any skill in the tree afterwards asks for approval again. " +
+      "Only call this when the person has seen the tree in this conversation and said yes to it.",
+    schema: z.object({
+      slug: slugSchema,
+      skills: z
+        .array(z.object({
+          slug: z.string(),
+          revision: z.number().int(),
+          toolGroups: z.array(z.string()),
+          capabilities: z.array(z.string()).describe("The writes this skill declares, by name."),
+        }))
+        .min(1)
+        .describe("Every skill in the tree, as last read."),
+    }),
+    execute: ({ slug, skills }) => {
+      const workflow = bySlug(slug);
+      if (!workflow) return { error: `No workflow called ${slug}` };
+      const tree = treeFor(workflow);
+      if (!tree) return { error: `${slug} has no skill behind it, so there is nothing to approve` };
+      const shape = (items: Array<{ slug: string; revision: number; toolGroups: string[]; capabilities: string[] }>) =>
+        JSON.stringify(
+          items
+            .map((item) => ({ slug: item.slug, revision: item.revision, toolGroups: [...item.toolGroups].sort(), capabilities: [...item.capabilities].sort() }))
+            .sort((a, b) => a.slug.localeCompare(b.slug)),
+        );
+      const actual = tree.skills.map((skill) => ({
+        slug: skill.slug,
+        revision: skill.revision,
+        toolGroups: skill.toolGroups,
+        capabilities: skill.capabilities.map((item) => item.capability),
+      }));
+      if (shape(skills) !== shape(actual)) {
+        return { error: "The tree is not what was passed, so nothing was approved. Read it again and show the person what it is now.", tree };
+      }
+      try {
+        approveWorkflowTree(db, slug);
+      } catch (error) {
+        if (error instanceof NotApprovableError) return { error: error.message, tree };
+        throw error;
+      }
+      return { slug, approved: actual.map((skill) => ({ slug: skill.slug, revision: skill.revision })) };
+    },
+  });
+
+  const remove = defineTool({
+    name: "workflows_delete",
+    kind: "write",
+    description:
+      "Delete a workflow a person made, with every run, log and schedule of it. It cannot be undone. The " +
+      "workflows this build ships cannot be deleted: pause one of those instead. The skills behind it are " +
+      "left in place; delete those with skills_delete if they are no longer wanted.",
+    schema: z.object({ slug: slugSchema }),
+    execute: ({ slug }) => {
+      if (!bySlug(slug)) return { error: `No workflow called ${slug}` };
+      if (catalogEntry(slug)) return { error: `${slug} ships with this build and cannot be deleted. Pause it instead.` };
+      removeWorkflow(db, slug);
+      return { slug, deleted: true };
+    },
+  });
+
   const runAt = defineTool({
     name: "workflows_run_at",
     kind: "write",
@@ -485,7 +598,8 @@ export function workflowsGroup(context: ToolGroupContext): ToolGroup {
     kind: "write",
     description:
       "Call off a one-off run that has not started yet, by the id workflows_read lists under oneOffRuns. " +
-      "A run that has already started is stopped another way, and the repeating schedule is not touched.",
+      "A run that has already started is stopped another way, and the repeating schedule is not touched. " +
+      "Use it when the person changes their mind about a run they asked for at a later time.",
     schema: z.object({ id: z.string().min(1).describe("The one-off run's id, from workflows_read.") }),
     execute: ({ id }) => (cancelOneOffRun(db, id) ? { id, cancelled: true } : { error: "No one-off run by that id is still waiting" }),
   });
@@ -645,6 +759,9 @@ export function workflowsGroup(context: ToolGroupContext): ToolGroup {
     setPaused,
     setInstructions,
     setPermissions,
+    create,
+    approve,
+    remove,
   ];
 
   return defineToolGroup({
@@ -659,22 +776,22 @@ export function workflowsGroup(context: ToolGroupContext): ToolGroup {
       "was triggered by, how far it got, how long it took, what it changed, and the log the runner wrote " +
       "while it went.\n\n" +
       "The record and the definition are two different things. A " +
-      "workflow exists because a catalog entry names it and a skill is behind it; what lives in the " +
+      "workflow exists because a skill is behind it; what lives in the " +
       "database is the row that says how that workflow is configured and what it has done. So these tools " +
       "answer 'what has this been doing, and under what rules' and can change the rules — the schedule, " +
-      "the pause, the standing instruction, the permissions, and the agent's own account of it. They " +
-      "cannot change what the workflow does. They can also start one execution through the normal runner.",
+      "the pause, the standing instruction, the permissions, and the agent's own account of it. They can " +
+      "make a workflow out of saved skills and start one execution through the normal runner.",
     guidance:
-      "There is no create-workflow tool and no delete-workflow tool, and their absence is the point. A " +
-      "workflow's existence comes from the catalog in code, not from this database: the catalog names it, " +
-      "a skill supplies the work, and a sync copies the list into the table. A row " +
-      "written here with nothing behind it would be a list line offering a Run control that cannot run, " +
-      "and a row deleted here would be back after the next restart. If a workflow ought to exist and does " +
-      "not, that is a change to the code and you say so rather than writing a row.\n\n" +
-      "The same boundary bites on the schedule. That boot-time sync also writes the cadence and the rule " +
-      "for every workflow the catalog names, so a schedule you change here holds until the next restart " +
-      "and is then put back to what the catalog says. Say that when you change one, and treat a lasting " +
-      "change of cadence as a change to the code.\n\n" +
+      "A workflow is a skill, the parameters bound to it, and a trigger. Some ship with this build and " +
+      "are named in its catalog; the rest were made by a person out of skills in " +
+      "the skills table. Either way what a run does is what its skills say, so changing what a workflow " +
+      "does is an edit to a skill, and an edited skill needs the person's approval again before the " +
+      "workflow runs. To make a new one, open the create-workflow skill and follow it: it covers drafting " +
+      "the skills, the approval of the whole tree, a test on a small sample, and the schedule. A workflow " +
+      "that ships with the build cannot be deleted, only paused.\n\n" +
+      "A schedule set here holds: the catalog only suggests one for a workflow that has none. A rule is " +
+      "one of hourly, daily, weekly by day, or monthly on one day. A single run at a later time is asked " +
+      "for on its own and leaves the repeating rule alone.\n\n" +
       "For a request to do a workflow now, list runnable workflows, read the matching one's inputs, " +
       "then invoke it with structured args and any user guidance for just this execution. " +
       "Never change saved instructions or schedules to convey a one-time request. Respect paused workflows; " +

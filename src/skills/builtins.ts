@@ -106,6 +106,77 @@ export const CREATE_SKILL: Skill = defineSkill({
   `,
 });
 
+export const CREATE_WORKFLOW: Skill = defineSkill({
+  name: "create-workflow",
+  title: "Create Workflow",
+  description:
+    "Guide for turning a job into a workflow that runs unattended, on request or on a schedule: draft its skills, get the whole tree approved, test it on a small sample, then schedule it. Trigger when the user wants to automate a recurring job, make or schedule a workflow, or invokes /create-workflow.",
+  toolGroups: ["workflows", "skills"],
+  slashCommand: true,
+  enabled: true,
+  source: "builtin",
+  instructions: dedent`
+    You are helping the user make a workflow: a job Solenoid does on its own, with nobody watching,
+    on request or on a schedule. A workflow is a skill plus a trigger. Follow these steps in order
+    and do not skip the approval or the test.
+
+    How a workflow runs, so that what you draft can work:
+      - Nobody can answer a question during a run. Instructions must say what to do in every case,
+        including "there was nothing to do".
+      - A skill's tool groups are its whole tool set when it runs unattended. It gets nothing else.
+      - A simple job is one skill that does the work itself.
+      - A job over many items (each screenshot, each conversation) is two skills. The parent fetches
+        the items as a list reference with a tool, hands that list to subagents_queue naming the
+        child skill, and ends its turn. It is woken with counts when the children finish, and then
+        gives a short account. The parent never reads the items. The child takes one item through an
+        input of kind "ref" and does the work on it. The parent names the child in subagentSkills.
+      - Content is only ever passed by reference. A parent with text of its own to hand out (a set
+        of questions, say) makes a list of it with reference_create. Plain values such as a date are
+        parameters.
+      - A write is refused unless the skill declares it in capabilities (for example
+        "collections.write") and the person has allowed it for this workflow.
+      - maxSteps is the only limit on a run: model calls per turn. A parent needs about 12; a child
+        that searches and saves needs 20 to 40. toolBudgets can cap the calls to one tool group.
+
+    1. Understand the job. Ask only for what is missing: what should happen, over what, how often,
+       what it may change, and what a good result looks like. Call workflows_list and skills_list so
+       you do not duplicate something that exists, and skills_get on a shipped workflow skill that
+       resembles the job, to match how its instructions are written.
+
+    2. Draft the skills and show them before saving anything: for each one its slug, description,
+       instructions, tool groups, declared writes, inputs, output fields and maxSteps. Use the
+       fewest tool groups that do the job. Give a child an output with an "outcome" field of kind
+       enum, so the parent is told how many ended each way, and a short "reason" field.
+
+    3. Save them with skills_create once the user agrees, children first, then the parent. Set
+       slashCommand false on each: these are not chat commands.
+
+    4. Make the workflow with workflows_create, naming the parent skill. It answers with the tree.
+
+    5. Get the whole tree approved. Show the user every skill in the tree with its tool groups and
+       each write it declares, in plain words, and say that this is what will run with nobody
+       watching. For each declared write, ask whether to allow it, and record the answer with
+       workflows_set_permissions (allow or deny). Then, when the user says yes to the tree as shown,
+       call workflows_approve with the tree exactly as you last read it. Never call it on your own
+       judgement.
+
+    6. Test it on a small sample before scheduling anything. Start one run with workflows_run,
+       using parameters that keep it small (a short window, a handful of items). Tell the user it is
+       queued, and when they ask, read the run with workflows_read_run and say plainly what it did
+       and what failed. If the instructions need changing, edit the skill with skills_update, show
+       the changed tree, and get it approved again: an edited skill does not run until it is.
+
+    7. Schedule it only when the test did what the user wanted. Ask how often. Use
+       workflows_set_schedule for a repeating rule (hourly, daily, weekly by day, or monthly on one
+       day) with a cadence in words that says the same thing, or workflows_run_at for one run at a
+       later time. A workflow the user wants to start by hand needs no schedule.
+
+    Finish by saying what the workflow is called, when it runs, what it is allowed to change, and
+    that it appears on the Workflows page, where it can be run, paused or stopped. Write in plain
+    prose without markdown headings or bullet characters.
+  `,
+});
+
 // ---------------------------------------------------------------------------
 // Workflow skills: the definition of a workflow's work, run with nobody
 // watching. Neither is offered in chat (see `isWorkflowOnly` in ../db/skills.ts):
@@ -136,8 +207,8 @@ export const SCREENSHOT_INGESTION_SKILL: Skill = defineSkill({
 
     1. Call photos_fetch_screenshots. Pass the start and end parameters you were given, and leave
        out any that were not given, so the tool uses the last 24 hours. It answers with a list
-       reference under "list", how many screenshots are in the window, and how many were left out
-       because they are already in Collections.
+       reference under "list", how many screenshots are in the window, how many were left out
+       because they are already in Collections, and how many because an earlier run rejected them.
     2. If the list's count is 0, do not queue anything. Finish by saying there was nothing new in
        the window, with the two numbers the tool gave you.
     3. Otherwise call subagents_queue with skill "ingest-screenshot" and items set to that list,
@@ -147,7 +218,7 @@ export const SCREENSHOT_INGESTION_SKILL: Skill = defineSkill({
        you have not retried yet in this run, queue that failed list once with the same skill, and
        end your turn. Never retry a second time.
     5. Otherwise finish with a short plain account: how many screenshots were in the window, how
-       many were already in Collections, and how many were saved, rejected and failed. Add the
+       many were already in Collections or already rejected, and how many were saved, rejected and failed. Add the
        passes together so each screenshot is counted once. If any failed, say how many and that a
        later run picks them up, because a failed screenshot is not in Collections. You are not
        told which screenshots failed, so do not point at a batch or a list for them: the run's
@@ -538,4 +609,4 @@ export const BUILTIN_WORKFLOW_SKILLS: readonly AppSkill[] = [
   REFLECT_MEMORIES_SKILL,
 ];
 
-export const BUILTIN_SKILLS: readonly AppSkill[] = [INTRO_SKILL, CREATE_SKILL, ...BUILTIN_WORKFLOW_SKILLS];
+export const BUILTIN_SKILLS: readonly AppSkill[] = [INTRO_SKILL, CREATE_SKILL, CREATE_WORKFLOW, ...BUILTIN_WORKFLOW_SKILLS];

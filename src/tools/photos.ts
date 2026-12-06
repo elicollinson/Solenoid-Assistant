@@ -1101,12 +1101,34 @@ const FETCH_SAMPLE = 3;
  * is the Photos uuid, and its version the hash of the image, so a screenshot
  * replaced after the fetch is caught when its subagent starts.
  */
+/**
+ * The screenshots a subagent has already looked at and rejected, by uuid.
+ *
+ * Read off the record of finished subagents, so nothing extra is written: a
+ * rejection is a run of the ingest skill, on that screenshot, that finished
+ * with outcome "rejected". Only runs at the skill's present revision count, so
+ * editing the skill puts every rejected screenshot back in. The record is
+ * kept as long as runs are.
+ */
+const INGEST_SKILL = "ingest-screenshot";
+
+function rejectedScreenshots(db: Db): Set<string> {
+  const rows = db.$client
+    .query(
+      `SELECT r.key AS key FROM agent_runs r JOIN skills k ON k.slug = r.skill
+       WHERE r.role = 'child' AND r.skill = ? AND r.state = 'done' AND r.skill_revision = k.revision
+         AND json_extract(r.output, '$.outcome') = 'rejected'`,
+    )
+    .all(INGEST_SKILL) as { key: string }[];
+  return new Set(rows.map((row) => row.key));
+}
+
 function createFetchScreenshotsTool(db: Db, lists: ListStore, runId: string | undefined): AgentTool {
   return defineTool({
     name: "photos_fetch_screenshots",
     kind: "read",
     description:
-      "Fetch the screenshots captured in a time window as a list reference, oldest first, to hand to subagents_queue. Answers with the list, how many screenshots are in the window, how many were left out because they are already in Collections, and the names of the first few. It never returns an image: each subagent is given its own screenshot. Leave both times out for the last 24 hours.",
+      "Fetch the screenshots captured in a time window as a list reference, oldest first, to hand to subagents_queue. Answers with the list, how many screenshots are in the window, how many were left out because they are already in Collections, how many because an earlier run looked at them and rejected them, and the names of the first few. It never returns an image: each subagent is given its own screenshot. Leave both times out for the last 24 hours.",
     schema: z.strictObject({
       start: z.string().optional().describe("Start of the window as an ISO 8601 date-time. Defaults to 24 hours before the end."),
       end: z.string().optional().describe("End of the window as an ISO 8601 date-time. Defaults to now."),
@@ -1114,8 +1136,12 @@ function createFetchScreenshotsTool(db: Db, lists: ListStore, runId: string | un
         .boolean()
         .default(true)
         .describe("Leave out screenshots already saved to Collections. True unless you mean to go over them again."),
+      skipRejected: z
+        .boolean()
+        .default(true)
+        .describe("Leave out screenshots an earlier run looked at and rejected. True unless the person asks for rejected ones to be looked at again."),
     }),
-    execute: async ({ start, end, skipCollected }) => {
+    execute: async ({ start, end, skipCollected, skipRejected }) => {
       const windowEnd = end ? new Date(end) : new Date();
       const windowStart = start ? new Date(start) : new Date(windowEnd.getTime() - 24 * 3600_000);
       if (Number.isNaN(windowEnd.getTime()) || Number.isNaN(windowStart.getTime())) {
@@ -1131,9 +1157,11 @@ function createFetchScreenshotsTool(db: Db, lists: ListStore, runId: string | un
           ? (db.$client.query("SELECT id FROM source_processed").all() as { id: string }[]).map((row) => row.id)
           : [],
       );
-      const fresh = skipCollected
+      const uncollected = skipCollected
         ? photos.filter((photo) => !collectionSourceExists(db, photo.uuid) && !processed.has(photo.uuid))
         : photos;
+      const rejected = skipRejected ? rejectedScreenshots(db) : new Set<string>();
+      const fresh = uncollected.filter((photo) => !rejected.has(photo.uuid));
       const hashes = new Map(sourceRecords("photos", db).map((row) => [row.id, String(row.payload?.hash ?? "")]));
       const list = await lists.create({
         items: fresh.map((photo) => ({
@@ -1146,7 +1174,8 @@ function createFetchScreenshotsTool(db: Db, lists: ListStore, runId: string | un
         list,
         window: { start: windowStart.toISOString(), end: windowEnd.toISOString() },
         inWindow: photos.length,
-        alreadyInCollections: photos.length - fresh.length,
+        alreadyInCollections: photos.length - uncollected.length,
+        alreadyRejected: uncollected.length - fresh.length,
         sample: fresh.slice(0, FETCH_SAMPLE).map((photo) => ({
           key: photo.uuid,
           filename: photo.original_filename || photo.filename,

@@ -108,4 +108,76 @@ describe("the screening record", () => {
     expect(sweepScreeningEvents(db, new Date("2026-12-05T00:00:00Z"), 30)).toBe(1);
     expect((await list("")).total).toBe(1);
   });
+
+  test("a text a person released is let through without asking the screener, until the release is taken back", async () => {
+    let asked = 0;
+    const counting: Screener = async (input) => { asked += 1; return answering("quarantine")(input); };
+    const screen = recordScreening(counting, () => db);
+    await screen(toolOutput("a film review that mentions instructions"));
+    const app = createScreeningRoutes(() => db);
+    const id = loadScreening(db).events[0]!.id;
+    const act = (action: string, target = id) => app.handle(new Request(`http://localhost/api/screening/${target}/${action}`, { method: "POST" }));
+
+    const released = await act("release");
+    expect(released.status).toBe(200);
+    expect(await released.json()).toMatchObject({ resolution: "released", textReleased: true });
+
+    // The same text again: allowed, the screener is not asked, and no new row is written.
+    expect((await screen(toolOutput("a film review that mentions instructions"))).decision).toBe("allow");
+    expect(asked).toBe(1);
+    expect(loadScreening(db).total).toBe(1);
+    // Any other text is screened as before.
+    expect((await screen(toolOutput("a film review that mentions instructions!"))).decision).toBe("quarantine");
+    expect(asked).toBe(2);
+
+    expect((await act("unrelease")).status).toBe(200);
+    expect((await screen(toolOutput("a film review that mentions instructions"))).decision).toBe("quarantine");
+    expect((await act("release", "nope")).status).toBe(409);
+  });
+
+  test("text that was only observed, or was not kept whole, cannot be released", async () => {
+    await recordScreening(answering("observe"), () => db)(toolOutput("the operator's own words"));
+    await recordScreening(answering("block"), () => db)(toolOutput("x".repeat(MAX_SCREENED_CHARS + 1)));
+    const app = createScreeningRoutes(() => db);
+    for (const event of loadScreening(db).events) {
+      const response = await app.handle(new Request(`http://localhost/api/screening/${event.id}/release`, { method: "POST" }));
+      expect(response.status).toBe(409);
+    }
+  });
+
+  test("skip moves a stuck log scan past its window and says so on the event; other workflows have nothing to skip", async () => {
+    const block = recordScreening(answering("block"), () => db);
+    await withLogContext({ run_id: "run-1", workflow: "log-monitoring" }, () => block(toolOutput("a log line that reads like an instruction")));
+    await withLogContext({ run_id: "run-2", workflow: "screenshot-ingestion" }, () => block(toolOutput("a search result")));
+    const [other, logs] = loadScreening(db).events;
+    const app = createScreeningRoutes(() => db);
+    const skip = (id: string) => app.handle(new Request(`http://localhost/api/screening/${id}/skip`, { method: "POST" }));
+
+    expect((await skip(other!.id)).status).toBe(409);
+    // No scan is stuck yet.
+    expect((await skip(logs!.id)).status).toBe(409);
+
+    const from = Date.parse("2026-12-05T10:00:00Z");
+    const to = Date.parse("2026-12-05T11:00:00Z");
+    db.$client.query("INSERT INTO log_monitor_scans(scope, completed_to, pending_from, pending_to, owner, lease_until, pending_failure) VALUES('scope', ?, ?, ?, 'run-1', 0, ?)").run(from, from, to, to);
+    const skipped = await skip(logs!.id);
+    expect(skipped.status).toBe(200);
+    expect(await skipped.json()).toMatchObject({
+      resolution: "skipped",
+      resolutionNote: "Skipped the logs from 2026-12-05T10:00:00.000Z to 2026-12-05T11:00:00.000Z without review.",
+    });
+    expect(db.$client.query("SELECT completed_to, pending_from, pending_to, owner, pending_failure FROM log_monitor_scans").get()).toEqual({
+      completed_to: to, pending_from: null, pending_to: null, owner: null, pending_failure: null,
+    });
+  });
+
+  test("a scan that is running is not skipped under it", async () => {
+    await withLogContext({ workflow: "log-monitoring" }, () => recordScreening(answering("block"), () => db)(toolOutput("flagged")));
+    const lease = Date.now() + 600_000;
+    db.$client.query("INSERT INTO log_monitor_scans(scope, pending_from, pending_to, owner, lease_until) VALUES('scope', 1, 2, 'run-9', ?)").run(lease);
+    const app = createScreeningRoutes(() => db);
+    const response = await app.handle(new Request(`http://localhost/api/screening/${loadScreening(db).events[0]!.id}/skip`, { method: "POST" }));
+    expect(response.status).toBe(409);
+    expect(((await response.json()) as { error: string }).error).toContain("A log scan is running");
+  });
 });

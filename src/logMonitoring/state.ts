@@ -84,3 +84,25 @@ export class MonitorState {
     }).immediate();
   }
 }
+
+/**
+ * Move every log scan past the window it is stuck on, by a person's say-so.
+ *
+ * A scan that stops on flagged text keeps its window, and the next scan reads
+ * the same window and stops on the same text. This marks the window as done
+ * without it having been reviewed. Refused while a scan holds the lease.
+ */
+export function skipPendingWindows(db: Db, now = Date.now()): Array<{ from: number; to: number }> {
+  return db.$client.transaction(() => {
+    const rows = db.$client
+      .query("SELECT scope, pending_from AS fromTime, pending_to AS toTime, lease_until AS lease FROM log_monitor_scans WHERE pending_to IS NOT NULL")
+      .all() as Array<{ scope: string; fromTime: number; toTime: number; lease: number }>;
+    if (rows.some((row) => row.lease > now)) throw new Error("A log scan is running. Try again when it has stopped.");
+    for (const row of rows) {
+      db.$client
+        .query("UPDATE log_monitor_scans SET completed_to=MAX(COALESCE(completed_to,0),?),owner=NULL,lease_until=0,pending_from=NULL,pending_to=NULL,pending_failure=NULL WHERE scope=?")
+        .run(row.toTime, row.scope);
+    }
+    return rows.map((row) => ({ from: row.fromTime, to: row.toTime }));
+  }).immediate();
+}

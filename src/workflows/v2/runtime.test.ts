@@ -14,8 +14,8 @@ import * as s from "../../db/schema";
 import { updateSkill } from "../../db/skills";
 import { loadWorkflow } from "../../db/queries/workflows";
 import { approveWorkflowTree, workflowTree } from "./link";
-import { SkillRunRefused, answerRunPermission, cancelActiveRun, continueStoppedRun, requestSkillRun } from "./runs";
-import { DrizzleQueueStore } from "./store";
+import { SkillRunRefused, answerRunPermission, cancelActiveRun, continueStoppedRun, releaseAnsweredPauses, requestSkillRun } from "./runs";
+import { DrizzleQueueStore, setRunGrant } from "./store";
 import { NOW, call, childScript, parentScript, say, testWorld, uuidOf, type TestWorld } from "./testing";
 
 let w: TestWorld;
@@ -141,6 +141,44 @@ describe("a run of screenshot ingestion", () => {
     expect(w.model.calls.at(-1)!.messages.at(-1)!.content).toContain('"alreadyInCollections":2');
   });
 
+  test("a screenshot an earlier run rejected is passed over, until the skill is edited or it is asked for", async () => {
+    await world();
+    w.addScreenshot("shot-1");
+    w.addScreenshot("shot-2");
+    // shot-2 shows nothing worth saving.
+    w.model.scripts.set("ingest-screenshot", (turn) =>
+      uuidOf(turn.opening) === "shot-2" ? call("submit_result", { outcome: "rejected", reason: "An error dialog." }) : childScript(turn),
+    );
+    const first = await w.run();
+    expect(children(first).map((c) => [c.key, (c.output as { outcome: string }).outcome])).toEqual([["shot-1", "saved"], ["shot-2", "rejected"]]);
+
+    const second = await w.run();
+    expect(children(second)).toEqual([]);
+    expect(w.model.calls.at(-1)!.messages.at(-1)!.content).toContain('"alreadyRejected":1');
+
+    // An edit to the skill is a new judge: what the old one rejected is looked at again.
+    updateSkill(w.db, "ingest-screenshot", { description: "Subagent: look at one screenshot and save what it shows, more generously." });
+    approveWorkflowTree(w.db, "screenshot-ingestion", NOW);
+    const third = await w.run();
+    expect(children(third).map((c) => c.key)).toEqual(["shot-2"]);
+  });
+
+  test("a tool group's budget is held to in code: a call past it is answered and not made", async () => {
+    await world();
+    w.addScreenshot("shot-1");
+    updateSkill(w.db, "ingest-screenshot", { toolBudgets: { collections: 2 } });
+    approveWorkflowTree(w.db, "screenshot-ingestion", NOW);
+    const answers: unknown[] = [];
+    w.model.scripts.set("ingest-screenshot", ({ step, last }) => {
+      if (step > 0) answers.push(last);
+      return step < 3 ? call("collections_list", {}) : call("submit_result", { outcome: "rejected", reason: "Out of budget." });
+    });
+    const runId = await w.run();
+    expect(children(runId).map((c) => c.state)).toEqual(["done"]);
+    expect(answers.slice(0, 2).every((answer) => !(answer as { error?: string }).error)).toBe(true);
+    expect((answers[2] as { error: string }).error).toContain("The budget of 2 collections calls for this run is spent");
+  });
+
   test("a finished subagent keeps no checkpoints", async () => {
     await world();
     w.addScreenshot("shot-1");
@@ -228,6 +266,25 @@ describe("a save with no answer yet", () => {
     expect(w.model.calls.filter((c) => c.skill === "ingest-screenshot").length).toBe(asked + 2);
     // For this run alone: the workflow's own rule is still unanswered.
     expect(workflowTree(w.db, w.workflow)!.blockers.some((b) => b.includes("collections.write"))).toBe(true);
+  });
+
+  test("subagents left paused under an answer already given are released by the worker's check", async () => {
+    await world();
+    w.addScreenshot("shot-1");
+    w.addScreenshot("shot-2");
+    revokeCollections();
+    const runId = requestSkillRunUnchecked();
+    await w.runtime.queue.idle();
+    // Nothing answered: there is nothing to release.
+    expect(await releaseAnsweredPauses(w.runtime, w.db, NOW)).toBe(0);
+
+    // The answer was recorded and the release never happened (the server stopped between the two).
+    setRunGrant(w.db, runId, "collections.write", "allow");
+    expect(await releaseAnsweredPauses(w.runtime, w.db, NOW)).toBe(2);
+    await w.runtime.queue.idle();
+    expect(savedUuids()).toEqual(["shot-1", "shot-2"]);
+    expect(w.runRow(runId).state).toBe("done");
+    expect(await releaseAnsweredPauses(w.runtime, w.db, NOW)).toBe(0);
   });
 
   test('"Always allow for this workflow" also writes the standing rule', async () => {

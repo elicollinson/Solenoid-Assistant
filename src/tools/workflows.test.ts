@@ -17,6 +17,9 @@ import { eq } from "drizzle-orm";
 import { createDb, runMigrations, ulid, type Db } from "../db";
 import * as s from "../db/schema";
 import { syncWorkflowCatalog } from "../workflows/sync";
+import { createSkill, updateSkill } from "../db/skills";
+import { pruneUncataloguedWorkflows, uncataloguedWorkflows } from "../db/mutations/pruneWorkflows";
+import { isRunnable } from "../workflows/runner";
 import { addPlainWorkflow } from "../workflows/v2/testing";
 import type { AgentTool } from "../core/tools";
 import { loaderName, readOnly, renderBriefing, type ToolGroup } from "../core/toolGroups";
@@ -39,9 +42,14 @@ const WRITES = [
   "workflows_run",
   "workflows_set_summary",
   "workflows_set_schedule",
+  "workflows_run_at",
+  "workflows_cancel_run_at",
   "workflows_set_paused",
   "workflows_set_instructions",
   "workflows_set_permissions",
+  "workflows_create",
+  "workflows_approve",
+  "workflows_delete",
 ];
 
 const names = (g: ToolGroup) => g.tools.map((t) => t.definition.function.name);
@@ -153,11 +161,11 @@ describe("the group", () => {
     }
   });
 
-  test("says in the briefing that a workflow's existence is not this database's to change", () => {
+  test("says in the briefing what a workflow is made of and how a new one is made", () => {
     const briefing = renderBriefing(group);
     expect(briefing).toContain("catalog");
     expect(briefing).toContain("create-workflow");
-    expect(briefing).toContain("delete-workflow");
+    expect(briefing).toContain("approval");
     // The shape names the four tables an agent needs and leaves the rest out.
     expect(briefing).toContain("rrule");
     expect(briefing).toContain("capability");
@@ -347,5 +355,96 @@ describe("writing", () => {
   test("writing to a slug nothing knows answers rather than throwing into the loop", async () => {
     expect((await call("workflows_set_paused", { slug: "nonsense", paused: true })).error).toContain("nonsense");
     expect((await call("workflows_set_summary", { slug: "nonsense", summary: "x" })).error).toContain("nonsense");
+  });
+});
+
+describe("a workflow a person makes", () => {
+  /** A parent that queues a child, and the child, which declares a write. */
+  function skills(): void {
+    createSkill(db, {
+      slug: "sort-one-link",
+      title: "Sort one link",
+      description: "Subagent: read one saved link and file it under a collection.",
+      instructions: "Read the link you are given and save it to the collection it belongs in. Answer with the outcome.",
+      toolGroups: ["collections"],
+      capabilities: ["collections.write"],
+      inputs: [{ name: "link", label: "Link", kind: "ref", accepts: ["text"], required: true }],
+      output: [{ name: "outcome", kind: "enum", values: ["filed", "skipped"] }],
+      slashCommand: false,
+    });
+    createSkill(db, {
+      slug: "sort-links",
+      title: "Sort links",
+      description: "Workflow: file each saved link under a collection.",
+      instructions: "Make a list of the links with reference_create, queue sort-one-link over it, and finish with the counts.",
+      toolGroups: [],
+      subagentSkills: ["sort-one-link"],
+      slashCommand: false,
+    });
+  }
+  const treeArg = (tree: { skills: Array<{ slug: string; revision: number; toolGroups: string[]; capabilities: Array<{ capability: string }> }> }) =>
+    tree.skills.map((skill) => ({ slug: skill.slug, revision: skill.revision, toolGroups: skill.toolGroups, capabilities: skill.capabilities.map((item) => item.capability) }));
+
+  test("is made from saved skills, cannot run until its tree is approved, and is approved only as it was shown", async () => {
+    skills();
+    const made = await call("workflows_create", { slug: "link-sorting", name: "Link sorting", skill: "sort-links" });
+    expect(made.tree.skills.map((skill: { slug: string; role: string; toolGroups: string[] }) => [skill.slug, skill.role, skill.toolGroups])).toEqual([
+      ["sort-links", "parent", []],
+      ["sort-one-link", "subagent", ["collections"]],
+    ]);
+    expect(made.tree.approvable).toBe(false);
+    expect(made.tree.blockers.join(" ")).toContain('"collections.write" (declared by sort-one-link) has no allow or deny yet');
+
+    // Approving before the write has an answer is refused.
+    expect((await call("workflows_approve", { slug: "link-sorting", skills: treeArg(made.tree) })).error).toContain("cannot be approved yet");
+
+    await call("workflows_set_permissions", { slug: "link-sorting", capability: "collections.write", mode: "allow" });
+    const read = await call("workflows_read", { slug: "link-sorting" });
+    expect(read.tree.approvable).toBe(true);
+    expect(read.description).toBe("Workflow: file each saved link under a collection.");
+
+    // A tree that is not the one that stands is not approved: the child was edited after it was read.
+    updateSkill(db, "sort-one-link", { toolGroups: ["collections", "tavily"] });
+    const stale = await call("workflows_approve", { slug: "link-sorting", skills: treeArg(read.tree) });
+    expect(stale.error).toContain("not what was passed");
+    expect(db.select({ tree: s.workflows.approvedTree }).from(s.workflows).where(eq(s.workflows.slug, "link-sorting")).get()!.tree).toBeNull();
+
+    const approved = await call("workflows_approve", { slug: "link-sorting", skills: treeArg(stale.tree) });
+    expect(approved.approved).toEqual([{ slug: "sort-links", revision: 1 }, { slug: "sort-one-link", revision: 2 }]);
+    expect((await call("workflows_read", { slug: "link-sorting" })).tree.blockers).toEqual([]);
+    expect(isRunnable(db, "link-sorting")).toBe(true);
+  });
+
+  test("needs a skill that exists and a slug that is free", async () => {
+    skills();
+    await expect(call("workflows_create", { slug: "link-sorting", name: "Link sorting", skill: "no-such-skill" })).rejects.toThrow("save the skill first");
+    await call("workflows_create", { slug: "link-sorting", name: "Link sorting", skill: "sort-links" });
+    await expect(call("workflows_create", { slug: "link-sorting", name: "Again", skill: "sort-links" })).rejects.toThrow("already a workflow");
+  });
+
+  test("survives a prune, and can be deleted where one this build ships cannot", async () => {
+    skills();
+    await call("workflows_create", { slug: "link-sorting", name: "Link sorting", skill: "sort-links" });
+    expect(uncataloguedWorkflows(db)).not.toContain("link-sorting");
+    expect(pruneUncataloguedWorkflows(db).removed).not.toContain("link-sorting");
+
+    expect((await call("workflows_delete", { slug: "log-monitoring" })).error).toContain("ships with this build");
+    expect(await call("workflows_delete", { slug: "link-sorting" })).toEqual({ slug: "link-sorting", deleted: true });
+    expect((await call("workflows_read", { slug: "link-sorting" })).error).toContain("link-sorting");
+  });
+});
+
+describe("a run asked for at a later time", () => {
+  test("is listed on the workflow until it is called off, and needs a time with its offset", async () => {
+    const at = new Date(Date.now() + 3_600_000).toISOString();
+    expect((await call("workflows_run_at", { slug: "log-monitoring", at: "2099-01-01T09:00:00" })).error).toContain("offset");
+    const asked = await call("workflows_run_at", { slug: "log-monitoring", at, args: { dryRun: true } });
+    expect(asked.runAt).toBe(at);
+
+    expect((await call("workflows_read", { slug: "log-monitoring" })).oneOffRuns).toEqual([{ id: asked.id, runAt: at, args: { dryRun: true } }]);
+    expect(await call("workflows_cancel_run_at", { id: asked.id })).toEqual({ id: asked.id, cancelled: true });
+    expect((await call("workflows_read", { slug: "log-monitoring" })).oneOffRuns).toEqual([]);
+    expect((await call("workflows_cancel_run_at", { id: asked.id })).error).toContain("still waiting");
+    await expect(call("workflows_run_at", { slug: "log-monitoring", at: "2020-01-01T09:00:00Z" })).rejects.toThrow("still to come");
   });
 });

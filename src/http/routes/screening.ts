@@ -1,12 +1,20 @@
 import { Elysia, t } from "elysia";
 import { getDb, type Db } from "../../db";
-import { loadScreening, loadScreeningEvent } from "../../db/queries/screening";
+import {
+  ScreeningActionError,
+  loadScreening,
+  loadScreeningEvent,
+  releaseScreeningEvent,
+  skipScreeningEvent,
+  unreleaseScreeningEvent,
+} from "../../db/queries/screening";
 import { SCREENING_OUTCOMES } from "../../shared/screening";
 
 /**
- * The Screening page's reads. Read-only: a person looks at what screening
- * withheld and why. The screened text is served to the browser and nowhere
- * else; no tool reads these routes or this table.
+ * The Screening page: a person looks at what screening withheld and why, and
+ * can release a text they have read or move a stuck log scan on. The screened
+ * text is served to the browser and nowhere else; no tool reads these routes
+ * or this table, and no tool can release or skip.
  */
 export function createScreeningRoutes(resolveDb: () => Db = getDb) {
   return new Elysia({ name: "routes.screening" })
@@ -30,5 +38,21 @@ export function createScreeningRoutes(resolveDb: () => Db = getDb) {
     }, {
       params: t.Object({ id: t.String() }),
       detail: { summary: "One screening event, with the text that was screened" },
+    })
+    .post("/api/screening/:id/:action", ({ params, set }) => {
+      const db = resolveDb();
+      try {
+        if (params.action === "release") releaseScreeningEvent(db, params.id);
+        else if (params.action === "unrelease") unreleaseScreeningEvent(db, params.id);
+        else skipScreeningEvent(db, params.id);
+      } catch (error) {
+        if (!(error instanceof ScreeningActionError)) throw error;
+        set.status = 409;
+        return { error: error.message };
+      }
+      return loadScreeningEvent(db, params.id)!;
+    }, {
+      params: t.Object({ id: t.String(), action: t.Union([t.Literal("release"), t.Literal("unrelease"), t.Literal("skip")]) }),
+      detail: { summary: "Release a screened text as safe, take that back, or move a stuck log scan past its window" },
     });
 }

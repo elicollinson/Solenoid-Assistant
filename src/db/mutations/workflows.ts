@@ -260,6 +260,47 @@ export function setWorkflowSchedule(db: Db, slug: string, change: ScheduleChange
     .run();
 }
 
+/** A workflow somebody made: a skill, a name for it, and the parameters every run of it gets. */
+export interface NewWorkflow {
+  slug: string;
+  name: string;
+  /** The slug of the skill a run of it is a run of. */
+  skill: string;
+  params?: Record<string, unknown>;
+  createdBy?: (typeof s.ACTOR)[number];
+}
+
+/**
+ * Add a workflow whose work is a skill already in the skills table.
+ *
+ * It arrives able to run only once a person has approved its tree: nothing
+ * here approves anything, grants anything or schedules anything.
+ */
+export function createWorkflow(db: Db, input: NewWorkflow, now: Date = new Date()): { id: string; slug: string } {
+  const slug = input.slug.trim().toLowerCase();
+  const name = input.name.trim();
+  if (!/^[a-z][a-z0-9-]{1,63}$/.test(slug)) throw new Error("A workflow's slug is lowercase letters, digits and hyphens, starting with a letter");
+  if (!name) throw new Error("A workflow needs a name: it is what the Workflows table shows");
+  const [taken] = db.select({ id: s.workflows.id }).from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
+  if (taken) throw new Error(`There is already a workflow called ${slug}`);
+  const [skill] = db.select({ id: s.skills.id }).from(s.skills).where(eq(s.skills.slug, input.skill)).limit(1).all();
+  if (!skill) throw new Error(`There is no skill called ${input.skill}: save the skill first`);
+
+  const id = ulid(now.getTime());
+  db.transaction((t) => {
+    t.insert(s.entities).values({ id, kind: "workflow", createdAt: now, updatedAt: now }).run();
+    t.insert(s.workflows)
+      .values({ id, slug, name, triggerKind: "on_demand", enabled: true, createdAt: now, skillId: skill.id, params: input.params ?? {} })
+      .run();
+    const versionId = ulid(now.getTime());
+    t.insert(s.workflowVersions)
+      .values({ id: versionId, workflowId: id, version: 1, config: { cadence: "On demand" }, createdAt: now, createdBy: input.createdBy ?? "user" })
+      .run();
+    t.update(s.workflows).set({ currentVersionId: versionId }).where(eq(s.workflows.id, id)).run();
+  });
+  return { id, slug };
+}
+
 /** A run to start once, at a time still to come. */
 export interface OneOffRunRequest {
   runAt: Date;

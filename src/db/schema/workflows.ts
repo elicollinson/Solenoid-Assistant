@@ -87,6 +87,33 @@ export const workflowSchedules = sqliteTable("workflow_schedules", {
 ]);
 
 /**
+ * A run asked for once, at a time still to come.
+ *
+ * Its own table and not a `workflow_schedules` row: everything that reads a
+ * schedule takes it to be the one repeating rule a workflow has, and a row
+ * with no rule in it would have to be stepped around in each of those places.
+ *
+ * The worker starts the run when `runAt` has passed and writes `firedAt` and
+ * the run it started. One whose time passed while the worker was down, or
+ * while another run of the workflow was going, starts at the next chance.
+ */
+export const workflowOneOffRuns = sqliteTable("workflow_one_off_runs", {
+  id: text().primaryKey(),
+  workflowId: text().notNull().references(() => workflows.id, { onDelete: "cascade" }),
+  runAt: tsReq(),
+  /** What to run it with, as a schedule's `args` are. */
+  args: json<Record<string, unknown>>().notNull().default(sql`'{}'`),
+  createdAt: tsReq(),
+  createdBy: text({ enum: ACTOR }).notNull().default("user"),
+  firedAt: ts(),
+  /** The run it started. A plain id: the record outlives the run. */
+  runId: text(),
+  cancelledAt: ts(),
+}, (t) => [
+  index("workflow_one_off_runs_due").on(t.runAt).where(sql`${t.firedAt} is null and ${t.cancelledAt} is null`),
+]);
+
+/**
  * Standing instructions, versioned rather than edited in place. "I hold it in
  * your words" is only true if the words survive: the quarter-boundary rule
  * changed once, $25 to $50, and the design shows both the current rule and the

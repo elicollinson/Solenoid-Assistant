@@ -15,6 +15,7 @@ import {
   SubagentQueue,
   createHarness,
   headlessSystemPrompt,
+  isTerminal,
   type AgentProfile,
   type AgentTool,
   type Harness,
@@ -153,6 +154,30 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
   }
 
   /**
+   * Calls made so far to each budgeted tool group, by run. Kept here and not in
+   * the session, so a run carried on from a checkpoint in this worker keeps its
+   * count. A worker restart starts the count again, which errs toward more calls.
+   */
+  const spent = new Map<string, Map<string, number>>();
+
+  /** A tool that counts against its group's budget and, once that is spent, answers so instead of running. */
+  const budgeted = (tool: AgentTool, runId: string, group: string, limit: number): AgentTool => ({
+    ...tool,
+    execute: (args, context) => {
+      const counts = spent.get(runId) ?? new Map<string, number>();
+      spent.set(runId, counts);
+      const used = counts.get(group) ?? 0;
+      if (used >= limit) {
+        return {
+          error: `The budget of ${limit} ${group} call${limit === 1 ? "" : "s"} for this run is spent, so this call was not made. Finish with what you already have.`,
+        };
+      }
+      counts.set(group, used + 1);
+      return tool.execute(args, context);
+    },
+  });
+
+  /**
    * The profile a skill runs with: its tool groups held open from the start,
    * and nothing else. In chat a skill adds its groups to what chat already
    * has; unattended, they are its whole tool set.
@@ -162,9 +187,13 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
       { db, lists, runId: run.rootId, okf: options.okf, logScan: options.logScan, messages: options.messages, reflection: options.reflection },
       { groups: (skill.toolGroups ?? []) as ToolGroupName[] },
     );
+    const budgets = (skill as AppSkill).toolBudgets ?? {};
     const held = new Map<string, AgentTool>();
     for (const group of groups) {
-      for (const tool of group.tools) held.set(tool.definition.function.name, tool);
+      const limit = budgets[group.name];
+      for (const tool of group.tools) {
+        held.set(tool.definition.function.name, limit === undefined ? tool : budgeted(tool, run.id, group.name, limit));
+      }
     }
     return {
       name: `workflow/${skill.name}`,
@@ -290,6 +319,7 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
     now,
     logger: createEngineLogger("workflow"),
     onChange: async (run, previous) => {
+      if (isTerminal(run.state)) spent.delete(run.id);
       const before = run.state === "paused" && previous !== "paused" ? new Set(openPermissionQuestions(db, run.rootId).map((q) => q.id)) : undefined;
       await recordRunChange(db, run, previous);
       if (!before) return;

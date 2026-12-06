@@ -28,6 +28,7 @@ export interface SkillRecord extends Skill {
   output?: SkillOutputField[];
   maxSteps: number;
   onFlaggedOutput: s.OnFlaggedOutput;
+  toolBudgets?: Record<string, number>;
   subagentSkills: string[];
   revision: number;
   createdAt: Date;
@@ -106,6 +107,7 @@ function rowToRecord(row: typeof s.skills.$inferSelect): SkillRecord {
     ...(Array.isArray(row.output) && row.output.length ? { output: row.output } : {}),
     maxSteps: row.maxSteps,
     onFlaggedOutput: row.onFlaggedOutput,
+    ...(row.toolBudgets && Object.keys(row.toolBudgets).length ? { toolBudgets: row.toolBudgets } : {}),
     subagentSkills: Array.isArray(row.subagentSkills) ? row.subagentSkills : [],
     revision: row.revision,
     createdAt: row.createdAt,
@@ -121,6 +123,7 @@ function declaration(skill: Partial<AppSkill>) {
     ...(skill.inputs !== undefined ? { inputs: [...skill.inputs] } : {}),
     ...(skill.output !== undefined ? { output: skill.output.length ? [...skill.output] : null } : {}),
     ...(skill.maxSteps !== undefined ? { maxSteps: skill.maxSteps } : {}),
+    ...(skill.toolBudgets !== undefined ? { toolBudgets: Object.keys(skill.toolBudgets).length ? { ...skill.toolBudgets } : null } : {}),
     ...(skill.subagentSkills !== undefined ? { subagentSkills: unique(skill.subagentSkills) } : {}),
   };
 }
@@ -241,6 +244,7 @@ export interface CreateSkillInput {
   output?: readonly SkillOutputField[];
   maxSteps?: number;
   onFlaggedOutput?: s.OnFlaggedOutput;
+  toolBudgets?: Record<string, number>;
   subagentSkills?: readonly string[];
 }
 
@@ -294,6 +298,8 @@ export interface UpdateSkillPatch {
   inputs?: readonly SkillInputField[];
   output?: readonly SkillOutputField[];
   maxSteps?: number;
+  onFlaggedOutput?: s.OnFlaggedOutput;
+  toolBudgets?: Record<string, number>;
   subagentSkills?: readonly string[];
 }
 
@@ -344,7 +350,7 @@ export function updateSkill(
   const after = rowToRecord({ ...existing, ...updates } as typeof s.skills.$inferSelect);
   assertSound(after);
   const SUBSTANCE = [
-    "title", "description", "instructions", "toolGroups", "capabilities", "inputs", "output", "maxSteps", "onFlaggedOutput", "subagentSkills",
+    "title", "description", "instructions", "toolGroups", "capabilities", "inputs", "output", "maxSteps", "onFlaggedOutput", "toolBudgets", "subagentSkills",
   ] as const;
   if (SUBSTANCE.some((field) => JSON.stringify(before[field] ?? null) !== JSON.stringify(after[field] ?? null))) {
     updates.revision = existing.revision + 1;

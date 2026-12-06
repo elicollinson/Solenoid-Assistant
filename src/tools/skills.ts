@@ -84,6 +84,14 @@ const unattendedFields = {
     .max(200)
     .optional()
     .describe("Model calls per turn when it runs unattended. The only limit: there is no time limit. Defaults to 25."),
+  onFlaggedOutput: z
+    .enum(["withhold", "stop"])
+    .optional()
+    .describe("What a tool result flagged as a prompt injection does to an unattended run: 'withhold' keeps the result from the model and carries on (the default); 'stop' ends the run there. Use 'stop' for a skill whose whole input is other people's text."),
+  toolBudgets: z
+    .record(z.string(), z.number().int().min(1).max(1000))
+    .optional()
+    .describe("The most calls one unattended run may make to the tools of a group, by group name, e.g. {\"tavily\": 6}. A call past the budget is answered with the budget being spent and is not run. Omit for no limit beyond maxSteps."),
   subagentSkills: z
     .array(slugSchema)
     .optional()
@@ -123,6 +131,7 @@ export function skillsGroup(context: ToolGroupContext) {
         inputs: "JSON list of its input fields: plain parameters, and at most one 'ref' field for content",
         output: "JSON list of the fields of its unattended answer, or null when its answer is its text",
         maxSteps: "Model calls per turn when it runs unattended",
+        toolBudgets: "JSON map of tool group to the most calls one unattended run may make to it",
         onFlaggedOutput: "What a flagged tool result does to a run of it: withhold keeps the result from the model and carries on, stop ends the run",
         subagentSkills: "JSON list of skill slugs it may queue as subagents",
         revision: "Incremented on every edit to what the skill is or does",

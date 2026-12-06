@@ -39,8 +39,11 @@ import * as s from "../db/schema";
 import { describeTable } from "../db/schemaDoc";
 import { loadWorkflow, loadWorkflows } from "../db/queries/workflows";
 import {
+  cancelOneOffRun,
   grantWorkflowPermission,
+  pendingOneOffRuns,
   revokeWorkflowPermission,
+  scheduleOneOffRun,
   setWorkflowInstructions,
   setWorkflowPaused,
   setWorkflowSchedule,
@@ -231,6 +234,7 @@ export function workflowsGroup(context: ToolGroupContext): ToolGroup {
         pausedBy: workflow.pausedBy,
         pauseReason: workflow.pauseReason,
         schedule: scheduleFor(workflow.id),
+        oneOffRuns: pendingOneOffRuns(db, workflow.id).map((run) => ({ id: run.id, runAt: iso(run.runAt), args: run.args })),
         permissions: permissionsFor(workflow.id),
         instruction: instructionFor(workflow.id),
       };
@@ -411,7 +415,10 @@ export function workflowsGroup(context: ToolGroupContext): ToolGroup {
         .min(1)
         .describe(
           "An RFC 5545 RRULE, without the 'RRULE:' prefix: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=6;" +
-            "BYMINUTE=0' for weekday mornings, 'FREQ=DAILY;BYHOUR=7;BYMINUTE=0' for every day at seven.",
+            "BYMINUTE=0' for weekday mornings, 'FREQ=DAILY;BYHOUR=7;BYMINUTE=0' for every day at seven, " +
+            "'FREQ=MONTHLY;BYMONTHDAY=1;BYHOUR=9;BYMINUTE=0' for the first of each month. Only these shapes " +
+            "fire: hourly, daily, weekly by day, and monthly on one day (1 to 28, or -1 for the last day). " +
+            "Anything else is saved and reported as unable to run.",
         ),
       cadence: z
         .string()
@@ -443,6 +450,44 @@ export function workflowsGroup(context: ToolGroupContext): ToolGroup {
       setWorkflowSchedule(db, slug, { rrule, cadence, ...(tz ? { tz } : {}), ...(jitterSecs === undefined ? {} : { jitterSecs }) });
       return { slug, rrule, cadence };
     },
+  });
+
+  const runAt = defineTool({
+    name: "workflows_run_at",
+    kind: "write",
+    description:
+      "Ask for one run of a workflow at a later time: 'run the screenshot pass tonight at nine'. It is one " +
+      "more run and changes nothing else: the repeating schedule, if there is one, stays as it is. The run " +
+      "starts within half a minute of the time. If another run of the workflow is going then, or the " +
+      "workflow is paused, it starts when it next can, however late that is. To run it now use workflows_run; to " +
+      "make it repeat use workflows_set_schedule. workflows_read lists the ones still waiting.",
+    schema: z.object({
+      slug: slugSchema,
+      at: z
+        .string()
+        .min(1)
+        .describe(
+          "When to start it, as an ISO 8601 date-time with its offset: '2026-12-06T21:00:00-05:00'. It must " +
+            "be in the future. Work the offset out from the person's zone; a time with no offset is refused.",
+        ),
+      args: z.record(z.string(), z.unknown()).default({}).describe("What to run it with, as workflows_run takes."),
+    }),
+    execute: ({ slug, at, args }) => {
+      if (!bySlug(slug)) return { error: `No workflow called ${slug}` };
+      if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(at.trim())) return { error: "Give the time with its offset, such as 2026-12-06T21:00:00-05:00" };
+      const scheduled = scheduleOneOffRun(db, slug, { runAt: new Date(at), args, createdBy: "agent" });
+      return { slug, id: scheduled.id, runAt: iso(scheduled.runAt) };
+    },
+  });
+
+  const cancelRunAt = defineTool({
+    name: "workflows_cancel_run_at",
+    kind: "write",
+    description:
+      "Call off a one-off run that has not started yet, by the id workflows_read lists under oneOffRuns. " +
+      "A run that has already started is stopped another way, and the repeating schedule is not touched.",
+    schema: z.object({ id: z.string().min(1).describe("The one-off run's id, from workflows_read.") }),
+    execute: ({ id }) => (cancelOneOffRun(db, id) ? { id, cancelled: true } : { error: "No one-off run by that id is still waiting" }),
   });
 
   const setPaused = defineTool({
@@ -595,6 +640,8 @@ export function workflowsGroup(context: ToolGroupContext): ToolGroup {
     start,
     setSummary,
     setSchedule,
+    runAt,
+    cancelRunAt,
     setPaused,
     setInstructions,
     setPermissions,

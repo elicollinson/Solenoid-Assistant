@@ -46,7 +46,8 @@ import { CalendarPhone } from "./CalendarPhone";
 import { MemoryPhone } from "./MemoryPhone";
 import { RecommendationsPhone } from "./RecommendationsPhone";
 import { RemindersPhone } from "./RemindersPhone";
-import { WorkflowsPhone, isSheetTab, type SheetTab, type WorkflowEdits, type WorkflowTrigger } from "./WorkflowsPhone";
+import { PiPhone } from "./PiPhone";
+import { WorkflowsPhone,isSheetTab, type SheetTab, type WorkflowEdits, type WorkflowTrigger } from "./WorkflowsPhone";
 import { NO_TRIGGER, triggerFor, triggerReducer } from "./trigger";
 import { runGoing } from "../WorkflowDetail";
 import { ChatPhone } from "./ChatPhone";
@@ -286,8 +287,10 @@ export function PhoneHome() {
           onInvoke={invoke}
           onResolve={resolve}
           onDeferred={answerDeferred}
+          onPi={goto("Pi")}
         />
       ) : null}
+      {tab === "Pi" ? <PiPhone tab={tab} onTab={setTab} onWorkflows={goto("Workflows")} /> : null}
     </div>
   );
 }
@@ -580,7 +583,9 @@ function Workflows({
   onInvoke,
   onResolve,
   onDeferred,
+  onPi,
 }: Chrome & {
+  onPi: () => void;
   nonce: number;
   openSlug: string | null;
   onOpen: (slug: string | null) => void;
@@ -700,6 +705,12 @@ function Workflows({
 
   return (
     <PhoneScreen meta={list.status === "ready" ? `${count} workflows` : undefined} tab={tab} onTab={onTab} onAsk={openSlug ? undefined : onAsk}>
+      <PhoneSegments
+        items={[
+          { label: "Workflows", selected: true, onSelect: () => {} },
+          { label: "Pi", selected: false, onSelect: onPi },
+        ]}
+      />
       {list.status === "loading" ? <PhoneNotice label="Reading" text="Listing everything I run." /> : null}
       {list.status === "error" ? <PhoneNotice label="No answer" text={`I couldn't list them — ${list.message}.`} /> : null}
       {pauseError ? <PhoneAlert label="Not changed">{pauseError} The schedule is as it was.</PhoneAlert> : null}

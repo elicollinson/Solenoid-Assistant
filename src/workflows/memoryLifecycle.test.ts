@@ -17,7 +17,7 @@ import { validateSynthesis } from "./dreamSynthesis";
 
 const cleanup: (() => unknown | Promise<unknown>)[] = [];
 afterEach(async () => { configureFileMutation(); for (const fn of cleanup.splice(0)) await fn(); });
-const config: EmbeddingConfig = { enabled: true, project: "synthetic", location: "global", model: "gemini-embedding-2", dimensions: 3, dailyTokens: 100_000 };
+const config: EmbeddingConfig = { enabled: true, provider: "google", project: "synthetic", location: "global", model: "gemini-embedding-2", dimensions: 3, dailyTokens: 100_000 };
 async function setup() {
   const dir = await mkdtemp(join(tmpdir(), "memory-lifecycle-"));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));

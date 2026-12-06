@@ -17,7 +17,8 @@ Generated issues contain summary, observed impact (or explicit uncertainty), per
 | `LOG_MONITOR_ENABLED` | `false` | Enables live scheduled/manual incident scans; dry run remains available |
 | `LOG_MONITOR_GITHUB_REPOSITORY` | `elicollinson/Solenoid-Assistant` | One operator-configured repository for all monitored services |
 | `LOG_MONITOR_GITHUB_TOKEN` | empty | GitHub issue access; required when the agent reads/issues incidents |
-| `LOG_MONITOR_LOOKBACK_MINUTES` | `60` | Initial lookback and maximum checkpoint catch-up increment |
+| `LOG_MONITOR_LOOKBACK_MINUTES` | `60` | Initial lookback, and what one scan covers when it is on time. A scan that is behind covers up to three of these |
+| `LOG_MONITOR_MAX_BEHIND_MINUTES` | `1440` | Further behind than this, a scan starts from the present and reports the stretch it skipped |
 | `LOG_MONITOR_OVERLAP_MINUTES` | `5` | Rescan overlap for late arrivals; duplicates reuse issues |
 | `LOG_MONITOR_LAG_SECONDS` | `60` | Delay between the scan end and current time |
 | `LOG_MONITOR_MAX_ROWS` | `50000` | Maximum records in one scan |

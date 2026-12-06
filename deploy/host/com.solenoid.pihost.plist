@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The pi host daemon: runs pi coding-agent sessions on this Mac for Solenoid.
+
+  A template. install-pihost.sh replaces __HOME__ and copies the result to
+  ~/Library/LaunchAgents; do not load this file as it is.
+
+  A LaunchAgent in the user's session, not a LaunchDaemon: pi must run as the
+  person whose folders, git credentials and ~/.pi/agent configuration it uses.
+
+  The program is a single compiled binary, not `bun run` in a checkout, so the
+  daemon keeps working whatever branch the repo is on and whether or not
+  Solenoid's own server runs on this machine at all.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.solenoid.pihost</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__HOME__/.local/bin/solenoid-pi-host</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<!-- pi reads ~/.pi/agent from HOME; launchd sets almost nothing itself. -->
+		<key>HOME</key>
+		<string>__HOME__</string>
+		<!-- What pi's tools can find. A session's `bash` inherits this, so it
+		     needs everything a terminal would have: node, git, gh, rg. -->
+		<key>PATH</key>
+		<string>__HOME__/.local/bin:__HOME__/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>PI_HOST_TOKEN_FILE</key>
+		<string>__HOME__/.config/solenoid/pi-host.token</string>
+		<!-- Loopback. Containers in the Lima VM reach it as host.lima.internal,
+		     the same way they reach credproxy; nothing off this Mac can. -->
+		<key>PI_HOST_BIND</key>
+		<string>127.0.0.1</string>
+		<key>PI_HOST_PORT</key>
+		<string>8505</string>
+	</dict>
+	<key>WorkingDirectory</key>
+	<string>__HOME__</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>15</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>StandardOutPath</key>
+	<string>__HOME__/Library/Logs/solenoid/pi-host.log</string>
+	<key>StandardErrorPath</key>
+	<string>__HOME__/Library/Logs/solenoid/pi-host.log</string>
+</dict>
+</plist>

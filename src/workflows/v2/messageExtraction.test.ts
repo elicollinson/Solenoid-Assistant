@@ -141,6 +141,22 @@ describe("iMessage extraction as skills", () => {
     expect(counts.sort((a, b) => a - b)).toEqual([20, 50, 50]);
   });
 
+  test("messages sharing a timestamp at a cut go to one subagent, not two", async () => {
+    // Messages 48 to 52 arrive in the same instant, across where the fiftieth-message cut would fall.
+    const burst = Array.from({ length: 80 }, (_, i) => message("chat-burst", i >= 48 && i <= 52 ? 452 : 500 - i, `message ${i}.`));
+    await world(burst);
+    const read: string[] = [];
+    w.model.scripts.set("extract-conversation", ({ opening }) => {
+      read.push(...(opening.content.match(/message \d+\./g) ?? []));
+      return call("submit_result", { memory: "nothing", summary: "Chatter." });
+    });
+    w.model.scripts.set("digest-conversations", () => call("submit_result", { summary: "Chatter." }));
+    const runId = await run();
+    expect(w.runRow(runId).state).toBe("done");
+    expect(read).toHaveLength(80);
+    expect(new Set(read).size).toBe(80);
+  });
+
   test("a failed subagent is not run again, and the rest are still digested", async () => {
     await world([message("chat-a", 30, "First"), message("chat-b", 20, "Second")]);
     w.model.scripts.set("extract-conversation", ({ opening }) => {

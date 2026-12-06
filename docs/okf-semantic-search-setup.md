@@ -6,6 +6,17 @@
 
 There is no history page, proposal inbox, new login, or separate dream enable flag. The normal workflow run shows its changes and any failures. Its seeded `okf.write` permission is `allow`; existing `ask` and `deny` behavior remains available through Workflows. When set to `ask`, the existing deferred-write mechanism holds the exact update and checks source versions again before writing it.
 
+## Local embeddings
+
+Set `OKF_EMBEDDING_PROVIDER=omlx` to embed with a model on the local model server, not with Google. It calls `POST {OMLX_BASE_URL}/embeddings` (the OpenAI shape) with `OMLX_API_KEY`, the same URL and token chat uses, so a credential proxy in front of the model server must allow that path.
+
+- `OKF_EMBEDDING_MODEL` is the model's name on the server. There is no default.
+- `OKF_EMBEDDING_DIMENSIONS` is the model's own vector width. It is not sent to the server; a vector of another width is refused.
+- Every memory is indexed without a backfill step and there is no daily ceiling, since nothing is paid for and the text stays on our own machines.
+- Vectors are kept per provider and model. Changing either starts a new index; the old vectors are not read.
+
+The rest of this page is the Google setup.
+
 ## Setup
 
 1. Keep the application's existing Google credentials available to both server and worker. The shared loader preserves this order:

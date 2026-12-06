@@ -9,6 +9,7 @@ import { safetyRoutes } from "./http/routes/safety";
 import { screenshotRoutes } from "./http/routes/screenshots";
 import { createLogRoutes } from "./http/routes/logs";
 import { createInferenceRoutes } from "./http/routes/inference";
+import { createPiRoutes } from "./http/routes/pi";
 import { createUiRoutes } from "./http/routes/ui";
 import { createWebRoutes, findWebBuild } from "./http/routes/web";
 import { requestContext } from "./http/requestContext";
@@ -48,6 +49,7 @@ export const app = new Elysia({
   .use(createChatRoutes())
   .use(createLogRoutes())
   .use(createInferenceRoutes())
+  .use(createPiRoutes())
   // Last, and only if built: its wildcard would otherwise answer for routes
   // that belong to the API above it.
   .use(webBuild ? createWebRoutes(webBuild) : new Elysia({ name: "routes.web.absent" }));

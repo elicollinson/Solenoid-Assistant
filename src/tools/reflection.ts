@@ -8,6 +8,7 @@
 // (../workflows/dream.ts): a synthesis is saved only if every claim
 // quotes its sources exactly, every source is covered, and no source or
 // overview changed since it was read.
+import { embeddingConfig } from "../knowledgeSearch/embedding";
 import { z } from "zod";
 import { defineTool } from "../core/tools";
 import { defineToolGroup } from "../core/toolGroups";
@@ -73,17 +74,26 @@ export function reflectionGroup(context: ToolGroupContext) {
           });
           return {
             list,
+            ...(selected.unavailable ? { note: indexNote() } : {}),
             memoriesConsidered: selected.seeds,
             passedOver: {
               overviewAlreadyCurrent: selected.unchanged,
               identityUncertain: selected.uncertain,
               indexNotReady: selected.unavailable,
+              tooLargeToSynthesize: selected.oversized,
             },
           };
         },
       }),
     ],
   });
+}
+
+/** Why memories were passed over for want of the index, so the account does not promise what will not happen. */
+function indexNote(): string {
+  return embeddingConfig().enabled
+    ? "Some memories are not in the search index yet. It is built in the background; a later run reaches them."
+    : "Memory embeddings are turned off (OKF_EMBEDDINGS_ENABLED), so related memories cannot be found. Running again changes nothing until they are turned on; say so in your account.";
 }
 
 /** The update a subagent's synthesis of its group becomes, checked against the memories as they are now. */

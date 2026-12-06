@@ -27,7 +27,7 @@ import { collect, digest, type Query } from "../logMonitoring/collection";
 import { loadMonitorConfig, type MonitorConfig } from "../logMonitoring/config";
 import { GitHubClient, type GitHubIssues } from "../logMonitoring/github";
 import { MonitorState } from "../logMonitoring/state";
-import { createMonitorTools, resultSchema } from "../logMonitoring/tools";
+import { createMonitorTools, MistakenCall, resultSchema } from "../logMonitoring/tools";
 import type { ToolGroupContext } from "./groups";
 
 /** What a test puts in place of the configured services. */
@@ -56,6 +56,36 @@ interface OpenScan {
 
 /** Scans in this process, by run. Rebuilt from the database when the worker has restarted. */
 const scans = new Map<string, OpenScan>();
+/** Runs whose scan is finished. A model that opens again after finishing must not be given the next window. */
+const finished = new Set<string>();
+
+/** A scan that is behind may cover this many lookbacks at once, so an hourly scan gains on a backlog. */
+const CATCH_UP_LOOKBACKS = 3;
+
+/**
+ * The window a new scan covers. It starts where the last completed scan ended.
+ * A scan that is behind covers more than one lookback so it catches up, and one
+ * further behind than `maxBehindMinutes` gives the old stretch up: those logs
+ * have aged out or are too many to read, and scanning them hour by hour would
+ * keep the scan away from the present for good. What it gives up is `skipped`.
+ */
+export function scanWindow(
+  completedTo: number | null,
+  latest: number,
+  config: Pick<MonitorConfig, "lookbackMinutes" | "overlapMinutes" | "maxBehindMinutes">,
+): { from: number; to: number; skipped: { from: number; to: number } | null } {
+  const lookback = config.lookbackMinutes * 60000;
+  if (completedTo === null) return { from: latest - lookback, to: latest, skipped: null };
+  if (latest - completedTo > config.maxBehindMinutes * 60000) {
+    return { from: latest - lookback, to: latest, skipped: { from: completedTo, to: latest - lookback } };
+  }
+  const behind = latest - completedTo > lookback;
+  return {
+    from: completedTo - config.overlapMinutes * 60000,
+    to: Math.min(latest, completedTo + lookback * (behind ? CATCH_UP_LOOKBACKS : 1)),
+    skipped: null,
+  };
+}
 
 const NEVER = new AbortController().signal;
 
@@ -132,7 +162,7 @@ export function logScanGroup(context: ToolGroupContext) {
     try {
       return await innerTool(scan, name).execute(input);
     } catch (error) {
-      if (!scan.dryRun) scan.state.fail(runId!, now());
+      if (!scan.dryRun && !(error instanceof MistakenCall)) scan.state.fail(runId!, now());
       throw error;
     }
   };
@@ -156,6 +186,9 @@ export function logScanGroup(context: ToolGroupContext) {
         execute: async (_input, toolContext) => {
           if (!runId) throw new Error("A log scan runs inside a workflow run");
           const signal = toolContext?.signal ?? NEVER;
+          if (finished.has(runId)) {
+            return { enabled: true, finished: true, message: "This run's scan is already finished. There is nothing more to scan in this run." };
+          }
           const existing = scans.get(runId);
           if (existing) {
             existing.state.acquire(now(), runId);
@@ -177,15 +210,26 @@ export function logScanGroup(context: ToolGroupContext) {
             if (!going) state.release(holder);
           }
           const { completedTo } = state.acquire(now(), runId);
-          const to = Math.min(
-            now() - config.lagSeconds * 1000,
-            completedTo === null ? Infinity : completedTo + config.lookbackMinutes * 60000,
-          );
-          const from = completedTo === null ? to - config.lookbackMinutes * 60000 : completedTo - config.overlapMinutes * 60000;
+          const { from, to, skipped } = scanWindow(completedTo, now() - config.lagSeconds * 1000, config);
           const window = dryRun ? { fromTime: from, toTime: to } : state.window(runId, from, to);
           if (window.toTime <= window.fromTime) throw new Error("Invalid log scan window; check system clock");
           const scan = await build(state, config, window, dryRun, signal);
-          return { enabled: true, dryRun, ...scan.collection };
+          // Only said when this call chose the window: a window kept from an earlier open was reported then.
+          const gaveUp = skipped && window.fromTime === from && window.toTime === to;
+          return {
+            enabled: true,
+            dryRun,
+            ...scan.collection,
+            ...(gaveUp
+              ? {
+                  skipped: {
+                    from: new Date(skipped.from).toISOString(),
+                    to: new Date(skipped.to).toISOString(),
+                    reason: "The last completed scan was too long ago to carry on from. These logs were not scanned; say so in your account.",
+                  },
+                }
+              : {}),
+          };
         },
       }),
       defineTool({
@@ -238,6 +282,7 @@ export function logScanGroup(context: ToolGroupContext) {
           if (!scan.dryRun) scan.state.complete(runId!, scan.window.toTime, now());
           else scan.state.release(runId!);
           scans.delete(runId!);
+          finished.add(runId!);
           return {
             finished: true,
             dryRun: scan.dryRun,
@@ -257,4 +302,5 @@ export function logScanGroup(context: ToolGroupContext) {
 /** Forget this process's scans. For tests. */
 export function resetLogScans(): void {
   scans.clear();
+  finished.clear();
 }

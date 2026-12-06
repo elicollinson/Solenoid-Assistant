@@ -12,7 +12,7 @@ import type { SearchInput } from "../okf/store";
 import { extractFields } from "../db/okf/fields";
 import { provenanceOf, sourceEntries, uriFor } from "../db/okf/reindex";
 import { shelfFor } from "../db/okf/classify";
-import { configId, decode, EmbeddingError, encode, formatInput, googleEmbeddings, maxInputBytes, normalize,
+import { configId, decode, embeddingProvider, EmbeddingError, encode, formatInput, isLocal, maxInputBytes, missingSetup, normalize,
   type EmbeddingConfig, type EmbeddingProvider } from "./embedding";
 
 type Document = { scope: string; concept_id: string; source_hash: string; approved_config: string | null;
@@ -114,7 +114,7 @@ export class KnowledgeIndex {
     provider?: EmbeddingProvider, private readonly now: () => number = Date.now) {
     this.root = canonicalBundleRoot(root);
     this.configId = configId(config);
-    this.provider = provider ?? googleEmbeddings(config);
+    this.provider = provider ?? embeddingProvider(config);
   }
   private get sql() { return this.dbFactory().$client; }
   private all<T>(query: string, ...args: SQLQueryBindings[]) { return this.sql.query<T, SQLQueryBindings[]>(query).all(...args); }
@@ -147,7 +147,8 @@ export class KnowledgeIndex {
       const seen = new Set(scanned.documents.map(d => d.concept_id));
       for (const doc of scanned.documents) {
         const old = previous.get(doc.concept_id);
-        const explicit = options.enroll === "all" || options.enroll?.includes(doc.concept_id);
+        // Enrolment guards a paid backfill and text leaving for a cloud provider. A local model is neither.
+        const explicit = (isLocal(this.config) && this.config.enabled) || options.enroll === "all" || options.enroll?.includes(doc.concept_id);
         const changed = old && old.source_hash !== doc.source_hash;
         doc.approved_config = explicit || (!old && initialized) || changed ? this.configId : old?.approved_config ?? null;
         const fm = JSON.parse(doc.frontmatter) as Record<string, unknown>;
@@ -224,8 +225,11 @@ export class KnowledgeIndex {
     // Reserve UTF-8 bytes as a conservative token ceiling. Never refund a failed
     // or timed-out call: it may already have been billed remotely.
     const tokens = Buffer.byteLength(formatInput(this.config, input, kind));
-    if (!this.config.project) throw new EmbeddingError("missing_project");
+    const missing = missingSetup(this.config);
+    if (missing) throw new EmbeddingError(missing);
     if (tokens > maxInputBytes(this.config)) throw new EmbeddingError("input_too_large");
+    // The daily ceiling is a spending limit. A local model spends nothing.
+    if (isLocal(this.config)) return;
     const day = this.today();
     const allowed = this.sql.transaction(() => {
       this.run("INSERT OR IGNORE INTO okf_embedding_usage VALUES (?,0)", day);
@@ -242,7 +246,8 @@ export class KnowledgeIndex {
     // memories need explicit enrollment; subsequent writes can be recovered.
     this.reconcile();
     if (!this.config.enabled) return "disabled";
-    if (!this.config.project) return "missing_project";
+    const missing = missingSetup(this.config);
+    if (missing) return missing;
     const owner = randomUUID();
     const job = this.sql.transaction(() => {
       const candidate = this.all<Chunk>(`SELECT c.* FROM okf_search_chunks c JOIN okf_search_documents d

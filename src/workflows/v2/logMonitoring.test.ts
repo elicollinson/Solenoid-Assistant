@@ -9,7 +9,7 @@ import * as s from "../../db/schema";
 import { digest, type Query } from "../../logMonitoring/collection";
 import { loadMonitorConfig } from "../../logMonitoring/config";
 import type { GitHubIssues, Issue } from "../../logMonitoring/github";
-import { resetLogScans } from "../../tools/logScan";
+import { resetLogScans, scanWindow } from "../../tools/logScan";
 import { requestSkillRun, supersedeStoppedRun } from "./runs";
 import { NOW, call, say, testWorld, type ScriptedTurn, type TestWorld } from "./testing";
 
@@ -86,12 +86,98 @@ async function scan(args: Record<string, unknown> = {}): Promise<string> {
 const completedTo = () =>
   (w.db.$client.query("SELECT completed_to AS at FROM log_monitor_scans WHERE scope=?").get(scope) as { at: number | null } | null)?.at ?? null;
 
-beforeEach(() => resetLogScans());
-afterEach(async () => {
-  await w.close();
+const HOUR = 3_600_000;
+const setCompletedTo = (at: number) =>
+  w.db.$client.query("INSERT INTO log_monitor_scans(scope,completed_to) VALUES(?,?)").run(scope, at);
+
+describe("the window a scan covers", () => {
+  const rules = { lookbackMinutes: 60, overlapMinutes: 5, maxBehindMinutes: 1440 };
+  const latest = NOW.getTime();
+
+  test("a first scan covers one lookback, and one on time carries on from the last", () => {
+    expect(scanWindow(null, latest, rules)).toEqual({ from: latest - HOUR, to: latest, skipped: null });
+    expect(scanWindow(latest - HOUR, latest, rules)).toEqual({ from: latest - HOUR - 300_000, to: latest, skipped: null });
+  });
+
+  test("a scan that is behind covers more than an hour, so hourly scans catch up", () => {
+    const window = scanWindow(latest - 10 * HOUR, latest, rules);
+    expect(window.to - (latest - 10 * HOUR)).toBe(3 * HOUR);
+    expect(window.skipped).toBeNull();
+  });
+
+  test("a scan too far behind starts from the present and says what it gave up", () => {
+    const old = latest - 49 * 24 * HOUR;
+    expect(scanWindow(old, latest, rules)).toEqual({ from: latest - HOUR, to: latest, skipped: { from: old, to: latest - HOUR } });
+  });
 });
 
 describe("log monitoring as a skill", () => {
+  beforeEach(() => resetLogScans());
+  afterEach(async () => {
+    await w.close();
+  });
+
+  test("a scan weeks behind reads the present, tells the model what it skipped, and moves the window to now", async () => {
+    await world();
+    setCompletedTo(NOW.getTime() - 49 * 24 * HOUR);
+    let opened: Record<string, unknown> = {};
+    const usual = scanScript();
+    w.model.scripts.set("log-monitoring", (turn) => {
+      if (turn.step === 1) opened = turn.last as Record<string, unknown>;
+      return usual(turn);
+    });
+
+    const run = await scan();
+    expect(w.runRow(run).state).toBe("done");
+    expect(opened.total).toBe(3);
+    expect((opened.skipped as { to: string }).to).toBe(new Date(NOW.getTime() - 60_000 - HOUR).toISOString());
+    expect(completedTo()).toBe(NOW.getTime() - 60_000);
+  });
+
+  test("a call with an ID that is not in the scan is refused without costing the scan", async () => {
+    await world();
+    let groups: Group[] = [];
+    let refusal = "";
+    w.model.scripts.set("log-monitoring", ({ step, last, messages }) => {
+      if (step === 0) return call("logs_open_scan", {});
+      if (step === 1) {
+        groups = (last as { groups: Group[] }).groups;
+        return call("logs_context", { evidenceId: "none", seconds: 5 });
+      }
+      if (step === 2) {
+        refusal = String(messages.filter((m) => m.role === "tool").at(-1)?.content);
+        return call("github_find_issues", { terms: [], page: 1 });
+      }
+      if (step === 3) return call("github_file_incident", incident(groups.filter((g) => g.service !== "quiet").map((g) => g.id)));
+      if (step === 4) return call("logs_finish_scan", { reviewed: reviewOf(groups) });
+      return say("Scanned.");
+    });
+
+    const run = await scan();
+    expect(refusal).toContain("not an evidence pattern ID");
+    expect(w.runRow(run).state).toBe("done");
+    expect(completedTo()).toBe(NOW.getTime() - 60_000);
+  });
+
+  test("opening again after finishing is told the scan is over and holds no lease", async () => {
+    await world();
+    let again: unknown;
+    const usual = scanScript();
+    w.model.scripts.set("log-monitoring", (turn) => {
+      if (turn.step === 4) return call("logs_open_scan", {});
+      if (turn.step === 5) {
+        again = turn.last;
+        return say("Done.");
+      }
+      return usual(turn);
+    });
+
+    await scan();
+    expect(again).toMatchObject({ finished: true });
+    const row = w.db.$client.query("SELECT owner, pending_from AS pending FROM log_monitor_scans WHERE scope=?").get(scope) as { owner: string | null; pending: number | null };
+    expect(row).toEqual({ owner: null, pending: null });
+  });
+
   test("a clean scan files one incident, moves the window on, and a second scan does not file it again", async () => {
     await world();
     w.model.scripts.set("log-monitoring", scanScript());

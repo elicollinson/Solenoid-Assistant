@@ -1,7 +1,6 @@
-import { useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Button, Composer, ConversationRow, MonoLabel, StatusMark, type State } from "../kit";
-import { useFollowBottom } from "./chat";
-import { PiTranscript, StopButton } from "./PiBlocks";
+import { PiScroll, PiTranscript, StopButton } from "./PiBlocks";
 import {
   ago,
   sessionTitle,
@@ -47,7 +46,6 @@ export function PiView({ route, go }: { route: PiRoute; go: (route: PiRoute) => 
   const ready = status.status === "ready" && status.data.reachable;
   const lists = usePiLists(ready, route.projectId);
   const view = usePiSession(ready ? route.sessionId : null, lists.refresh);
-  const { box, content } = useFollowBottom();
   const [startError, setStartError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
 
@@ -86,8 +84,11 @@ export function PiView({ route, go }: { route: PiRoute; go: (route: PiRoute) => 
     <>
       <main style={{ gridColumn: "2", display: "flex", flexDirection: "column", minHeight: 0, minWidth: 0 }}>
         <header style={{ padding: "var(--sp-9) var(--sp-10) 18px", borderBottom: "var(--border)" }}>
-          <div style={{ ...COLUMN, display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: "var(--sp-8)" }}>
-            <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-2)", minWidth: 0 }}>
+          {/* The title has the column to itself. The model, state and Stop sit
+              on the line under it with the path: beside the title they took
+              two thirds of the width whenever pi was working and squeezed the
+              title to a word a line. */}
+          <div style={{ ...COLUMN, display: "flex", flexDirection: "column", gap: "var(--sp-2)" }}>
               <h1
                 style={{
                   margin: 0,
@@ -105,6 +106,7 @@ export function PiView({ route, go }: { route: PiRoute; go: (route: PiRoute) => 
               >
                 {title}
               </h1>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--sp-6)", minHeight: 28 }}>
               {lede ? (
                 <p
                   style={{
@@ -115,12 +117,12 @@ export function PiView({ route, go }: { route: PiRoute; go: (route: PiRoute) => 
                     color: "var(--text-3)",
                     maxWidth: "var(--measure)",
                     overflowWrap: "anywhere",
+                    minWidth: 0,
                   }}
                 >
                   {lede}
                 </p>
-              ) : null}
-            </div>
+              ) : <span />}
             {route.sessionId ? (
               <div style={{ display: "flex", alignItems: "center", gap: "var(--sp-4)", flexShrink: 0 }}>
                 {view.model ? <ModelChip model={view.model} /> : null}
@@ -128,11 +130,15 @@ export function PiView({ route, go }: { route: PiRoute; go: (route: PiRoute) => 
                 <StopButton view={view} />
               </div>
             ) : null}
+            </div>
           </div>
         </header>
 
-        <div ref={box} style={{ flex: 1, minHeight: 0, overflow: "auto", padding: "0 var(--sp-10) var(--sp-9)" }}>
-          <div ref={content} style={{ ...COLUMN, display: "flex", flexDirection: "column" }}>
+        <PiScroll
+          key={route.sessionId ?? "none"}
+          style={{ padding: "0 var(--sp-10) var(--sp-9)" }}
+          innerStyle={{ ...COLUMN, display: "flex", flexDirection: "column" }}
+        >
             {status.status === "error" ? <Notice>I couldn't ask about pi — {status.message}.</Notice> : null}
             {status.status === "ready" && !status.data.reachable ? <Notice>{status.data.detail}</Notice> : null}
             {ready && lists.projects.status === "error" ? (
@@ -151,8 +157,7 @@ export function PiView({ route, go }: { route: PiRoute; go: (route: PiRoute) => 
                 pi did not start — {startError}
               </p>
             ) : null}
-          </div>
-        </div>
+        </PiScroll>
 
         {ready && (project || route.sessionId) ? (
           <footer style={{ padding: "var(--sp-6) var(--sp-10) var(--sp-8)", borderTop: "var(--border)", background: "var(--surface-panel)" }}>
@@ -162,6 +167,7 @@ export function PiView({ route, go }: { route: PiRoute; go: (route: PiRoute) => 
                 busy={starting || state === "running"}
                 waiting={state === "waiting"}
                 placeholder={route.sessionId ? "Tell pi what to do next" : "Tell pi what to do"}
+                label="Message pi"
                 style={{ borderTop: "none", padding: 0 }}
               />
             </div>
@@ -277,7 +283,10 @@ function ProjectList({
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", maxHeight: "45%", minHeight: 0 }}>
+    // With a folder open its sessions take the rest of the column, so the list
+    // is held to under half of it. With none open there is nothing below, and
+    // capping it only hid folders behind a scroll nobody could see was there.
+    <div style={{ display: "flex", flexDirection: "column", minHeight: 0, ...(selected ? { maxHeight: "45%" } : { flex: 1 }) }}>
       <div style={ASIDE_HEAD}>
         <MonoLabel style={{ letterSpacing: "0.14em" }}>Folders</MonoLabel>
         {ready ? (
@@ -338,8 +347,15 @@ export function pathTail(path: string, limit = 30): string {
 
 function ProjectRow({ project, selected, onOpen }: { project: PiProject; selected: boolean; onOpen: () => void }) {
   const [lit, setLit] = useState(false);
+  const row = useRef<HTMLButtonElement>(null);
+  // The open folder is always on show: the list scrolls once sessions take
+  // their share of the column, and the one you just added is at its end.
+  useEffect(() => {
+    if (selected) row.current?.scrollIntoView({ block: "nearest" });
+  }, [selected]);
   return (
     <button
+      ref={row}
       type="button"
       aria-current={selected ? "true" : undefined}
       onClick={onOpen}

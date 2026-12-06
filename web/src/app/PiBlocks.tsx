@@ -6,8 +6,9 @@
 // needs that Chat does not is the *output* of a call — a coding agent's work
 // is mostly what `bash` printed — so a call here opens to its arguments and
 // result where Chat's stops at a name.
-import { useState, type ReactNode } from "react";
+import { useState, type CSSProperties, type ReactNode } from "react";
 import { ApprovalBubble, Button, ChatTurn, MonoLabel, StatusMark, type ApprovalChoice } from "../kit";
+import { useFollowBottom } from "./chat";
 import { ReasoningAccordion } from "./ChatBlocks";
 import { clock, type PiDialog, type PiDialogAnswer, type PiNotice, type PiSessionView, type PiToolBlock, type PiTurn } from "./pi";
 
@@ -277,5 +278,27 @@ export function StopButton({ view, touch = false }: { view: PiSessionView; touch
     <Button variant="danger" size={touch ? "touch" : "sm"} onClick={view.stop}>
       Stop
     </Button>
+  );
+}
+
+/**
+ * The scrolling box a transcript sits in, kept at its end.
+ *
+ * A component rather than the hook used in place, for two reasons that were
+ * both bugs. The hook attaches once, when it mounts, to whatever its refs hold
+ * then: on the phone the transcript is the third screen, so the box did not
+ * exist yet and nothing ever followed — a reply arrived below the fold and
+ * sending looked like it had done nothing. And "following" is per transcript:
+ * give this a `key` of the session, and opening another one starts at its end
+ * even if you had scrolled up in the last.
+ */
+export function PiScroll({ style, innerStyle, children }: { style?: CSSProperties; innerStyle?: CSSProperties; children: ReactNode }) {
+  const { box, content } = useFollowBottom();
+  return (
+    <div ref={box} style={{ flex: 1, minHeight: 0, overflow: "auto", ...style }}>
+      <div ref={content} style={innerStyle}>
+        {children}
+      </div>
+    </div>
   );
 }

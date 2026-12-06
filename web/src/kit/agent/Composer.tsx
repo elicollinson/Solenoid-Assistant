@@ -15,7 +15,8 @@ export function filterSlashCommands(
   commands: readonly ComposerCommand[],
 ): { query: string; matches: ComposerCommand[] } | null {
   if (!commands.length) return null;
-  const match = /^\/([a-z0-9_-]*)$/i.exec(text);
+  // Colons too: pi names a skill `skill:code-review`.
+  const match = /^\/([a-z0-9_:-]*)$/i.exec(text);
   if (!match) return null;
   const query = (match[1] ?? "").toLowerCase();
   const matches = commands

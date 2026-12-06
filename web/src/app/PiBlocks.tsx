@@ -10,6 +10,7 @@ import { useState, type CSSProperties, type ReactNode } from "react";
 import { ApprovalBubble, Button, ChatTurn, MonoLabel, StatusMark, type ApprovalChoice } from "../kit";
 import { useFollowBottom } from "./chat";
 import { ReasoningAccordion } from "./ChatBlocks";
+import { PiMarkdown } from "./PiMarkdown";
 import { clock, type PiDialog, type PiDialogAnswer, type PiNotice, type PiSessionView, type PiToolBlock, type PiTurn } from "./pi";
 
 /** The first line of a call's arguments, short enough to sit beside its name. */
@@ -156,7 +157,7 @@ function Turn({
         // once a tool is running its ring is what says the turn is alive.
         pending={writing && !tools.length}
       >
-        {text || null}
+        {text ? <PiMarkdown text={text} touch={touch} /> : null}
       </ChatTurn>
       {tools.length ? <ToolStrip blocks={tools} touch={touch} /> : null}
     </div>

@@ -60,4 +60,34 @@ describe("the pi transcript", () => {
       expect(html).toContain("pi is not running");
     });
   }
+
+  test("pi's prose is drawn as markdown; your own words are left as typed", () => {
+    const md = "## Plan\n\n- edit `a.ts`\n- **run** tests\n\n```sh\nbun test\n```\n\n| file | ok |\n|---|---|\n| a.ts | yes |\n\n<script>alert(1)</script>\n\nsee [x](javascript:alert(1)) and [docs](https://example.com/a)";
+    const html = renderToStaticMarkup(
+      <PiTranscript
+        view={{
+          ...view,
+          writing: null,
+          dialogs: [],
+          notices: [],
+          refusal: null,
+          turns: [
+            { id: "user:1", role: "user", blocks: [{ kind: "text", text: "use **this** exactly" }], at: null },
+            { id: "assistant:2", role: "assistant", blocks: [{ kind: "text", text: md }], at: null },
+          ],
+        }}
+        touch={false}
+      />,
+    );
+    expect(html).toContain("use **this** exactly");
+    expect(html).toMatch(/<h4[^>]*>Plan<\/h4>/);
+    expect(html).toMatch(/<li[^>]*>edit <code[^>]*>a\.ts<\/code><\/li>/);
+    expect(html).toMatch(/<strong[^>]*>run<\/strong>/);
+    expect(html).toMatch(/<pre[^>]*><code[^>]*>bun test\n<\/code><\/pre>/);
+    expect(html).toMatch(/<td[^>]*>a\.ts<\/td>/);
+    // Another model's text: no element is made from its HTML, no script link.
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain('href="javascript:');
+    expect(html).toContain('href="https://example.com/a"');
+  });
 });

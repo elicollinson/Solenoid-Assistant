@@ -47,6 +47,7 @@ import { MemoryPhone } from "./MemoryPhone";
 import { RecommendationsPhone } from "./RecommendationsPhone";
 import { RemindersPhone } from "./RemindersPhone";
 import { PiPhone } from "./PiPhone";
+import { piRouteFromHash } from "../pi";
 import { WorkflowsPhone,isSheetTab, type SheetTab, type WorkflowEdits, type WorkflowTrigger } from "./WorkflowsPhone";
 import { NO_TRIGGER, triggerFor, triggerReducer } from "./trigger";
 import { useRunLater } from "../WorkflowRunLater";
@@ -61,7 +62,9 @@ type OpenBy = Partial<Record<PhoneTab, string | null>>;
 
 export function PhoneHome() {
   const dusk = usePrefersDusk();
-  const [tab, setTab] = useState<PhoneTab>("Chat");
+  // The phone opens on Chat, with one exception: an address that names a Pi
+  // session is a link somebody followed, and it opens there.
+  const [tab, setTab] = useState<PhoneTab>(() => (piRouteFromHash(window.location.hash) ? "Pi" : "Chat"));
   const [open, setOpen] = useState<OpenBy>({});
   // Which of the workflow sheet's four tabs is showing. Held here rather than
   // in the sheet so a feed button naming one — "Trace" — opens it there, and

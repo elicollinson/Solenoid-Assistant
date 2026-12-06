@@ -220,9 +220,10 @@ export const SCREENSHOT_INGESTION_SKILL: Skill = defineSkill({
     5. Otherwise finish with a short plain account: how many screenshots were in the window, how
        many were already in Collections or already rejected, and how many were saved, rejected and failed. Add the
        passes together so each screenshot is counted once. If any failed, say how many and that a
-       later run picks them up, because a failed screenshot is not in Collections. You are not
-       told which screenshots failed, so do not point at a batch or a list for them: the run's
-       trace names each one. Do not list every screenshot.
+       later run picks them up, because a failed screenshot is not in Collections. The summary
+       names each failed run by the screenshot's uuid with its error: say what the errors were,
+       in a few words, and give the uuids only if there are three or fewer. Do not list every
+       screenshot.
   `,
 });
 

@@ -92,6 +92,9 @@ export function createPiHostApp(deps: PiHostDeps) {
       },
       { params: t.Object({ id: t.String() }) },
     )
+    .get("/projects/:id/commands", async ({ params }) => ({ commands: await supervisor.commands(params.id) }), {
+      params: t.Object({ id: t.String() }),
+    })
     .get(
       "/projects/:id/sessions",
       async ({ params, set }) => {

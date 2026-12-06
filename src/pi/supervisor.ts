@@ -15,6 +15,7 @@
 // snapshot when they connect, then events as it changes.
 import { stat } from "node:fs/promises";
 import type {
+  PiCommand,
   PiDialog,
   PiDialogAnswer,
   PiEvent,
@@ -60,6 +61,8 @@ interface Live {
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
 /** A streaming tool's partial output is pushed at most this often. */
 const TOOL_UPDATE_MS = 250;
+/** How long a folder's command list is kept before pi is asked again. */
+const COMMANDS_TTL_MS = 10 * 60_000;
 
 export interface SupervisorOptions {
   spawn: SpawnPi;
@@ -82,6 +85,8 @@ export class PiSupervisor {
   private readonly idleMs: number;
   private readonly startMs: number;
   private readonly now: () => number;
+  /** What pi offers by name in each folder, and when that was asked. */
+  private commandCache = new Map<string, { at: number; commands: Promise<PiCommand[]> }>();
 
   constructor(private readonly options: SupervisorOptions) {
     this.maxLive = options.maxLive ?? 4;
@@ -190,6 +195,58 @@ export class PiSupervisor {
   }
 
   /** Listen to a session, live or not. The snapshot is delivered before this returns. */
+  /**
+   * The commands, prompt templates and skills pi has in a project's folder.
+   *
+   * Only pi knows: they come from its packages, the user's own directories and
+   * the project's, so the list is asked of a pi running there. A session
+   * already open in the folder is asked; otherwise one is started for the
+   * question and closed again. That costs a pi start, so the answer is kept
+   * for a while — a skill added meanwhile shows up when it is next asked.
+   */
+  commands(projectId: string): Promise<PiCommand[]> {
+    const cached = this.commandCache.get(projectId);
+    if (cached && this.now() - cached.at < COMMANDS_TTL_MS) return cached.commands;
+    const commands = this.readCommands(projectId);
+    this.commandCache.set(projectId, { at: this.now(), commands });
+    // A failure is not an answer worth keeping.
+    commands.catch(() => this.commandCache.delete(projectId));
+    return commands;
+  }
+
+  private async readCommands(projectId: string): Promise<PiCommand[]> {
+    const project = await this.options.projects.get(projectId);
+    if (!project) throw new PiError(404, `No project with id ${projectId}`);
+    await this.requireFolder(project.path);
+    const open = [...this.live.values()].find((live) => live.cwd === project.path);
+    let answer: unknown;
+    if (open) {
+      answer = await open.process.request({ type: "get_commands" });
+    } else {
+      const process = this.options.spawn({ cwd: project.path, args: ["--no-session"] });
+      try {
+        await this.hello(process);
+        answer = await process.request({ type: "get_commands" });
+      } catch (error) {
+        const exit = await this.giveUp(process);
+        throw new PiError(502, `pi could not list its commands: ${exit || (error as Error).message}`);
+      }
+      void process.close();
+    }
+    const listed = (answer as { commands?: unknown })?.commands;
+    if (!Array.isArray(listed)) return [];
+    return listed
+      .filter((one): one is { name: string; description?: unknown; source?: unknown } => typeof one?.name === "string")
+      .map(
+        (one): PiCommand => ({
+          name: one.name,
+          description: typeof one.description === "string" ? one.description : "",
+          source: one.source === "prompt" || one.source === "skill" ? one.source : "extension",
+        }),
+      )
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
   subscribe(sessionId: string, listener: Listener): () => void {
     let listeners = this.subscribers.get(sessionId);
     if (!listeners) this.subscribers.set(sessionId, (listeners = new Set()));

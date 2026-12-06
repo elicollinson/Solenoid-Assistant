@@ -703,6 +703,11 @@ export function useFollowBottom(): {
     node.addEventListener("scroll", onScroll, { passive: true });
     const watcher = new ResizeObserver(follow);
     watcher.observe(inner);
+    // The box too. A composer growing as you type, or a header gaining a
+    // line, makes it shorter and opens a gap without anything scrolling; the
+    // next stray scroll event would read that gap as you having scrolled away,
+    // and a question arriving after it would land below the fold.
+    watcher.observe(node);
     follow();
 
     return () => {

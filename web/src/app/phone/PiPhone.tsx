@@ -12,11 +12,11 @@
 // Folders are added on the desktop. Typing an absolute path on a phone
 // keyboard is nobody's idea of a feature, and the list is short and changes
 // rarely.
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Button, Composer, ConversationRow, MonoLabel, StatusMark } from "../../kit";
 import { PiScroll, PiTranscript, StopButton } from "../PiBlocks";
 import { pathTail, sessionMark } from "../PiView";
-import { ago, sessionTitle, startPiSession, usePiLists, usePiSession, usePiStatus } from "../pi";
+import { ago, piHash, piRouteFromHash, sessionTitle, startPiSession, usePiCommands, usePiLists, usePiSession, usePiStatus } from "../pi";
 import { PhoneBody, PhoneNotice, PhoneScreen, PhoneSegments, PhoneTitle, type PhoneTab } from "./chrome";
 
 const CONTROL = {
@@ -59,13 +59,33 @@ export function PiPhone({
   onTab: (tab: PhoneTab) => void;
   onWorkflows: () => void;
 }) {
-  const [projectId, setProjectId] = useState<string | null>(null);
+  // Where you are is in the address, as it is on the desktop and in the same
+  // form, so a link to a session opens that session on either frame and a
+  // reload leaves you where you were.
+  const [projectId, setProjectId] = useState<string | null>(() => piRouteFromHash(window.location.hash)?.projectId ?? null);
   // `undefined` is the session list; null is a new session not yet started.
-  const [sessionId, setSessionId] = useState<string | null | undefined>(undefined);
+  const [sessionId, setSessionId] = useState<string | null | undefined>(
+    () => piRouteFromHash(window.location.hash)?.sessionId ?? undefined,
+  );
+  useEffect(() => {
+    const next = piHash({ projectId, sessionId: sessionId ?? null });
+    if (next !== window.location.hash) window.history.replaceState(null, "", next);
+  }, [projectId, sessionId]);
+  // Leaving for another tab takes the address with it, or a reload from Chat
+  // would come back here.
+  useEffect(
+    () => () => {
+      if (piRouteFromHash(window.location.hash)) {
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      }
+    },
+    [],
+  );
   const status = usePiStatus();
   const ready = status.status === "ready" && status.data.reachable;
   const lists = usePiLists(ready, projectId);
   const view = usePiSession(ready && sessionId ? sessionId : null, lists.refresh);
+  const commands = usePiCommands(ready, projectId);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
 
@@ -122,6 +142,7 @@ export function PiPhone({
             waiting={state === "waiting"}
             placeholder="Tell pi what to do"
             label="Message pi"
+            commands={commands}
             style={{ borderTop: "none", padding: 0 }}
           />
         </div>

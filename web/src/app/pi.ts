@@ -13,6 +13,7 @@
 // file.
 import { useEffect, useRef, useState } from "react";
 import type {
+  PiCommand,
   PiDialog,
   PiDialogAnswer,
   PiEvent,
@@ -115,6 +116,33 @@ export function usePiLists(enabled: boolean, projectId: string | null): PiLists 
       refresh();
     },
   };
+}
+
+/**
+ * What can be run by name in a folder, for the composer's `/` picker.
+ *
+ * Asked once per folder and not on the tick: the daemon may have to start a pi
+ * to find out, and the list changes when a skill is installed, not while you
+ * watch. Empty until it arrives and empty if it fails — a picker is a
+ * convenience, and typing `/name` works without it.
+ */
+export function usePiCommands(enabled: boolean, projectId: string | null): PiCommand[] {
+  const read = useRead<{ commands: PiCommand[] }>(
+    enabled && projectId ? `/api/pi/projects/${encodeURIComponent(projectId)}/commands` : null,
+    0,
+  );
+  return read.status === "ready" ? read.data.commands : [];
+}
+
+/** `#/Pi/<folder>/<session>` ⇄ where the Pi page is. Null when the address is not Pi's. */
+export function piRouteFromHash(hash: string): { projectId: string | null; sessionId: string | null } | null {
+  const [view, projectId, sessionId] = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  if (view !== "Pi") return null;
+  return { projectId: projectId || null, sessionId: sessionId || null };
+}
+
+export function piHash(route: { projectId: string | null; sessionId: string | null }): string {
+  return ["#", "Pi", route.projectId, route.sessionId].filter((part) => part != null).map((part, i) => (i ? encodeURIComponent(part as string) : part)).join("/");
 }
 
 export function startPiSession(projectId: string, message: string): Promise<{ sessionId: string }> {

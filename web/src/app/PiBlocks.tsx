@@ -293,10 +293,23 @@ export function StopButton({ view, touch = false }: { view: PiSessionView; touch
  * give this a `key` of the session, and opening another one starts at its end
  * even if you had scrolled up in the last.
  */
-export function PiScroll({ style, innerStyle, children }: { style?: CSSProperties; innerStyle?: CSSProperties; children: ReactNode }) {
+export function PiScroll({
+  style,
+  innerStyle,
+  onReach,
+  children,
+}: {
+  style?: CSSProperties;
+  innerStyle?: CSSProperties;
+  /** You put a finger or a wheel to the transcript. Not a scroll event: those
+   *  also fire when the box follows new output or is resized, and whoever is
+   *  listening wants to know about you. */
+  onReach?: () => void;
+  children: ReactNode;
+}) {
   const { box, content } = useFollowBottom();
   return (
-    <div ref={box} style={{ flex: 1, minHeight: 0, overflow: "auto", ...style }}>
+    <div ref={box} onTouchMove={onReach} onWheel={onReach} style={{ flex: 1, minHeight: 0, overflow: "auto", ...style }}>
       <div ref={content} style={innerStyle}>
         {children}
       </div>

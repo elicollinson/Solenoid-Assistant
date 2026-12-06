@@ -65,9 +65,9 @@ export function AskDock({
         position: "absolute",
         left: 0,
         right: 0,
-        // Docked ON the tab bar rather than floating over the screen. Nothing
-        // in this system floats except the disc it replaced.
-        bottom: "var(--tabbar-total)",
+        // Docked on the bottom edge rather than floating over the screen.
+        // Nothing in this system floats except the disc it replaced.
+        bottom: "var(--phone-foot)",
         display: "flex",
         flexDirection: "column",
         gap: "var(--sp-3)",

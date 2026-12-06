@@ -31,7 +31,7 @@ export function Sheet({
         // and a 640px sheet then has its Close row above the top edge where
         // `overflow: hidden` clips it and nothing can dismiss it. So it is
         // capped to what is left under the app header, and scrolls inside.
-        maxHeight: "calc(100% - var(--tabbar-total) - var(--safe-top) - 56px)",
+        maxHeight: "calc(100% - var(--safe-top) - 56px)",
         display: "flex",
         flexDirection: "column",
         minHeight: 0,
@@ -70,7 +70,8 @@ export function Sheet({
           display: "flex",
           flexDirection: "column",
           gap: "var(--sp-7)",
-          padding: "var(--sp-7) var(--gutter-phone) var(--sp-9)",
+          // The home indicator sits over the last of it once installed.
+          padding: "var(--sp-7) var(--gutter-phone) calc(var(--sp-9) + var(--phone-foot))",
         }}
       >
         {children}

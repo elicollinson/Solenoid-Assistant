@@ -177,7 +177,7 @@ function Detail({
   const loaded = detail.status === "ready" && detail.data.id === row.id ? detail.data : null;
 
   return (
-    <Sheet label={row.kind} onClose={onClose} height="var(--sheet-h)" style={{ bottom: "var(--tabbar-total)" }}>
+    <Sheet label={row.kind} onClose={onClose} height="var(--sheet-h)">
       <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-3)" }}>
         {/* Top-aligned, not centred: these names run to two lines, and a mark
             centred against two lines sits in the gap between them looking

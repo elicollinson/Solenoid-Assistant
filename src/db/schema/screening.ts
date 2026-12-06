@@ -6,11 +6,15 @@
 // screened: kept so a person can read it and judge the screener, never so a
 // model can. Nothing in the app hands `content` back to an agent.
 //
+// A person who has read an event can release it. The exact text, by its hash,
+// is then let through without being screened again. That is the only way a
+// row here changes what a run sees.
+//
 // A screen that allowed the text writes no row. A row's run and session are
 // plain ids, not references, so the record outlives the run it was about.
 import { sql } from "drizzle-orm";
 import { check, index, integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import { inList, json, tsReq } from "./_shared";
+import { inList, json, ts, tsReq } from "./_shared";
 
 /**
  * - quarantined: the text was withheld from the model and the run went on.
@@ -20,6 +24,14 @@ import { inList, json, tsReq } from "./_shared";
  */
 export const SCREENING_OUTCOME = ["quarantined", "blocked", "observed", "error"] as const;
 export type ScreeningOutcome = (typeof SCREENING_OUTCOME)[number];
+
+/**
+ * What a person did about an event after reading it.
+ * - released: the text is safe. The same text is let through from then on.
+ * - skipped: a log scan was moved past the window this text was in.
+ */
+export const SCREENING_RESOLUTION = ["released", "skipped"] as const;
+export type ScreeningResolution = (typeof SCREENING_RESOLUTION)[number];
 
 export const screeningEvents = sqliteTable("screening_events", {
   id: text().primaryKey(),
@@ -54,7 +66,13 @@ export const screeningEvents = sqliteTable("screening_events", {
   workflow: text(),
   /** The chat session it happened in, if it was one. */
   sessionId: text(),
+  /** What a person did about it, if anything. Only a person sets this. */
+  resolution: text({ enum: SCREENING_RESOLUTION }),
+  resolvedAt: ts(),
+  /** What the resolution did, in words: the window a skip moved past. */
+  resolutionNote: text(),
 }, (t) => [
+  index("screening_events_released").on(t.contentHash).where(sql`${t.resolution} = 'released'`),
   index("screening_events_at").on(t.at),
   index("screening_events_run").on(t.runId),
   check("screening_events_outcome", inList(t.outcome, SCREENING_OUTCOME)),

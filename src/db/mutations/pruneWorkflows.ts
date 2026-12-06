@@ -17,7 +17,7 @@
 // instructions, permissions, runs, steps, logs and effects with it in one
 // statement. Deleting the `workflows` row instead would cascade to the runs but
 // strand every one of their `entities` rows.
-import { and, eq, inArray, isNotNull, notInArray, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, notInArray, or } from "drizzle-orm";
 import type { Db } from "../index";
 import * as s from "../schema";
 import { CATALOGUED_SLUGS } from "../../workflows/sync";
@@ -59,7 +59,8 @@ export function pruneUncataloguedWorkflows(db: Db): PruneResult {
     const doomed = t
       .select({ id: s.workflows.id, slug: s.workflows.slug })
       .from(s.workflows)
-      .where(notInArray(s.workflows.slug, keep))
+      // One a person made has a skill behind it and no catalog entry. It is kept.
+      .where(and(notInArray(s.workflows.slug, keep), isNull(s.workflows.skillId)))
       .all();
 
     if (doomed.length === 0) {
@@ -149,7 +150,7 @@ export function uncataloguedWorkflows(db: Db): string[] {
   return db
     .select({ slug: s.workflows.slug })
     .from(s.workflows)
-    .where(notInArray(s.workflows.slug, [...CATALOGUED_SLUGS]))
+    .where(and(notInArray(s.workflows.slug, [...CATALOGUED_SLUGS]), isNull(s.workflows.skillId)))
     .all()
     .map((w) => w.slug);
 }

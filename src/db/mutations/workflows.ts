@@ -19,7 +19,7 @@
 // already re-reading on a timer while a run is going, and a mutation that
 // returns its own idea of the new state is a second answer to a question the
 // next read settles anyway.
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, isNull } from "drizzle-orm";
 import { ulid, type Db } from "../index";
 import * as s from "../schema";
 
@@ -258,6 +258,91 @@ export function setWorkflowSchedule(db: Db, slug: string, change: ScheduleChange
     })
     .where(eq(s.workflowSchedules.id, existing.id))
     .run();
+}
+
+/** A workflow somebody made: a skill, a name for it, and the parameters every run of it gets. */
+export interface NewWorkflow {
+  slug: string;
+  name: string;
+  /** The slug of the skill a run of it is a run of. */
+  skill: string;
+  params?: Record<string, unknown>;
+  createdBy?: (typeof s.ACTOR)[number];
+}
+
+/**
+ * Add a workflow whose work is a skill already in the skills table.
+ *
+ * It arrives able to run only once a person has approved its tree: nothing
+ * here approves anything, grants anything or schedules anything.
+ */
+export function createWorkflow(db: Db, input: NewWorkflow, now: Date = new Date()): { id: string; slug: string } {
+  const slug = input.slug.trim().toLowerCase();
+  const name = input.name.trim();
+  if (!/^[a-z][a-z0-9-]{1,63}$/.test(slug)) throw new Error("A workflow's slug is lowercase letters, digits and hyphens, starting with a letter");
+  if (!name) throw new Error("A workflow needs a name: it is what the Workflows table shows");
+  const [taken] = db.select({ id: s.workflows.id }).from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
+  if (taken) throw new Error(`There is already a workflow called ${slug}`);
+  const [skill] = db.select({ id: s.skills.id }).from(s.skills).where(eq(s.skills.slug, input.skill)).limit(1).all();
+  if (!skill) throw new Error(`There is no skill called ${input.skill}: save the skill first`);
+
+  const id = ulid(now.getTime());
+  db.transaction((t) => {
+    t.insert(s.entities).values({ id, kind: "workflow", createdAt: now, updatedAt: now }).run();
+    t.insert(s.workflows)
+      .values({ id, slug, name, triggerKind: "on_demand", enabled: true, createdAt: now, skillId: skill.id, params: input.params ?? {} })
+      .run();
+    const versionId = ulid(now.getTime());
+    t.insert(s.workflowVersions)
+      .values({ id: versionId, workflowId: id, version: 1, config: { cadence: "On demand" }, createdAt: now, createdBy: input.createdBy ?? "user" })
+      .run();
+    t.update(s.workflows).set({ currentVersionId: versionId }).where(eq(s.workflows.id, id)).run();
+  });
+  return { id, slug };
+}
+
+/** A run to start once, at a time still to come. */
+export interface OneOffRunRequest {
+  runAt: Date;
+  /** What to run it with. Checked against the skill's inputs when the run starts. */
+  args?: Record<string, unknown>;
+  createdBy?: (typeof s.ACTOR)[number];
+}
+
+/**
+ * Ask for one run of a workflow at a later time. The repeating schedule, if
+ * there is one, is left as it is: this is one more run, not a change of rule.
+ */
+export function scheduleOneOffRun(db: Db, slug: string, request: OneOffRunRequest, now: Date = new Date()): { id: string; runAt: Date } {
+  const workflow = require_(db, slug);
+  if (Number.isNaN(request.runAt.getTime())) throw new Error("A one-off run needs a real date and time");
+  if (request.runAt.getTime() <= now.getTime()) throw new Error("A one-off run needs a time still to come: to run it now, run it");
+  const id = ulid(now.getTime());
+  db.insert(s.workflowOneOffRuns)
+    .values({ id, workflowId: workflow.id, runAt: request.runAt, args: request.args ?? {}, createdAt: now, createdBy: request.createdBy ?? "user" })
+    .run();
+  return { id, runAt: request.runAt };
+}
+
+/** Call off a one-off run that has not started. False when there is none by that id still waiting. */
+export function cancelOneOffRun(db: Db, id: string, now: Date = new Date()): boolean {
+  const changed = db
+    .update(s.workflowOneOffRuns)
+    .set({ cancelledAt: now })
+    .where(and(eq(s.workflowOneOffRuns.id, id), isNull(s.workflowOneOffRuns.firedAt), isNull(s.workflowOneOffRuns.cancelledAt)))
+    .returning({ id: s.workflowOneOffRuns.id })
+    .all();
+  return changed.length > 0;
+}
+
+/** The one-off runs of a workflow still waiting for their time, soonest first. */
+export function pendingOneOffRuns(db: Db, workflowId: string): Array<{ id: string; runAt: Date; args: Record<string, unknown> }> {
+  return db
+    .select({ id: s.workflowOneOffRuns.id, runAt: s.workflowOneOffRuns.runAt, args: s.workflowOneOffRuns.args })
+    .from(s.workflowOneOffRuns)
+    .where(and(eq(s.workflowOneOffRuns.workflowId, workflowId), isNull(s.workflowOneOffRuns.firedAt), isNull(s.workflowOneOffRuns.cancelledAt)))
+    .orderBy(asc(s.workflowOneOffRuns.runAt))
+    .all();
 }
 
 /** One thing a workflow may do, and how far it may go doing it. */

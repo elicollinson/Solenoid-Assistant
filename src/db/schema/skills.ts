@@ -41,6 +41,12 @@ export const skills = sqliteTable(
      * A skill whose whole input is other people's text (logs, say) stops.
      */
     onFlaggedOutput: text({ enum: ON_FLAGGED_OUTPUT }).notNull().default("withhold"),
+    /**
+     * The most calls one run may make to the tools of a group, by group name.
+     * A call past it is answered with the budget being spent, and not run.
+     * Null where the skill sets none.
+     */
+    toolBudgets: json<Record<string, number>>(),
     /** The skills it may queue as subagents. Empty for a skill that does its own work. */
     subagentSkills: json<string[]>().notNull().default(sql`'[]'`),
     /** Incremented on every edit. */

@@ -34,6 +34,13 @@ export interface ScreeningEvent {
   contentChars: number;
   /** How many other rows hold exactly this text. */
   repeats: number;
+  /** What a person did about it: released the text, or skipped the log scan past it. */
+  resolution: "released" | "skipped" | null;
+  /** ISO time of that. */
+  resolvedAt: string | null;
+  resolutionNote: string | null;
+  /** True when this exact text has been released, here or on another row holding it. */
+  textReleased: boolean;
 }
 
 export interface ScreeningPayload {

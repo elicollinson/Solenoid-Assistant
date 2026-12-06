@@ -1,6 +1,7 @@
 import { CollectionsView } from "./CollectionsView";
 import { PiView } from "./PiView";
 import { ScreeningView } from "./ScreeningView";
+import { useRunLater } from "./WorkflowRunLater";
 import { useEffect, useState, type CSSProperties } from "react";
 import { MonoLabel } from "../kit";
 import { usePhoneFrame } from "./frame";
@@ -656,6 +657,7 @@ function One({
   // it started before the pause is still going, and that run still moves.
   const running = workflow.status === "ready" && runGoing(workflow.data);
   const tick = useTick(running ? RUNNING_TICK_MS : null);
+  const later = useRunLater(slug, writes.reread);
 
   useEffect(() => {
     if (tick > 0) writes.reread();
@@ -727,6 +729,7 @@ function One({
         writes.reread();
       }}
       trigger={trigger}
+      later={later}
       edits={edits}
       askOnOpen={route.ask === true}
       nonce={writes.reads}

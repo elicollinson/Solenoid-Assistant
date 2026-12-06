@@ -12,6 +12,7 @@ import type {
   WorkflowReference,
   WorkflowSkillTree,
   WorkflowStepState,
+  WorkflowSubagentResult,
   WorkflowSubagents,
   WorkflowTraceNode,
 } from "../../shared/workflows";
@@ -133,6 +134,45 @@ export function runReferences(children: readonly HeadlessRun[]): WorkflowReferen
     }
   }
   return references;
+}
+
+const textOf = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value : null);
+
+/**
+ * Each subagent and what it came back with, one row apiece.
+ *
+ * The answer is passed through whole, private or not: the flag means a run is
+ * not traced or logged, and this is the owner reading their own run record,
+ * which already carries the parent's result.
+ */
+/** The run page is re-read every two seconds while a run goes, for every run kept: a long answer is cut. */
+const MAX_SUBAGENT_OUTPUT_CHARS = 4000;
+function shown(output: unknown): unknown {
+  if (output === undefined || output === null) return null;
+  const text = typeof output === "string" ? output : JSON.stringify(output, null, 2);
+  return text.length <= MAX_SUBAGENT_OUTPUT_CHARS ? output : `${text.slice(0, MAX_SUBAGENT_OUTPUT_CHARS)}\n… (cut; ${text.length} characters in all)`;
+}
+
+export function runSubagents(children: readonly HeadlessRun[]): WorkflowSubagentResult[] {
+  return children.map((child) => {
+    const answer = child.output && typeof child.output === "object" && !Array.isArray(child.output)
+      ? (child.output as { outcome?: unknown; reason?: unknown })
+      : null;
+    return {
+      id: child.id,
+      skill: child.skill,
+      state: child.state,
+      mark: mark(child.state),
+      key: child.items.length === 1 ? child.items[0]!.key : child.key,
+      items: child.items.length,
+      attempts: child.attempts,
+      outcome: textOf(answer?.outcome),
+      reason: textOf(answer?.reason),
+      error: asideOf(child),
+      output: shown(child.output),
+      private: Boolean(child.private),
+    };
+  });
 }
 
 /** The parent and children of a run, when the run is a skill's. */

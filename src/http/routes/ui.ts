@@ -10,10 +10,13 @@ import { dismissActivityRepeat } from "../../db/mutations/dismissActivity";
 import { loadKnowledge, loadKnowledgeObject } from "../../db/queries/knowledge";
 import { loadRecommendation, loadRecommendations } from "../../db/queries/recommendations";
 import { loadReminder, loadReminders } from "../../db/queries/reminders";
-import { loadWorkflow, loadWorkflows } from "../../db/queries/workflows";
+import { loadWorkflow, loadWorkflowId, loadWorkflows } from "../../db/queries/workflows";
 import {
   NoSuchWorkflowError,
+  cancelOneOffRun,
   grantWorkflowPermission,
+  pendingOneOffRuns,
+  scheduleOneOffRun,
   setWorkflowInstructions,
   setWorkflowPaused,
 } from "../../db/mutations/workflows";
@@ -232,6 +235,60 @@ export function createUiRoutes(
           404: t.Object({ error: t.String() }),
           409: t.Object({ error: t.String() }),
           500: t.Object({ error: t.String() }),
+        },
+      },
+    )
+    .post(
+      "/api/workflows/:slug/run-at",
+      ({ params, body, set }) => {
+        const runAt = new Date(body.at);
+        try {
+          const waiting = scheduleOneOffRun(resolveDb(), params.slug, { runAt, args: body.args ?? {}, createdBy: "user" });
+          return { id: waiting.id, runAt: waiting.runAt.toISOString() };
+        } catch (error) {
+          if (error instanceof NoSuchWorkflowError) {
+            set.status = 404;
+            return { error: error.message };
+          }
+          // The two things a person can get wrong about a time: it is not one,
+          // or it has passed. Anything else is not theirs to fix.
+          const badTime = Number.isNaN(runAt.getTime()) || runAt.getTime() <= Date.now();
+          set.status = badTime ? 400 : 500;
+          return { error: error instanceof Error ? error.message : "Could not schedule the run" };
+        }
+      },
+      {
+        params: t.Object({ slug: t.String() }),
+        body: t.Object({ at: t.String(), args: t.Optional(t.Record(t.String(), t.Unknown())) }),
+        detail: { summary: "Ask for one run of a workflow at a later time; the worker starts it when that time comes" },
+        response: {
+          200: t.Object({ id: t.String(), runAt: t.String() }),
+          400: t.Object({ error: t.String() }),
+          404: t.Object({ error: t.String() }),
+          500: t.Object({ error: t.String() }),
+        },
+      },
+    )
+    .delete(
+      "/api/workflows/:slug/run-at/:id",
+      ({ params, set }) => {
+        const db = resolveDb();
+        // Only a run waiting under this workflow: an id from another one is
+        // not this address's to cancel.
+        const workflow = loadWorkflowId(db, params.slug);
+        const waiting = workflow != null && pendingOneOffRuns(db, workflow).some((run) => run.id === params.id);
+        if (!waiting || !cancelOneOffRun(db, params.id)) {
+          set.status = 404;
+          return { error: "No one-off run by that id is waiting for this workflow" };
+        }
+        return { cancelled: true as const };
+      },
+      {
+        params: t.Object({ slug: t.String(), id: t.String() }),
+        detail: { summary: "Call off a one-off run that has not started" },
+        response: {
+          200: t.Object({ cancelled: t.Literal(true) }),
+          404: t.Object({ error: t.String() }),
         },
       },
     )

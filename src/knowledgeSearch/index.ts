@@ -183,6 +183,9 @@ export class KnowledgeIndex {
         this.run("DELETE FROM okf_search_chunks WHERE scope=? AND concept_id=?", this.root, old.concept_id);
         this.run("DELETE FROM okf_search_documents WHERE scope=? AND concept_id=?", this.root, old.concept_id);
       }
+      // Jobs queued under another model are never worked: only this configuration's are claimed.
+      // Finished vectors of another model are kept, so switching back does not embed them again.
+      this.run("DELETE FROM okf_search_chunks WHERE scope=? AND config_id<>? AND state<>'ready'", this.root, this.configId);
       if (options.retryFailed) this.run(`UPDATE okf_search_chunks SET state='pending',attempts=0,next_attempt=0,error=NULL
         WHERE scope=? AND config_id=? AND state='failed'`, this.root, this.configId);
       this.run("INSERT OR IGNORE INTO okf_search_scopes VALUES (?,?)", this.root, this.now());

@@ -85,6 +85,65 @@ describe("Run", () => {
   });
 });
 
+describe("Run later", () => {
+  const SLUG = "/api/workflows/screenshot-ingestion";
+  const remove = (path: string) => app.handle(new Request(`http://localhost${path}`, { method: "DELETE" }));
+  const inAnHour = () => new Date(Date.now() + 3600_000).toISOString();
+
+  test("leaves one run waiting for its time, listed on the detail without its arguments", async () => {
+    await world();
+    const at = inAnHour();
+    const response = await post(`${SLUG}/run-at`, { at, args: WINDOW });
+    expect(response.status).toBe(200);
+    const waiting = (await response.json()) as { id: string; runAt: string };
+    expect(waiting.runAt).toBe(at);
+
+    const after = await detail();
+    expect(after.oneOffRuns).toEqual([{ id: waiting.id, runAt: at }]);
+    // Nothing started: the worker does that when the time comes.
+    expect(after.executions).toEqual([]);
+    const [row] = w.db.select().from(s.workflowOneOffRuns).all();
+    expect(row).toMatchObject({ createdBy: "user", args: WINDOW });
+  });
+
+  test("takes a time with an offset, and lists the soonest first", async () => {
+    await world();
+    const later = new Date(Date.now() + 2 * 86_400_000).toISOString();
+    const sooner = new Date(Date.now() + 86_400_000).toISOString().replace("Z", "+00:00");
+    expect((await post(`${SLUG}/run-at`, { at: later })).status).toBe(200);
+    expect((await post(`${SLUG}/run-at`, { at: sooner })).status).toBe(200);
+    expect((await detail()).oneOffRuns.map((run) => run.runAt)).toEqual([new Date(sooner).toISOString(), later]);
+  });
+
+  test("refuses a time that has passed or is not one with a 400, and an unknown workflow with a 404", async () => {
+    await world();
+    const past = await post(`${SLUG}/run-at`, { at: new Date(Date.now() - 60_000).toISOString() });
+    expect(past.status).toBe(400);
+    expect((await read(past)).error).toContain("a time still to come");
+    const nonsense = await post(`${SLUG}/run-at`, { at: "next Tuesday-ish" });
+    expect(nonsense.status).toBe(400);
+    expect((await read(nonsense)).error).toContain("a real date and time");
+    expect((await post("/api/workflows/no-such-workflow/run-at", { at: inAnHour() })).status).toBe(404);
+    expect((await detail()).oneOffRuns).toEqual([]);
+  });
+
+  test("a waiting run can be called off once, and only under its own workflow", async () => {
+    await world();
+    const { id } = (await (await post(`${SLUG}/run-at`, { at: inAnHour() })).json()) as { id: string };
+
+    expect((await remove(`/api/workflows/no-such-workflow/run-at/${id}`)).status).toBe(404);
+    expect((await detail()).oneOffRuns).toHaveLength(1);
+
+    const cancelled = await remove(`${SLUG}/run-at/${id}`);
+    expect(cancelled.status).toBe(200);
+    expect(await cancelled.json()).toEqual({ cancelled: true });
+    expect((await detail()).oneOffRuns).toEqual([]);
+
+    expect((await remove(`${SLUG}/run-at/${id}`)).status).toBe(404);
+    expect((await remove(`${SLUG}/run-at/nope`)).status).toBe(404);
+  });
+});
+
 describe("the run view's payload", () => {
   test("draws the parent, its batch and its subagents folded by how they ended", async () => {
     await world();
@@ -112,6 +171,64 @@ describe("the run view's payload", () => {
       ["photo", "shot-3", "rejected", "/api/photos/shot-3/image"],
     ]);
     expect(run.detail!.references[0]!.hash).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  test("lists each subagent with the item it was given and what it answered", async () => {
+    await world();
+    w.addScreenshot("shot-1", 3);
+    w.addScreenshot("shot-2", 2);
+    w.addScreenshot("shot-3", 1);
+    w.model.scripts.set("ingest-screenshot", (turn) => {
+      if (/uuid: shot-2/.test(turn.opening.content)) return call("submit_result", { outcome: "rejected", reason: "a settings screen" });
+      return childScript(turn);
+    });
+    await post("/api/workflows/screenshot-ingestion/run", { args: WINDOW });
+    await w.runtime.queue.idle();
+
+    const subagents = (await detail()).executions[0]!.detail!.subagents;
+    expect(subagents.map((run) => [run.skill, run.key, run.state, run.mark, run.outcome, run.reason, run.error, run.items])).toEqual([
+      ["ingest-screenshot", "shot-1", "done", "ok", "saved", null, null, 1],
+      ["ingest-screenshot", "shot-2", "done", "ok", "rejected", "a settings screen", null, 1],
+      ["ingest-screenshot", "shot-3", "done", "ok", "saved", null, null, 1],
+    ]);
+    // The whole answer comes too, for the ones written to be read.
+    expect(subagents[2]!.output).toEqual({ outcome: "saved", name: "Film shot-3" });
+    expect(subagents.every((run) => run.private === false)).toBe(true);
+  });
+
+  test("a very long answer is cut for the page, and still says how it ended", async () => {
+    await world();
+    w.addScreenshot("shot-1", 1);
+    await post("/api/workflows/screenshot-ingestion/run", { args: WINDOW });
+    await w.runtime.queue.idle();
+    w.db.update(s.agentRuns).set({ output: { outcome: "saved", notes: "n".repeat(9000) } }).where(eq(s.agentRuns.role, "child")).run();
+    const [run] = (await detail()).executions[0]!.detail!.subagents;
+    expect(run!.outcome).toBe("saved");
+    expect(typeof run!.output).toBe("string");
+    expect((run!.output as string).length).toBeLessThan(4100);
+    expect(run!.output as string).toContain("characters in all");
+  });
+
+  test("a failed subagent carries its error, and a private one still carries its answer", async () => {
+    await world();
+    w.addScreenshot("shot-1", 2);
+    w.addScreenshot("shot-2", 1);
+    await post("/api/workflows/screenshot-ingestion/run", { args: WINDOW });
+    await w.runtime.queue.idle();
+    // Set on the stored rows: the read is what is under test, not how a run comes to fail.
+    const rows = w.db.select().from(s.agentRuns).where(eq(s.agentRuns.role, "child")).all();
+    const byKey = (key: string) => rows.find((row) => row.key === key)!.id;
+    w.db.update(s.agentRuns).set({ state: "failed", output: null, error: "the image could not be read", attempts: 2 }).where(eq(s.agentRuns.id, byKey("shot-1"))).run();
+    w.db.update(s.agentRuns).set({ private: true, output: { outcome: "kept_separate", reason: "not the same film" } }).where(eq(s.agentRuns.id, byKey("shot-2"))).run();
+
+    const subagents = (await detail()).executions[0]!.detail!.subagents;
+    expect(subagents.find((run) => run.key === "shot-1")).toMatchObject({
+      state: "failed", mark: "failed", outcome: null, reason: null, error: "the image could not be read", output: null, attempts: 2,
+    });
+    // Private means untraced and unlogged; the run record still shows its owner the answer.
+    expect(subagents.find((run) => run.key === "shot-2")).toMatchObject({
+      private: true, outcome: "kept_separate", reason: "not the same film", output: { outcome: "kept_separate", reason: "not the same film" },
+    });
   });
 
   test("serves the image a reference names, and nothing for one it does not hold", async () => {

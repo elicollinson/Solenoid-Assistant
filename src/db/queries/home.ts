@@ -69,6 +69,17 @@ export function loadHome(db: Db, now: Date = new Date(), surface: Surface = "des
     .all()) {
     if (row.nextRunAt) upcoming.push({ at: row.nextRunAt, what: `${row.name} runs` });
   }
+  // And the runs asked for once.
+  for (const row of db
+    .select({ runAt: s.workflowOneOffRuns.runAt, name: s.workflows.name })
+    .from(s.workflowOneOffRuns)
+    .innerJoin(s.workflows, eq(s.workflows.id, s.workflowOneOffRuns.workflowId))
+    .where(and(isNull(s.workflowOneOffRuns.firedAt), isNull(s.workflowOneOffRuns.cancelledAt), gt(s.workflowOneOffRuns.runAt, now)))
+    .orderBy(asc(s.workflowOneOffRuns.runAt))
+    .limit(6)
+    .all()) {
+    upcoming.push({ at: row.runAt, what: `${row.name} runs once` });
+  }
   const nextUp = upcoming
     .sort((a, b) => a.at.getTime() - b.at.getTime())
     .slice(0, 3)

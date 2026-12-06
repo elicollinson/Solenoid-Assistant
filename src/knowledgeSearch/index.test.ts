@@ -55,6 +55,22 @@ test("a local provider indexes the existing corpus without enrolment, and has no
   expect(await waiting.processOne()).toBe("missing_endpoint");
 });
 
+test("jobs left queued under another model are cleared when the model changes; its finished vectors are kept", async () => {
+  const local = { ...config, provider: "omlx" as const, project: undefined, baseUrl: "http://proxy.test/omlx", dailyTokens: 0 };
+  const first = setup({ ...local, model: "model-a" });
+  write("Dad", "He enjoys movies."); first.reconcile(); await drain(first);
+  write("Mom", "She gardens."); first.reconcile();
+  const byModel = () => db.$client.query("SELECT config_id AS c, state AS s, count(*) AS n FROM okf_search_chunks GROUP BY 1,2 ORDER BY 1,2").all() as Array<{ c: string; s: string; n: number }>;
+  expect(byModel().map((row) => [row.c === first.configId, row.s])).toEqual([[true, "pending"], [true, "ready"]]);
+  const ready = byModel().find((row) => row.s === "ready")!.n;
+
+  const second = new KnowledgeIndex(() => db, root, { ...local, model: "model-b" }, provider, () => now);
+  second.reconcile();
+  const after = byModel();
+  expect(after.filter((row) => row.c === first.configId).map((row) => [row.s, row.n])).toEqual([["ready", ready]]);
+  expect(after.filter((row) => row.c === second.configId).map((row) => row.s)).toEqual(["pending"]);
+});
+
 test("reconciliation recovers a crash between file save and post-write enqueue", async () => {
   const index = setup(); write("Old", "Previously existing memory");
   index.prepareWrite();

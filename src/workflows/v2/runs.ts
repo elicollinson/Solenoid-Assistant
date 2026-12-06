@@ -13,7 +13,7 @@ import { safeJson } from "../../core/tracing";
 import { workflowSkill, workflowTree } from "./link";
 import { isRunPermissionEffect, settlePermissionQuestion, writeRunLog, type RunPermissionEffect } from "./record";
 import type { WorkflowRuntime } from "./runtime";
-import { DrizzleQueueStore, setRunGrant } from "./store";
+import { DrizzleQueueStore, runGrants, setRunGrant } from "./store";
 
 type Workflow = typeof s.workflows.$inferSelect;
 
@@ -203,8 +203,8 @@ export function readRunPermission(db: Db, actionId: string): (RunPermissionEffec
  *
  * The answer is written down first and the runs are released second. A crash
  * between the two leaves an answered question over runs still paused, which
- * the hour's clock then fails; the reverse would let writes through under a
- * question that still reads as open.
+ * the worker then releases (see \`releaseAnsweredPauses\`); the reverse would
+ * let writes through under a question that still reads as open.
  */
 export async function answerRunPermission(
   runtime: WorkflowRuntime,
@@ -226,10 +226,10 @@ export async function answerRunPermission(
       .limit(1)
       .all();
     if (row) grantWorkflowPermission(db, row.slug, { capability, mode: "allow", by: "user" });
-  } else {
-    // For this run alone: later subagents of it get the same answer without asking.
-    setRunGrant(db, runId, capability, allow ? "allow" : "deny");
   }
+  // On the run as well, whichever was chosen: later subagents of it get the
+  // same answer without asking, and it is what a release tried again reads.
+  setRunGrant(db, runId, capability, allow ? "allow" : "deny");
 
   const waiting = new DrizzleQueueStore(db)
     .list({ rootId: runId, states: ["paused"] })
@@ -252,9 +252,38 @@ export async function answerRunPermission(
       db,
       runId,
       "error",
-      `${capability}: the answer was recorded but the waiting subagents could not be released (${reason}). Any still paused fail as not approved when the wait runs out; run the workflow again for those.`,
+      `${capability}: the answer was recorded but the waiting subagents could not be released (${reason}). The worker releases them at its next check.`,
       now,
     );
     throw error;
   }
+}
+
+/**
+ * Release subagents still paused on a write the person has already answered.
+ *
+ * An answer is recorded before the runs are released, so a release that threw,
+ * or a server that stopped between the two, leaves runs paused under a
+ * question that reads as settled, with no button left to press. The worker
+ * calls this on its timer: for each paused run whose capability has an answer
+ * for this run, the answer is applied again. A workflow's own standing rule is
+ * not read here: a run only pauses when that rule gave no answer.
+ */
+export async function releaseAnsweredPauses(runtime: WorkflowRuntime, db: Db, now: Date = new Date()): Promise<number> {
+  const paused = new DrizzleQueueStore(db).list({ states: ["paused"] });
+  const settled = new Map<string, boolean>();
+  for (const run of paused) {
+    const capability = run.pause?.capability;
+    if (!capability) continue;
+    const answer = runGrants(db, run.rootId)[capability];
+    if (answer) settled.set(`${run.rootId}\u0000${capability}`, answer === "allow");
+  }
+  let released = 0;
+  for (const [key, allow] of settled) {
+    const [rootId, capability] = key.split("\u0000") as [string, string];
+    const count = await runtime.queue.answer(rootId, capability, allow);
+    if (count) writeRunLog(db, rootId, "info", `${capability}: ${count} waiting ${count === 1 ? "subagent was" : "subagents were"} released on the answer already given.`, now);
+    released += count;
+  }
+  return released;
 }

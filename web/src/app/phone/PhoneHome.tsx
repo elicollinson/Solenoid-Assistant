@@ -50,6 +50,7 @@ import { PiPhone } from "./PiPhone";
 import { piRouteFromHash } from "../pi";
 import { WorkflowsPhone,isSheetTab, type SheetTab, type WorkflowEdits, type WorkflowTrigger } from "./WorkflowsPhone";
 import { NO_TRIGGER, triggerFor, triggerReducer } from "./trigger";
+import { useRunLater } from "../WorkflowRunLater";
 import { runGoing } from "../WorkflowDetail";
 import { ChatPhone } from "./ChatPhone";
 import { useChatSession } from "../ChatSession";
@@ -630,6 +631,8 @@ function Workflows({
     return () => clearInterval(timer);
   }, [running]);
 
+  const later = useRunLater(openSlug, () => setTicks((n) => n + 1));
+
   const trigger: WorkflowTrigger = {
     ...triggerFor(asked, openSlug),
     onClear: () => {
@@ -736,6 +739,7 @@ function Workflows({
           onTogglePause={onTogglePause}
           onInvoke={settle}
           trigger={trigger}
+          later={later}
           edits={edits}
           nonce={reads}
         />

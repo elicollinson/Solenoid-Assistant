@@ -19,6 +19,8 @@ import {
 import { WorkflowSkillTree } from "./WorkflowSkillTree";
 import { WorkflowRunForm } from "./WorkflowRunForm";
 import { WorkflowPermissions } from "./WorkflowPermissions";
+import { SubagentResults } from "./WorkflowSubagents";
+import { OneOffRuns, type WorkflowLater } from "./WorkflowRunLater";
 import { useRunLogs } from "./api";
 import type {
   HomeAction,
@@ -137,6 +139,7 @@ export function WorkflowDetail({
   onBack,
   onInvoke,
   trigger,
+  later,
   edits,
   askOnOpen = false,
   nonce = 0,
@@ -150,6 +153,9 @@ export function WorkflowDetail({
   onBack: () => void;
   onInvoke: (action: HomeAction) => void;
   trigger: WorkflowTrigger;
+  /** Running it once at a later time. Absent where that cannot be asked for,
+   *  and then Run later is not offered. */
+  later?: WorkflowLater;
   edits: WorkflowEdits;
   /** Arrive with the trigger form already asking — what Run on the table
    *  means, as against Open. Read once, on mount. */
@@ -163,7 +169,7 @@ export function WorkflowDetail({
   const current: Tab = (TABS as readonly string[]).includes(tab) ? (tab as Tab) : "Summary";
   const state = paused ? "idle" : workflow.state;
   const badge = paused ? "paused" : workflow.badge;
-  const [asking, setAsking] = useState(askOnOpen && workflow.runnable && workflow.inputs.length > 0);
+  const [asking, setAsking] = useState<Asking>(askOnOpen && workflow.runnable && workflow.inputs.length > 0 ? "now" : false);
 
   /* Which run every tab is about.
      Held here rather than inside the executions list because Trace and Logs
@@ -178,16 +184,27 @@ export function WorkflowDetail({
      tab, which is where it is drawn. */
   /* Once the run is on the record the form has nothing left to ask, so it
      closes itself rather than sitting over the thing you just started. */
-  if (asking && trigger.started && !trigger.pending && !trigger.error) setAsking(false);
+  if (asking === "now" && trigger.started && !trigger.pending && !trigger.error) setAsking(false);
 
   const press = () => {
     trigger.onClear();
     if (workflow.inputs.length === 0) {
+      setAsking(false);
       trigger.onRun({});
       return;
     }
     onTab("Summary");
-    setAsking(true);
+    setAsking("now");
+  };
+
+  /* Run later always opens the form, because there is always one thing to
+     ask: when. It is the same form Run opens, so anything already typed for
+     the workflow's own inputs is still in it. */
+  const pressLater = () => {
+    trigger.onClear();
+    later?.onClear();
+    onTab("Summary");
+    setAsking("later");
   };
 
   return (
@@ -237,6 +254,13 @@ export function WorkflowDetail({
             >
               {trigger.pending ? "Starting…" : state === "running" ? "Running" : "Run"}
             </Button>
+            {/* Offered while paused or running too: the run waits for its
+                time, and then for the workflow to be free. */}
+            {workflow.runnable && later ? (
+              <Button disabled={later.pending} onClick={pressLater}>
+                Run later
+              </Button>
+            ) : null}
             {/* Beside Run, and only for a run that stopped where it can be
                 carried on from: its subagents are held, not lost. */}
             {workflow.stopped ? (
@@ -267,6 +291,7 @@ export function WorkflowDetail({
             state={state}
             onInvoke={onInvoke}
             trigger={trigger}
+            later={later}
             edits={edits}
             asking={asking}
             onCloseForm={() => setAsking(false)}
@@ -282,6 +307,27 @@ export function WorkflowDetail({
   );
 }
 
+/** Whether the run form is open, and which of its two questions it is asking. */
+export type Asking = false | "now" | "later";
+
+/**
+ * What the run form needs to ask for a run later, or nothing when it is asking
+ * for one now. The form closes once the run is waiting, and stays open on a
+ * refusal so the time that was refused is still there to change.
+ */
+export function laterForm(asking: Asking, later: WorkflowLater | undefined, onClose: () => void) {
+  if (asking !== "later" || !later) return undefined;
+  return {
+    pending: later.pending,
+    error: later.error,
+    onSchedule: (at: string, args: Record<string, string>) => {
+      void later.onSchedule(at, args).then((waiting) => {
+        if (waiting) onClose();
+      });
+    },
+  };
+}
+
 function Nothing() {
   return <p style={{ ...PROSE, color: "var(--text-3)" }}>No run recorded for this workflow yet. I'll fill this in the first time it runs.</p>;
 }
@@ -291,6 +337,7 @@ function SummaryPane({
   state,
   onInvoke,
   trigger,
+  later,
   edits,
   asking,
   onCloseForm,
@@ -299,8 +346,9 @@ function SummaryPane({
   state: WorkflowDetailPayload["state"];
   onInvoke: (action: HomeAction) => void;
   trigger: WorkflowTrigger;
+  later?: WorkflowLater;
   edits: WorkflowEdits;
-  asking: boolean;
+  asking: Asking;
   onCloseForm: () => void;
 }) {
   const latest = workflow.executions[0];
@@ -360,6 +408,7 @@ function SummaryPane({
             error={trigger.error}
             onRun={(args) => trigger.onRun(args)}
             onCancel={onCloseForm}
+            later={laterForm(asking, later, onCloseForm)}
           />
         ) : trigger.error ? (
           <Panel tone="alert" style={{ maxWidth: 560 }}>
@@ -367,6 +416,8 @@ function SummaryPane({
             <span style={{ font: "var(--text-body)", color: "var(--text-2)" }}>{trigger.error}</span>
           </Panel>
         ) : null}
+
+        <OneOffRuns runs={workflow.oneOffRuns} later={later} error={asking === "later" ? null : (later?.error ?? null)} />
 
         {workflow.changed.length ? (
           <div style={COLUMN}>
@@ -420,14 +471,17 @@ function SummaryPane({
 
         {workflow.gate ? (
           <Panel tone="alert" style={{ maxWidth: 560 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ font: "var(--text-title)", color: "var(--text-1)" }}>{workflow.gate.title}</span>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "var(--sp-4)" }}>
+              <span style={{ font: "var(--text-title)", color: "var(--text-1)", minWidth: 0 }}>{workflow.gate.title}</span>
               {workflow.gate.pendingCount && workflow.gate.pendingCount > 1 ? (
                 <Badge tone="attention">{`${workflow.gate.pendingCount} waiting`}</Badge>
               ) : null}
             </div>
             {workflow.gate.body ? <span style={{ font: "var(--text-body)", color: "var(--text-2)" }}>{workflow.gate.body}</span> : null}
-            <div style={{ display: "flex", gap: "var(--sp-3)", paddingTop: "var(--sp-2)" }}>
+            {/* Three answers do not fit one line in a narrow pane, and a button
+                never breaks its own label, so the row wraps instead of running
+                past the card's edge. */}
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--sp-3)", paddingTop: "var(--sp-2)" }}>
               {workflow.gate.actions.map((action) => (
                 <Button key={action.id} variant={STANCE_TO_VARIANT[action.stance]} onClick={() => onInvoke(action)}>
                   {action.label}
@@ -623,6 +677,7 @@ function ExecutionsPane({
             ) : null}
             {run.detail.calls.length ? <ToolCalls calls={run.detail.calls} style={{ maxWidth: 560 }} /> : null}
             {run.detail.output ? <Output json={run.detail.output} /> : null}
+            <SubagentResults subagents={run.detail.subagents} />
             {run.state === "running" && run.detail.prose.length > 0 ? (
               <p style={{ ...PROSE, color: "var(--text-3)" }}>
                 I'll finish the remaining steps and write the closing summary when this pass ends.
@@ -788,6 +843,7 @@ export function TracePane({ workflow, run }: { workflow: WorkflowDetailPayload; 
       <p style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--text-3)", maxWidth: "var(--measure)" }}>
         Amber steps are held on purpose, not broken. Grey steps are waiting on something above them.
       </p>
+      <SubagentResults subagents={run.detail?.subagents ?? []} />
       <EvidenceSection items={(run.detail?.references ?? []).map(toEvidence)} label="What its subagents were given" />
     </div>
   );

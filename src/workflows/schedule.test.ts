@@ -12,7 +12,9 @@ import { join } from "node:path";
 import { createDb, runMigrations, ulid, type Db } from "../db";
 import * as s from "../db/schema";
 import { ensureBuiltinSkills } from "../db/skills";
-import { readSchedules, rruleToCron, scheduleFingerprint } from "./schedule";
+import { Cron } from "croner";
+import { cancelOneOffRun, pendingOneOffRuns, scheduleOneOffRun } from "../db/mutations/workflows";
+import { dueOneOffRuns, noteOneOffFired, readSchedules, rruleToCron, scheduleFingerprint } from "./schedule";
 
 let dir: string;
 let db: Db;
@@ -77,6 +79,19 @@ describe("rruleToCron", () => {
 
   // Each of these would otherwise become a job firing at a time nobody asked
   // for, which is worse than one that visibly does not exist.
+  test("monthly on one day, or on the last day", () => {
+    expect(rruleToCron("FREQ=MONTHLY;BYMONTHDAY=1;BYHOUR=9;BYMINUTE=30")).toBe("30 9 1 * *");
+    expect(rruleToCron("FREQ=MONTHLY;BYMONTHDAY=28;BYHOUR=7")).toBe("0 7 28 * *");
+    // croner reads L as the last day of the month, whichever it is.
+    expect(rruleToCron("FREQ=MONTHLY;BYMONTHDAY=-1;BYHOUR=18;BYMINUTE=0")).toBe("0 18 L * *");
+    const last = new Cron("0 18 L * *", { timezone: "UTC", paused: true });
+    expect(last.nextRuns(3, new Date("2027-01-15T00:00:00Z")).map((at) => at.toISOString().slice(0, 10))).toEqual([
+      "2027-01-31",
+      "2027-02-28",
+      "2027-03-31",
+    ]);
+  });
+
   test("refuses what it cannot translate exactly", () => {
     // Two hours, one cron field.
     expect(rruleToCron("FREQ=DAILY;BYHOUR=3,15;BYMINUTE=0")).toBeNull();
@@ -85,9 +100,13 @@ describe("rruleToCron", () => {
     // Cron cannot say "and then stop".
     expect(rruleToCron("FREQ=DAILY;BYHOUR=3;COUNT=5")).toBeNull();
     expect(rruleToCron("FREQ=DAILY;BYHOUR=3;UNTIL=20261231T000000Z")).toBeNull();
-    // Monthly and yearly are expressible in cron but are not stored anywhere in
-    // this product; covering them untested would be worse than refusing them.
-    expect(rruleToCron("FREQ=MONTHLY;BYMONTHDAY=1;BYHOUR=9")).toBeNull();
+    // A month without the day would be skipped with nothing said.
+    expect(rruleToCron("FREQ=MONTHLY;BYMONTHDAY=31;BYHOUR=9")).toBeNull();
+    expect(rruleToCron("FREQ=MONTHLY;BYMONTHDAY=1,15;BYHOUR=9")).toBeNull();
+    expect(rruleToCron("FREQ=MONTHLY;BYHOUR=9")).toBeNull();
+    expect(rruleToCron("FREQ=MONTHLY;BYMONTHDAY=1")).toBeNull();
+    // Yearly is expressible in cron but is not stored anywhere in this product.
+    expect(rruleToCron("FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=1;BYHOUR=9")).toBeNull();
     expect(rruleToCron("FREQ=WEEKLY;BYHOUR=9;BYMINUTE=0")).toBeNull();
     expect(rruleToCron("FREQ=DAILY")).toBeNull();
     expect(rruleToCron("")).toBeNull();
@@ -109,14 +128,14 @@ describe("readSchedules", () => {
   });
 
   test("a rule it cannot read is reported, not dropped", () => {
-    scheduled("log-monitoring", "FREQ=MONTHLY;BYMONTHDAY=1;BYHOUR=9");
+    scheduled("log-monitoring", "FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=1;BYHOUR=9");
     const { due, unusable } = readSchedules(db);
 
     expect(due).toEqual([]);
     expect(unusable).toHaveLength(1);
     expect(unusable[0]).toMatchObject({
       slug: "log-monitoring",
-      reason: "this rule does not translate to cron: FREQ=MONTHLY;BYMONTHDAY=1;BYHOUR=9",
+      reason: "this rule does not translate to cron: FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=1;BYHOUR=9",
     });
     // Carried so the worker can clear its nextRunAt.
     expect(unusable[0]?.scheduleId).toBeTruthy();
@@ -163,5 +182,53 @@ describe("scheduleFingerprint", () => {
     const reading = readSchedules(db);
     const reversed = { ...reading, due: [...reading.due].reverse() };
     expect(scheduleFingerprint(reversed)).toBe(scheduleFingerprint(reading));
+  });
+});
+
+describe("a run asked for once", () => {
+  const NOW = new Date("2026-12-06T12:00:00Z");
+  const LATER = new Date("2026-12-06T21:00:00Z");
+
+  test("is due once its time has passed, and not before", () => {
+    scheduled("log-monitoring", "FREQ=HOURLY;BYMINUTE=0");
+    const { id } = scheduleOneOffRun(db, "log-monitoring", { runAt: LATER, args: { dryRun: true } }, NOW);
+
+    expect(dueOneOffRuns(db, new Date("2026-12-06T20:59:59Z"))).toEqual([]);
+    expect(dueOneOffRuns(db, LATER)).toEqual([{ id, slug: "log-monitoring", runAt: LATER, args: { dryRun: true } }]);
+    // The repeating rule is left as it was.
+    expect(readSchedules(db).due.map((entry) => entry.cron)).toEqual(["0 * * * *"]);
+  });
+
+  test("one missed while the worker was down is still due, and starts only once", () => {
+    scheduled("log-monitoring", "FREQ=HOURLY;BYMINUTE=0");
+    const { id } = scheduleOneOffRun(db, "log-monitoring", { runAt: LATER }, NOW);
+    const nextDay = new Date("2026-12-07T09:00:00Z");
+    expect(dueOneOffRuns(db, nextDay).map((due) => due.id)).toEqual([id]);
+
+    noteOneOffFired(db, id, "run-1", nextDay);
+    expect(dueOneOffRuns(db, nextDay)).toEqual([]);
+    expect(cancelOneOffRun(db, id)).toBe(false);
+  });
+
+  test("a cancelled one never starts, and a paused workflow's waits", () => {
+    const workflowId = scheduled("log-monitoring", "FREQ=HOURLY;BYMINUTE=0");
+    const first = scheduleOneOffRun(db, "log-monitoring", { runAt: LATER }, NOW);
+    const second = scheduleOneOffRun(db, "log-monitoring", { runAt: new Date(LATER.getTime() + 60_000) }, new Date(NOW.getTime() + 1));
+    expect(pendingOneOffRuns(db, workflowId).map((run) => run.id)).toEqual([first.id, second.id]);
+
+    expect(cancelOneOffRun(db, first.id)).toBe(true);
+    const after = new Date(LATER.getTime() + 120_000);
+    expect(dueOneOffRuns(db, after).map((due) => due.id)).toEqual([second.id]);
+
+    db.update(s.workflows).set({ pausedAt: NOW }).run();
+    expect(dueOneOffRuns(db, after)).toEqual([]);
+    db.update(s.workflows).set({ pausedAt: null }).run();
+    expect(dueOneOffRuns(db, after).map((due) => due.id)).toEqual([second.id]);
+  });
+
+  test("a time that is not in the future is refused", () => {
+    scheduled("log-monitoring", "FREQ=HOURLY;BYMINUTE=0");
+    expect(() => scheduleOneOffRun(db, "log-monitoring", { runAt: NOW }, NOW)).toThrow("still to come");
+    expect(() => scheduleOneOffRun(db, "log-monitoring", { runAt: new Date("nonsense") }, NOW)).toThrow("real date");
   });
 });

@@ -9,6 +9,7 @@ import type { Surface } from "../../../src/shared/surface";
 import type {
   WorkflowDetailPayload,
   WorkflowRunAccepted,
+  WorkflowRunLaterAccepted,
   WorkflowRunLogsPayload,
   WorkflowsPayload,
 } from "../../../src/shared/workflows";
@@ -299,7 +300,7 @@ export function useKnowledgeObject(id: string | null): Load<KnowledgeDetailPaylo
  * reaching for the button. The server writes those sentences; this only
  * carries them.
  */
-async function send<T>(path: string, method: "POST" | "PUT" | "PATCH", body?: unknown): Promise<T> {
+async function send<T>(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown): Promise<T> {
   const response = await fetch(path, {
     method,
     headers: { "content-type": "application/json", accept: "application/json" },
@@ -325,6 +326,19 @@ async function send<T>(path: string, method: "POST" | "PUT" | "PATCH", body?: un
  */
 export function runWorkflow(slug: string, args: Record<string, unknown>): Promise<WorkflowRunAccepted> {
   return send<WorkflowRunAccepted>(`/api/workflows/${encodeURIComponent(slug)}/run`, "POST", { args });
+}
+
+/**
+ * Ask for one run at a later time. `at` is an ISO time; the worker starts the
+ * run within about half a minute of it, or when the workflow next can run.
+ */
+export function runWorkflowLater(slug: string, at: string, args: Record<string, unknown>): Promise<WorkflowRunLaterAccepted> {
+  return send<WorkflowRunLaterAccepted>(`/api/workflows/${encodeURIComponent(slug)}/run-at`, "POST", { at, args });
+}
+
+/** Call off a one-off run that has not started. */
+export function cancelWorkflowLater(slug: string, id: string): Promise<{ cancelled: true }> {
+  return send(`/api/workflows/${encodeURIComponent(slug)}/run-at/${encodeURIComponent(id)}`, "DELETE");
 }
 
 /**
@@ -410,4 +424,13 @@ export function useScreening(query: string, nonce = 0) {
 }
 export function useScreeningEvent(id: string | null) {
   return useJson<import("../../../src/shared/screening").ScreeningDetail>(id ? `/api/screening/${encodeURIComponent(id)}` : null);
+}
+
+/**
+ * Release a screened text, take a release back, or move a stuck log scan past
+ * its window. Answers with the event as it now stands; a refusal is thrown
+ * carrying the server's own sentence.
+ */
+export function actOnScreening(id: string, action: "release" | "unrelease" | "skip") {
+  return send<import("../../../src/shared/screening").ScreeningDetail>(`/api/screening/${encodeURIComponent(id)}/${action}`, "POST");
 }

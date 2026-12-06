@@ -34,10 +34,11 @@ import { Cron } from "croner";
 import { eq } from "drizzle-orm";
 import { getDb } from "./db";
 import * as s from "./db/schema";
-import { recordSkippedFiring, supersedeStoppedRun } from "./workflows/v2/runs";
+import { recordSkippedFiring, releaseAnsweredPauses, supersedeStoppedRun } from "./workflows/v2/runs";
 import { flushLogs, log, shutdownLogging, withLogContext } from "./core/logger";
 import { installShutdownHandler } from "./core/shutdown";
-import { NotRunnableError, requestWorkflowRun } from "./workflows/runner";
+import { NotRunnableError, WorkflowArgsError, requestWorkflowRun } from "./workflows/runner";
+import { cancelOneOffRun } from "./db/mutations/workflows";
 import { ensureBuiltinSkills } from "./db/skills";
 import { useWorkflowRuntime } from "./workflows/v2/commands";
 import { linkCatalogSkills } from "./workflows/v2/link";
@@ -46,8 +47,10 @@ import { retentionDays, sweepExpiredRuns } from "./workflows/v2/retention";
 import { createWorkflowRuntime, type WorkflowRuntime } from "./workflows/v2/runtime";
 import { inferenceHeld } from "./workflows/inferenceHold";
 import {
+  dueOneOffRuns,
   noteFiring,
   noteNextRuns,
+  noteOneOffFired,
   readSchedules,
   scheduleFingerprint,
   type DueSchedule,
@@ -165,6 +168,45 @@ function schedule(entry: DueSchedule): Cron {
   );
 }
 
+/** One-off runs already said to be waiting, so the wait is logged once and not every thirty seconds. */
+const waitingOneOffs = new Set<string>();
+
+/**
+ * Start the one-off runs whose time has come.
+ *
+ * Checked on the reload timer, so one starts within half a minute of its time.
+ * One that cannot start yet (another run of the workflow is going, say) is
+ * left as it is and tried again at the next check: it was asked for once, and
+ * skipping it would lose it.
+ */
+async function fireOneOffRuns(): Promise<void> {
+  for (const due of dueOneOffRuns(db, new Date())) {
+    await withLogContext({ component: "task", workflow: due.slug }, async () => {
+      try {
+        const queued = requestWorkflowRun(db, due.slug, due.args, { trigger: "schedule" });
+        noteOneOffFired(db, due.id, queued.runId, new Date());
+        waitingOneOffs.delete(due.id);
+        scheduler.info(`[${due.slug}] queued run ${queued.ordinal}, asked for once at ${due.runAt.toISOString()}`, {
+          workflow: due.slug,
+          run_id: queued.runId,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (error instanceof WorkflowArgsError) {
+          // Its arguments no longer fit the skill, and no later try will make them fit.
+          cancelOneOffRun(db, due.id);
+          scheduler.error(`[${due.slug}] the run asked for at ${due.runAt.toISOString()} was called off: ${message}`, { workflow: due.slug });
+          return;
+        }
+        if (waitingOneOffs.has(due.id)) return;
+        waitingOneOffs.add(due.id);
+        const say = error instanceof NotRunnableError ? scheduler.warn : scheduler.error;
+        say.call(scheduler, `[${due.slug}] the run asked for at ${due.runAt.toISOString()} is waiting: ${message}`, { workflow: due.slug });
+      }
+    });
+  }
+}
+
 /** Note a skipped firing on the run that was in its way, so the skip is on the record. */
 function skippedFiring(slug: string): void {
   const [workflow] = db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
@@ -219,10 +261,18 @@ function reload(first: boolean): void {
 }
 
 reload(true);
+const oneOffFailed = (error: unknown) =>
+  scheduler.error(`could not start a one-off run: ${error instanceof Error ? error.message : String(error)}`);
+void fireOneOffRuns().catch(oneOffFailed);
 const poll = setInterval(() => {
   try {
     void okfCapture.files.maintain().catch(() => scheduler.warn("OKF recovery needs attention; current memories preserved"));
     reload(false);
+    void fireOneOffRuns().catch(oneOffFailed);
+    if (workflows) {
+      void releaseAnsweredPauses(workflows, db).catch((error: unknown) =>
+        scheduler.error(`could not release answered subagents: ${error instanceof Error ? error.message : String(error)}`));
+    }
   } catch (error) {
     // A bad read must not kill the worker: the jobs already built keep firing,
     // and the next tick tries again.

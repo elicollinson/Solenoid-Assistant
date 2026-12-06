@@ -14,13 +14,13 @@
 //
 // The rules are stored as RFC 5545 because that is what the schema says and
 // what the agent writes. The runner is `croner`, which takes cron. Rather than
-// add an RRULE library for the four shapes this product actually uses, the
-// translation below handles those four exactly and REFUSES everything else.
+// add an RRULE library for the five shapes this product actually uses, the
+// translation below handles those five exactly and REFUSES everything else.
 //
 // Refusing matters more than covering. A rule this cannot read becomes a
 // logged, visible "I cannot schedule that" — which is a bug report — where a
 // best-effort guess becomes a job firing at the wrong time, which is not.
-import { and, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, isNull, lte } from "drizzle-orm";
 import type { Db } from "../db";
 import * as s from "../db/schema";
 import { isRunnable } from "./runner";
@@ -59,8 +59,11 @@ const DAYS: Record<string, number> = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5,
 /**
  * `FREQ=DAILY;BYHOUR=3;BYMINUTE=0` → `0 3 * * *`.
  *
- * Null for anything outside the supported four — daily, weekly by day, hourly,
- * and minutely — rather than an approximation. See the header.
+ * Null for anything outside the supported five — monthly on one day, weekly by
+ * day, daily, hourly and minutely — rather than an approximation. See the header.
+ *
+ * Monthly takes one day of the month, 1 to 28, or -1 for the last day. 29 to 31
+ * are refused: a month without the day would be skipped with nothing said.
  */
 export function rruleToCron(rrule: string): string | null {
   const parts = new Map<string, string>();
@@ -97,6 +100,13 @@ export function rruleToCron(rrule: string): string | null {
       const days = byDay.split(",").map((day) => DAYS[day.trim()]);
       if (!days.length || days.some((day) => day === undefined)) return null;
       return `${minute ?? 0} ${hour} * * ${days.join(",")}`;
+    }
+    case "MONTHLY": {
+      if (hour === null) return null;
+      const raw = parts.get("BYMONTHDAY");
+      const day = raw === "-1" ? "L" : numberIn(raw, 1, 28);
+      if (day === null) return null;
+      return `${minute ?? 0} ${hour} ${day} * *`;
     }
     default:
       return null;
@@ -206,4 +216,38 @@ export function noteNextRuns(db: Db, next: ReadonlyMap<string, Date | null>): vo
       .where(eq(s.workflowSchedules.id, scheduleId))
       .run();
   }
+}
+
+/** A run asked for once whose time has come. */
+export interface DueOneOff {
+  id: string;
+  slug: string;
+  runAt: Date;
+  args: Record<string, unknown>;
+}
+
+/**
+ * The one-off runs whose time has passed and that have not started, oldest
+ * first. One for a paused workflow is left where it is and starts when the
+ * workflow is resumed.
+ */
+export function dueOneOffRuns(db: Db, now: Date): DueOneOff[] {
+  return db
+    .select({ id: s.workflowOneOffRuns.id, slug: s.workflows.slug, runAt: s.workflowOneOffRuns.runAt, args: s.workflowOneOffRuns.args })
+    .from(s.workflowOneOffRuns)
+    .innerJoin(s.workflows, eq(s.workflows.id, s.workflowOneOffRuns.workflowId))
+    .where(and(
+      isNull(s.workflowOneOffRuns.firedAt),
+      isNull(s.workflowOneOffRuns.cancelledAt),
+      lte(s.workflowOneOffRuns.runAt, now),
+      isNull(s.workflows.pausedAt),
+    ))
+    .orderBy(asc(s.workflowOneOffRuns.runAt))
+    .all()
+    .map((row) => ({ ...row, args: row.args ?? {} }));
+}
+
+/** Record that a one-off run started, and which run it was. It does not start twice. */
+export function noteOneOffFired(db: Db, id: string, runId: string, at: Date): void {
+  db.update(s.workflowOneOffRuns).set({ firedAt: at, runId }).where(eq(s.workflowOneOffRuns.id, id)).run();
 }

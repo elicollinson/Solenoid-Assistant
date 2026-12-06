@@ -286,9 +286,9 @@ returns the stored result on a repeat. This makes a retried child safe.
 
 - **Monthly:** `FREQ=MONTHLY;BYMONTHDAY=1..28|-1` with hour and minute.
   `-1` is the last day. Check that croner's last-day syntax behaves as expected.
-- **One-off at a future time:** `workflow_schedules` gains `runAt`, and `rrule`
-  becomes nullable. The row fires once and disables itself. A time missed while
-  the worker was down fires at the next start.
+- **One-off at a future time:** proposed as a `runAt` on `workflow_schedules`;
+  built as its own table (see "What is built"). A time missed while the worker
+  was down fires at the next start.
 - Minutely, hourly, daily and weekly are unchanged.
 
 ## Tracing
@@ -384,7 +384,7 @@ A built-in skill for making workflows from chat. It:
 
 ## What is built
 
-Build steps 0 to 6 are done.
+Build steps 0 to 7 are done.
 
 | Step | State |
 |---|---|
@@ -395,7 +395,7 @@ Build steps 0 to 6 are done.
 | 4. Parent tools, lifecycle, idempotency, tracing, retention | Done. |
 | 5. Run view | Done, on desktop and phone. |
 | 6. Conversion | Screenshot ingestion, log monitoring, iMessage extraction and memory reflection run as skills. Screenshot classification, weather briefing and the prompt-injection screen are retired as workflows. The code registry, `deferred.ts` and the code runner are removed: a workflow with no skill behind it cannot be run. The `run_queue` table is left in place, unused. |
-| 7. Monthly and one-off schedules, the create-workflow skill | Not started. |
+| 7. Monthly and one-off schedules, the create-workflow skill | Done. Monthly rules on one day (1 to 28, or the last day). One-off runs in `workflow_one_off_runs`. `create-workflow` is a chat skill over the `workflows` and `skills` tool groups. |
 
 Where the code differs from the proposals above:
 
@@ -411,6 +411,33 @@ Where the code differs from the proposals above:
 - **Memory reflection's reference is `memory_group`,** a set of memories, not
   one `memory`. The selection, the quote check and the write are the
   retired code workflow's, moved behind two tool groups.
+
+- **A one-off run is its own row, not a schedule row.** `workflow_one_off_runs`
+  holds the time, the arguments and the run it started; `workflow_schedules` is
+  unchanged and `rrule` stays required. Everything that reads a schedule takes
+  it to be the one repeating rule a workflow has. The worker checks every
+  thirty seconds. A one-off whose time passes while another run is going, or
+  while the workflow is paused, starts at the next chance and is not skipped.
+- **A workflow can be made from chat.** `workflows_create` adds a row pointing
+  at a saved skill; it is not in the catalog and `db:prune` keeps it because a
+  skill is behind it. It runs only after `workflows_approve`, which takes the
+  tree as the person was shown it and refuses if the tree has changed. Each
+  declared write needs an allow or deny first, so permissions are gathered at
+  creation and the test run does not pause on them.
+- **A skill can cap calls to a tool group** (`toolBudgets`). A call past the
+  cap is answered with the budget being spent and is not made. The count is
+  kept by the worker, so a restart starts it again.
+- **A rejected screenshot is not looked at again** while the ingest skill is
+  at the revision that rejected it. This is read off finished subagent runs,
+  so it lasts as long as runs are kept.
+- **An answer that could not release its subagents is applied again by the
+  worker**, which checks for runs paused on a write the run already has an
+  answer for.
+- **A person can release a screened text or skip a stuck log scan** from the
+  Screening page. A released text is allowed by its hash without being
+  screened again. No tool can do either.
+- **A parent is told which subagents failed**: each key and error, up to ten
+  per batch.
 
 - **One table for parents and children.** `agent_runs` with a `role` column,
   not `subagent_runs`. A parent's row has the id of its `workflow_runs` row.

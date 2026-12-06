@@ -248,7 +248,7 @@ incidents and changes nothing.
 | `logs_finish_scan` is refused | A tool error naming what is missing: an unreviewed pattern, or an incident with no issue. | The agent fixes it and calls again in the same run. |
 | A read or write fails mid-scan | The scan cannot be finished in this run, whatever the agent classifies. The window has not moved. | The next run covers the window again. An issue that was created is linked, not created twice. |
 | The worker restarts mid-scan | The run carries on. The window is collected again and the same patterns come back under the same ids. | Nothing to do. |
-| A tool result is flagged by screening | The run stops and reads **Needs you**, with a link to the Screening page for that run. The window has not moved. | Read what was flagged. **Continue** or the next scheduled run tries the same window, and stops again while the same text is flagged. |
+| A tool result is flagged by screening | The run stops and reads **Needs you**, with a link to the Screening page for that run. The window has not moved. | Read what was flagged. If it is safe, **Release this text** on the Screening page and the next run reads it. If it is not, **Skip this scan window** moves the scan on without those logs being reviewed. Left alone, the next run tries the same window and stops again. |
 | The screener cannot answer | The same stop, and the Screening page lists it as "Screener could not answer" with the error. | The next scheduled run tries again. |
 | A scheduled firing finds the last run stopped | The stopped run is ended with a log line saying so, and the new one starts. | Nothing to do. A run that is going, or paused on a question, is not ended. |
 

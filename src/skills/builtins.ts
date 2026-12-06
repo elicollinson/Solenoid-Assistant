@@ -36,6 +36,7 @@ export const INTRO_SKILL: Skill = defineSkill({
        spawn background subagents to research multiple angles in parallel while you keep chatting.
     5. Reusable Skills: load built-in or custom skills automatically when a task matches them, or
        invoke any skill directly by typing / in the chat box (such as /intro or /create-skill).
+       A job that should run on its own, on request or on a schedule, is made with /create-workflow.
     6. Safety and approvals: read-only lookups run immediately, while any action that writes or
        changes data stops first and asks for your explicit approval with the exact details shown.
 

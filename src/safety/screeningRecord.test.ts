@@ -135,6 +135,13 @@ describe("the screening record", () => {
     expect((await act("release", "nope")).status).toBe(409);
   });
 
+  test("a text with an emoji in it, kept whole, can be released", async () => {
+    await recordScreening(answering("quarantine"), () => db)(toolOutput("see you there 🎬 at eight"));
+    const app = createScreeningRoutes(() => db);
+    const response = await app.handle(new Request(`http://localhost/api/screening/${loadScreening(db).events[0]!.id}/release`, { method: "POST" }));
+    expect(response.status).toBe(200);
+  });
+
   test("text that was only observed, or was not kept whole, cannot be released", async () => {
     await recordScreening(answering("observe"), () => db)(toolOutput("the operator's own words"));
     await recordScreening(answering("block"), () => db)(toolOutput("x".repeat(MAX_SCREENED_CHARS + 1)));

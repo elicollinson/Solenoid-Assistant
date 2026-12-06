@@ -72,11 +72,12 @@ export class ScreeningActionError extends Error {}
  * observed, which was let through already.
  */
 export function releaseScreeningEvent(db: Db, id: string, now: Date = new Date()): void {
-  const [row] = db.select({ outcome: s.screeningEvents.outcome, chars: s.screeningEvents.contentChars, kept: sql<number>`length(${s.screeningEvents.content})` })
+  const [row] = db.select({ outcome: s.screeningEvents.outcome, chars: s.screeningEvents.contentChars, content: s.screeningEvents.content })
     .from(s.screeningEvents).where(eq(s.screeningEvents.id, id)).limit(1).all();
   if (!row) throw new ScreeningActionError("No screening event with that id");
   if (row.outcome === "observed") throw new ScreeningActionError("This text was let through already, so there is nothing to release");
-  if (row.chars > row.kept) throw new ScreeningActionError("Only part of this text was kept, so it cannot be read in full and is not released");
+  // Counted as it was written (JS string length), not by SQLite, which counts an emoji as one.
+  if (row.chars > row.content.length) throw new ScreeningActionError("Only part of this text was kept, so it cannot be read in full and is not released");
   db.update(s.screeningEvents).set({ resolution: "released", resolvedAt: now, resolutionNote: null }).where(eq(s.screeningEvents.id, id)).run();
 }
 

@@ -1023,6 +1023,18 @@ export class AgUiToChatEventTranslator {
 // Checkpoint Hydration (`hydrateTurnsFromThread`)
 // ---------------------------------------------------------------------------
 
+/**
+ * Everything the agent said in one turn, as the live turn drew it: the
+ * sentences before each act and the answer after. The one the approval bubble
+ * carries as its title is left to the bubble, so it is not printed twice.
+ */
+export function turnProse(said: readonly string[], approvalTitle?: string | null): string {
+  const kept = said.filter((text) => text.trim());
+  const asked = approvalTitle ? kept.findLastIndex((text) => text.trim() === approvalTitle) : -1;
+  if (asked !== -1) kept.splice(asked, 1);
+  return kept.join("\n\n");
+}
+
 interface AgentBucket {
   defaultSource: "text" | "voice" | "subagent";
   messages: Message[];
@@ -1147,7 +1159,10 @@ export function hydrateTurnsFromThread(
     rows.push({
       id: primaryAssistant.id,
       by: "agent",
-      body: primaryAssistant.content ?? "",
+      body: turnProse(
+        assistants.map((m) => m.content ?? ""),
+        (approval as ChatApproval | null)?.title,
+      ),
       at: formatMessageStamp(primaryAssistant, now),
       note: noteFor(opened),
       toolSummary: summarizeDisplayCalls(calls),

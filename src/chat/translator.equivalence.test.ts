@@ -32,6 +32,7 @@ import type {
 import {
   AgUiToChatEventTranslator,
   hydrateTurnsFromThread,
+  turnProse,
   type HydrateTurnsOptions,
   type TranslatorApprovalContext,
   type TranslatorOptions,
@@ -415,7 +416,7 @@ function replayAndCompare(
       }));
       liveTurns.push({
         by: "agent",
-        body: ev.body,
+        body: turnProse([...(live?.said ?? []), ev.body], turnApproval?.event.title),
         source,
         note: ev.note,
         toolSummary: ev.toolSummary,
@@ -899,7 +900,7 @@ describe("Tier 1 — Golden Replay & Checkpoint Equivalence", () => {
     expect(result.hydratedTurns).toHaveLength(2);
     expect(result.hydratedTurns[1]).toEqual({
       by: "agent",
-      body: "You have 2 unread threads from Ferris.",
+      body: "Checking your messages and notes.\n\nYou have 2 unread threads from Ferris.",
       source: "text",
       note: null,
       toolSummary: "3 tool calls · imessage.list_conversations ×2, okf.read",

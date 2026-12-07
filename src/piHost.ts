@@ -18,9 +18,11 @@
 //
 // pi's own configuration is not touched or duplicated: the child is started
 // with this process's HOME and reads ~/.pi/agent exactly as a terminal would.
+import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { installShutdownHandler } from "./core/shutdown";
+import askUserExtension from "./pi/askUser.extension.txt";
 import { createPiHostApp } from "./pi/hostApp";
 import { ProjectStore } from "./pi/projects";
 import { createSpawnPi } from "./pi/rpc";
@@ -60,10 +62,17 @@ if (!(await Bun.file(binary).exists())) {
   process.exit(1);
 }
 
+// The one extension the daemon brings: a way for a session to ask its person
+// a question, which pi has none of. Written out fresh on every start so the
+// file on disk is always this build's.
+const askUser = join(stateDir, "extensions", "ask-user.ts");
+await mkdir(join(stateDir, "extensions"), { recursive: true });
+await Bun.write(askUser, askUserExtension);
+
 const projects = new ProjectStore(join(stateDir, "projects.json"), roots);
 const sessions = new SessionStore(sessionsDir(env));
 const supervisor = new PiSupervisor({
-  spawn: createSpawnPi(binary, env),
+  spawn: createSpawnPi(binary, env, ["--extension", askUser]),
   sessions,
   projects,
   ...(env.PI_HOST_MAX_LIVE ? { maxLive: Number(env.PI_HOST_MAX_LIVE) } : {}),

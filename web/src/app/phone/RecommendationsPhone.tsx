@@ -252,7 +252,7 @@ function Detail({
   const answer = (action: HomeAction) => onAnswer(action.stance === "affirm" ? "adopted" : "declined", action);
 
   return (
-    <Sheet label={LABELS[state]} onClose={onClose} height="var(--sheet-h)" style={{ bottom: "var(--tabbar-total)" }}>
+    <Sheet label={LABELS[state]} onClose={onClose} height="var(--sheet-h)">
       <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-3)" }}>
         <div style={{ display: "flex", alignItems: "flex-start", gap: "var(--sp-4)" }}>
           <StatusMark state={state} size={12} style={{ marginTop: 7 }} />

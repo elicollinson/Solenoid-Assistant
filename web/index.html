@@ -19,11 +19,17 @@
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="icon" href="/icon-192.png" sizes="192x192" type="image/png" />
 
-    <!-- Standalone on an iPhone, and the status bar drawn over the app rather
-         than above it, which is what lets the header own the notch. -->
+    <!-- Standalone on an iPhone. The status bar style is "default" rather
+         than "black-translucent": from iOS 26.1 the translucent style gets a
+         blurred gradient laid over the app's top edge that the page cannot
+         turn off. iOS 26 still lays the page out from the top of the screen
+         either way, so the header keeps the top inset, and the bar takes the
+         page's colour, which the phone keeps the same as the app's (see
+         usePhonePage). iOS reads this once, when the app is added to the home
+         screen. -->
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="Solenoid" />
 
     <!-- The surround the OS paints around the frame: the canvas each theme sits

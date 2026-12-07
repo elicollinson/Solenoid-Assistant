@@ -37,7 +37,7 @@ import { runGoing } from "./WorkflowDetail";
 import { loadReminder, loadReminders, type RemindersPayload } from "../../../src/db/queries/reminders";
 import { loadRecommendation, loadRecommendations } from "../../../src/db/queries/recommendations";
 import { proposeRecommendation } from "../../../src/db/mutations/recommendations";
-import { BAR_OF, PhoneScreen, PHONE_TABS, phoneFrame } from "./phone/chrome";
+import { PHONE_NAV, PhoneScreen, isPhoneTab, phoneFrame } from "./phone/chrome";
 
 let dir: string;
 let db: Db;
@@ -57,8 +57,8 @@ const loading = { status: "loading" } as const;
 const esc = (text: string) =>
   text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#x27;");
 
-/** Every screen is drawn inside the frame it lives in, because the tab bar and
- *  the sheet's offset are part of what is being tested. */
+/** Every screen is drawn inside the frame it lives in, because the menu and
+ *  the sheet's place in it are part of what is being tested. */
 const inFrame = (node: ReactNode) =>
   renderToStaticMarkup(
     <PhoneScreen tab="Activity" onTab={noop}>
@@ -86,31 +86,35 @@ afterAll(() => {
 });
 
 describe("the frame", () => {
-  test("the bar carries the design's five, and the other two sit behind them", () => {
-    // Reminders and Recommendations are reachable — from the Calendar and
-    // Memory screens' segment rows, and by any navigation effect naming them —
-    // but seven labels do not fit a 390px bar, so the bar itself draws five.
+  test("the menu carries every destination, under the rail's groups and names", () => {
+    // Nine places, one tap each from the drawer: nothing is filed behind
+    // another screen, and nothing the phone has no screen for is offered.
     const markup = inFrame(null);
-    for (const label of ["Chat", "Activity", "Calendar", "Memory", "Workflows"]) expect(markup).toContain(`>${label}<`);
-    for (const absent of ["Reminders", "Recommendations", "Settings"]) expect(markup).not.toContain(`>${absent}<`);
-    expect(BAR_OF.Reminders).toBe("Calendar");
-    expect(BAR_OF.Recommendations).toBe("Things I know");
+    expect(markup).toMatch(/<button[^>]*aria-label="Menu"[^>]*aria-expanded="false"/);
+    for (const group of PHONE_NAV) {
+      expect(markup).toContain(`>${group.label}<`);
+      for (const label of group.items) expect(markup).toMatch(new RegExp(`<button[^>]*>(?:(?!</button>).)*${label}</button>`));
+    }
+    expect(PHONE_NAV.flatMap((group) => [...group.items])).toEqual([
+      "Chat", "Activity", "Calendar", "Reminders", "Things I know", "Recommendations", "Collections", "Workflows", "Pi",
+    ]);
+    for (const absent of ["Screening", "Settings"]) expect(markup).not.toContain(`>${absent}<`);
+    expect(isPhoneTab("Pi")).toBe(true);
+    expect(isPhoneTab("Screening")).toBe(false);
   });
 
-  test("a screen behind another lights that one's bar entry", () => {
+  test("the menu marks the screen you are on, and a closed one is out of reach", () => {
     const markup = renderToStaticMarkup(
       <PhoneScreen tab="Reminders" onTab={noop}>
         {null}
       </PhoneScreen>,
     );
-    expect(markup).toMatch(/aria-current="page"[^>]*>(?:(?!<\/button>).)*Calendar/);
-  });
-
-  test("the tab bar and the rail disagree about the store's name on purpose", () => {
-    // "Things I know" is what the rail calls it and what the route is keyed by;
-    // it does not fit a quarter of 390px, so the bar says Memory.
-    expect(PHONE_TABS).toContain("Things I know");
-    expect(inFrame(null)).toContain(">Memory<");
+    expect(markup).toMatch(/aria-current="page"[^>]*>(?:(?!<\/button>).)*Reminders/);
+    expect(markup.match(/aria-current="page"/g)).toHaveLength(1);
+    // Off-screen is not enough: closed, it takes no focus and is not read out.
+    expect(markup).toMatch(/<div inert=""[^>]*>/);
+    // And there is no bar along the bottom any more.
+    expect(markup).not.toContain("tabbar");
   });
 
   test("the frame is the phone's, and says so where the scrollbars are read off", () => {
@@ -128,6 +132,15 @@ describe("frame", () => {
     expect(style.borderRadius).toBe(0);
     expect(style.boxShadow).toBe("none");
   });
+
+  // iOS reports a home-screen app's viewport shorter than its window; the frame
+  // takes the measured height when there is one, pinned so the page can't scroll.
+  test("installed, it is pinned to the window and takes the measured height", () => {
+    const style = phoneFrame(true);
+    expect(style.position).toBe("fixed");
+    expect(style.height).toBe("var(--app-height, 100dvh)");
+  });
+
 
   test("the header owns the inset the status bar sits in", () => {
     expect(inFrame(null)).toContain("var(--safe-top)");
@@ -240,8 +253,8 @@ describe("the calendar", () => {
     );
     expect(drawn).toContain("Why it is here");
     expect(drawn).toContain(detail.when);
-    // The sheet clears the tab bar rather than sitting under it.
-    expect(drawn).toContain("var(--tabbar-total)");
+    // The sheet sits on the bottom edge: there is no bar under it to clear.
+    expect(drawn).not.toContain("tabbar");
   });
 });
 
@@ -251,6 +264,13 @@ describe("things I know", () => {
   test("opens with a sentence rather than with two counts", () => {
     expect(markup()).toContain(esc("Everything I've written down."));
     expect(markup()).not.toContain("discrete facts pulled out of them");
+  });
+
+  test("the group filters are folded behind one chip until asked for", () => {
+    const drawn = markup();
+    expect(drawn).toContain("Filter · ");
+    // Folded, the only buttons above the list are that chip: no filter's own.
+    for (const filter of knowledge.filters) expect(drawn).not.toContain(`>${esc(filter.label)}</button>`);
   });
 
   test("every memory is a row under its own group", () => {
@@ -641,7 +661,7 @@ describe("reminders", () => {
     // Dropping a reminder has no write path on either shell.
     expect(drawn).toMatch(/<button[^>]*disabled[^>]*>Drop it<\/button>/);
     if (detail.evidence.length) expect(drawn).toContain(esc(detail.evidence[0]!.title));
-    expect(drawn).toContain("var(--tabbar-total)");
+    expect(drawn).not.toContain("tabbar");
   });
 });
 

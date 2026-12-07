@@ -17,7 +17,7 @@ import { Button, Composer, ConversationRow, MonoLabel, StatusMark } from "../../
 import { PiScroll, PiTranscript, StopButton } from "../PiBlocks";
 import { pathTail, sessionMark } from "../PiView";
 import { ago, piHash, piRouteFromHash, sessionTitle, startPiSession, usePiCommands, usePiLists, usePiSession, usePiStatus } from "../pi";
-import { PhoneBody, PhoneNotice, PhoneScreen, PhoneSegments, PhoneTitle, type PhoneTab } from "./chrome";
+import { PhoneBody, PhoneNotice, PhoneScreen, PhoneTitle, type PhoneTab } from "./chrome";
 
 const CONTROL = {
   font: "var(--text-mono-control)",
@@ -53,11 +53,9 @@ const EDGE = { margin: "0 calc(-1 * var(--gutter-phone))", padding: "var(--sp-6)
 export function PiPhone({
   tab,
   onTab,
-  onWorkflows,
 }: {
   tab: PhoneTab;
   onTab: (tab: PhoneTab) => void;
-  onWorkflows: () => void;
 }) {
   // Where you are is in the address, as it is on the desktop and in the same
   // form, so a link to a session opens that session on either frame and a
@@ -87,6 +85,14 @@ export function PiPhone({
   const view = usePiSession(ready && sessionId ? sessionId : null, lists.refresh);
   const commands = usePiCommands(ready, projectId);
   const [starting, setStarting] = useState(false);
+  // A session's name is a sentence, and at title size it is three lines: a
+  // fifth of the screen, over a transcript that is the reason you are here.
+  // So it rides as one clipped line at the top right, and is drawn in full
+  // only while asked for: tap it to read it, touch the transcript and it
+  // folds away again. A session not yet started has nothing under it to make
+  // room for, and says "New session" in full.
+  const [titleOpen, setTitleOpen] = useState(false);
+  useEffect(() => setTitleOpen(false), [sessionId]);
   const [startError, setStartError] = useState<string | null>(null);
 
   const projects = lists.projects.status === "ready" ? lists.projects.data.projects : [];
@@ -111,24 +117,65 @@ export function PiPhone({
         .catch((error: unknown) => setStartError(error instanceof Error ? error.message : String(error)))
         .finally(() => setStarting(false));
     };
+    const title = sessionId ? sessionTitle(session) ?? "Session" : "New session";
+    const full = titleOpen || !sessionId;
     return (
-      <PhoneScreen {...chrome}>
-        <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-2)", padding: "0 var(--gutter-phone) var(--sp-6)", flexShrink: 0 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--sp-4)" }}>
+      <PhoneScreen
+        {...chrome}
+        meta={
+          full ? undefined : (
+            <button
+              type="button"
+              aria-expanded={false}
+              aria-label={`Session: ${title}. Show the full name.`}
+              onClick={() => setTitleOpen(true)}
+              style={{
+                all: "unset",
+                boxSizing: "border-box",
+                cursor: "pointer",
+                display: "block",
+                maxWidth: "52vw",
+                height: "var(--touch)",
+                lineHeight: "var(--touch)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {title}
+            </button>
+          )
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-2)", padding: `0 var(--gutter-phone) ${full ? "var(--sp-6)" : "var(--sp-2)"}`, flexShrink: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "var(--sp-4)" }}>
             <BackLink onClick={() => setSessionId(undefined)}>← {project.name}</BackLink>
-            {sessionId ? <StopButton view={view} touch /> : null}
+            {state !== "idle" ? (
+              <span style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: "var(--sp-3)", font: "var(--text-mono)", color: "var(--text-3)", whiteSpace: "nowrap" }}>
+                <StatusMark state={state === "waiting" ? "attention" : "running"} size={11} />
+                {state === "waiting" ? "waiting on you" : "working"}
+              </span>
+            ) : null}
+            {sessionId ? (
+              <span style={state === "idle" ? { marginLeft: "auto" } : undefined}>
+                <StopButton view={view} touch />
+              </span>
+            ) : null}
           </div>
-          <h1 style={{ margin: 0, font: "var(--text-phone-title)", letterSpacing: "var(--tracking-title)", color: "var(--text-1)", textWrap: "pretty" }}>
-            {sessionId ? sessionTitle(session) ?? "Session" : "New session"}
-          </h1>
-          {state !== "idle" ? (
-            <span style={{ display: "flex", alignItems: "center", gap: "var(--sp-3)", font: "var(--text-mono)", color: "var(--text-3)" }}>
-              <StatusMark state={state === "waiting" ? "attention" : "running"} size={11} />
-              {state === "waiting" ? "waiting on you" : "working"}
-            </span>
+          {full ? (
+            <h1
+              onClick={sessionId ? () => setTitleOpen(false) : undefined}
+              style={{ margin: 0, font: "var(--text-phone-title)", letterSpacing: "var(--tracking-title)", color: "var(--text-1)", textWrap: "pretty" }}
+            >
+              {title}
+            </h1>
           ) : null}
         </div>
-        <PiScroll key={sessionId ?? "new"} style={{ borderTop: "var(--border)", padding: "0 var(--gutter-phone) var(--sp-8)" }}>
+        <PiScroll
+          key={sessionId ?? "new"}
+          onReach={titleOpen ? () => setTitleOpen(false) : undefined}
+          style={{ borderTop: "var(--border)", padding: "0 var(--gutter-phone) var(--sp-8)" }}
+        >
             {sessionId && view.status === "error" ? <Note>I couldn't read it — {view.message}.</Note> : null}
             {!sessionId ? <Note>Nothing said yet. Whatever you send starts a new pi session in {project.name}.</Note> : null}
             {sessionId ? <PiTranscript view={view} touch /> : null}
@@ -185,12 +232,6 @@ export function PiPhone({
   // ---- folders -------------------------------------------------------------
   return (
     <PhoneScreen {...chrome} meta={ready ? `${projects.length} folder${projects.length === 1 ? "" : "s"}` : undefined}>
-      <PhoneSegments
-        items={[
-          { label: "Workflows", selected: false, onSelect: onWorkflows },
-          { label: "Pi", selected: true, onSelect: () => {} },
-        ]}
-      />
       <PhoneTitle title="Pi" lede="Coding sessions on the Mac. Pick a folder to see what is running in it." />
       {status.status === "loading" ? <PhoneNotice label="Reading" text="Asking the Mac about pi." /> : null}
       {status.status === "error" ? <PhoneNotice label="No answer" text={`I couldn't ask about pi — ${status.message}.`} /> : null}

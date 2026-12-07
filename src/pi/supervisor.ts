@@ -48,7 +48,10 @@ interface Live {
   running: boolean;
   /** The assistant message being streamed, or null between messages. */
   turn: PiTurn | null;
-  dialogs: Map<string, { dialog: PiDialog; expiry?: Timer }>;
+  /** `run` marks a question asked by the run in progress, which ends with it. */
+  dialogs: Map<string, { dialog: PiDialog; expiry?: Timer; run: boolean }>;
+  /** Notices nobody was connected to hear, for the next one who connects. */
+  unheard: Extract<PiEvent, { type: "notice" }>[];
   /** Tool calls of the current run by call id, so a result can find its call. */
   tools: Map<string, PiToolBlock>;
   toolEmittedAt: Map<string, number>;
@@ -61,6 +64,8 @@ interface Live {
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
 /** A streaming tool's partial output is pushed at most this often. */
 const TOOL_UPDATE_MS = 250;
+/** How many notices are kept for a session nobody is watching. */
+const UNHEARD_NOTICES = 8;
 /** How long a folder's command list is kept before pi is asked again. */
 const COMMANDS_TTL_MS = 10 * 60_000;
 
@@ -176,9 +181,25 @@ export class PiSupervisor {
   async abort(sessionId: string): Promise<void> {
     const live = this.live.get(sessionId);
     if (!live) return; // Nothing is running, which is what was asked for.
+    // The queue first. pi's `abort` ends the current run and then carries on
+    // with whatever was queued behind it (docs/rpc-commands.md, clear_queue),
+    // so stopping without this starts the next message instead of stopping.
+    const queued = (await live.process.request({ type: "clear_queue" }).catch(() => null)) as {
+      steering?: unknown;
+      followUp?: unknown;
+    } | null;
     await live.process.request({ type: "abort" }).catch((error: Error) => {
       throw new PiError(502, error.message);
     });
+    this.closeRunDialogs(live);
+    const dropped = [queued?.steering, queued?.followUp].flatMap((list) => (Array.isArray(list) ? list.map(String) : []));
+    if (dropped.length) {
+      this.notice(live, {
+        type: "notice",
+        level: "warning",
+        text: `Stopped. ${dropped.length === 1 ? "A queued message was" : `${dropped.length} queued messages were`} not sent: ${dropped.map((text) => `"${clip(text, 120)}"`).join(", ")}`,
+      });
+    }
   }
 
   answer(sessionId: string, dialogId: string, answer: PiDialogAnswer): void {
@@ -258,6 +279,9 @@ export class PiSupervisor {
       live: live?.turn ? structuredClone(live.turn) : null,
       dialogs: live ? [...live.dialogs.values()].map((entry) => entry.dialog) : [],
     });
+    // What was said while nobody was connected: a session's start is over
+    // before the page that asked for it has subscribed.
+    for (const notice of live?.unheard.splice(0) ?? []) listener(notice);
     return () => {
       listeners.delete(listener);
       if (!listeners.size) this.subscribers.delete(sessionId);
@@ -304,6 +328,7 @@ export class PiSupervisor {
       running: false,
       turn: null,
       dialogs: new Map(),
+      unheard: [],
       tools: new Map(),
       toolEmittedAt: new Map(),
       startedAt: new Date(this.now()).toISOString(),
@@ -328,13 +353,18 @@ export class PiSupervisor {
 
   private async send(live: Live, message: string, behavior: "steer" | "followUp" | undefined): Promise<void> {
     live.lastActivity = this.now();
-    const command: PiRecord = { type: "prompt", message };
     // pi refuses a prompt during a run unless told where it goes. Steering —
     // read after the current tool calls — is what typing into a running agent
-    // means unless the caller says otherwise.
-    if (live.running) command.streamingBehavior = behavior ?? "steer";
+    // means unless the caller says otherwise. It is said every time, not only
+    // when a run is known to be going: this side hears `agent_start` a moment
+    // after pi has begun, and a message sent in that moment was refused. pi
+    // ignores it when nothing is running.
+    const command: PiRecord = { type: "prompt", message, streamingBehavior: behavior ?? "steer" };
     try {
-      await live.process.request(command);
+      // No deadline. A `/command` an extension handles is answered only when
+      // the command has finished, which can include waiting on a question it
+      // asked; a dead process still rejects this.
+      await live.process.request(command, { timeoutMs: null });
     } catch (error) {
       throw new PiError(502, (error as Error).message);
     }
@@ -352,6 +382,8 @@ export class PiSupervisor {
         live.turn = null;
         live.tools.clear();
         live.toolEmittedAt.clear();
+        // Anything the run asked and nobody answered is dead with it.
+        this.closeRunDialogs(live);
         this.emit(live.id, { type: "settled" });
         break;
       case "message_start": {
@@ -378,10 +410,29 @@ export class PiSupervisor {
         this.handleTool(live, record);
         break;
       case "compaction_start":
-        this.emit(live.id, { type: "notice", level: "info", text: "Compacting the conversation…" });
+        this.notice(live, { type: "notice", level: "info", text: "Compacting the conversation…" });
+        break;
+      case "compaction_end":
+        if (typeof record.errorMessage === "string" && record.errorMessage) {
+          this.notice(live, { type: "notice", level: "error", text: `Compaction failed: ${record.errorMessage}` });
+        }
+        break;
+      // A provider error pi is about to retry. Without this the wait looks
+      // like a hang.
+      case "auto_retry_start":
+        this.notice(live, {
+          type: "notice",
+          level: "warning",
+          text: `The model call failed (${String(record.errorMessage ?? "unknown error")}). Retrying, attempt ${String(record.attempt ?? "?")} of ${String(record.maxAttempts ?? "?")}.`,
+        });
+        break;
+      case "auto_retry_end":
+        if (record.success === false) {
+          this.notice(live, { type: "notice", level: "error", text: `Gave up retrying: ${String(record.finalError ?? "unknown error")}` });
+        }
         break;
       case "extension_error":
-        this.emit(live.id, {
+        this.notice(live, {
           type: "notice",
           level: "error",
           text: `Extension error: ${String(record.error ?? "unknown")}`,
@@ -462,7 +513,7 @@ export class PiSupervisor {
     const id = String(record.id ?? "");
     if (method === "notify") {
       const level = record.notifyType === "warning" || record.notifyType === "error" ? record.notifyType : "info";
-      this.emit(live.id, { type: "notice", level, text: String(record.message ?? "") });
+      this.notice(live, { type: "notice", level, text: String(record.message ?? "") });
       return;
     }
     // Status lines, widgets and titles are a terminal's furniture; only the
@@ -484,7 +535,7 @@ export class PiSupervisor {
       typeof record.timeout === "number" && record.timeout > 0
         ? setTimeout(() => this.closeDialog(live, id), record.timeout)
         : undefined;
-    live.dialogs.set(id, { dialog, ...(expiry ? { expiry } : {}) });
+    live.dialogs.set(id, { dialog, run: live.running, ...(expiry ? { expiry } : {}) });
     this.emit(live.id, { type: "dialog", dialog });
   }
 
@@ -495,6 +546,25 @@ export class PiSupervisor {
     live.dialogs.delete(dialogId);
     this.emit(live.id, { type: "dialog_closed", id: dialogId });
     if (!live.dialogs.size) this.emit(live.id, { type: "state", state: this.stateOf(live.id) });
+  }
+
+  /**
+   * Withdraw the questions the run asked.
+   *
+   * pi tells nobody when a question dies. An extension passes the run's abort
+   * signal with its question, and on Stop pi resolves it on its own side and
+   * emits nothing, so the panel stayed up, the session read "waiting on you"
+   * for good, and the process — never idle — was never closed. A question
+   * asked outside a run, by a command, is not the run's and is left.
+   */
+  private closeRunDialogs(live: Live): void {
+    for (const [id, entry] of [...live.dialogs]) if (entry.run) this.closeDialog(live, id);
+  }
+
+  /** Say something to whoever is watching, or keep it for whoever comes. */
+  private notice(live: Live, notice: Extract<PiEvent, { type: "notice" }>): void {
+    if (this.subscribers.get(live.id)?.size) this.emit(live.id, notice);
+    else live.unheard = [...live.unheard, notice].slice(-UNHEARD_NOTICES);
   }
 
   private emit(sessionId: string, event: PiEvent): void {

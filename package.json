@@ -56,7 +56,7 @@
     "@arizeai/openinference-core": "^2.4.0",
     "@arizeai/openinference-semantic-conventions": "^2.5.0",
     "@arizeai/phoenix-otel": "^1.2.0",
-    "@elicollinson/solenoid-engine": "github:elicollinson/solenoid-engine#9c654974f0759767367ee362444d2fada8a5d26e",
+    "@elicollinson/solenoid-engine": "github:elicollinson/solenoid-engine#a346e983db71bc19a0391bcec42702eb7c73d9da",
     "@elicollinson/solenoid-security": "github:elicollinson/solenoid-security#5723c37b7bbdda2af999591fad0d4ca46f1fbac8",
     "@elysiajs/openapi": "^1.4.15",
     "@google/genai": "^2.21.0",

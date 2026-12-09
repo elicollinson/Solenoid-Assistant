@@ -256,6 +256,8 @@ export function loadChat(
   conversationId: string,
   now = new Date(),
   surface: Surface = "desktop",
+  /** Whether a stored call was a read or a write. Without it every call reads as a read. */
+  resolveToolKind?: (toolName: string) => "read" | "write",
 ): ChatPayload {
   const conversation = db
     .select({
@@ -340,6 +342,7 @@ export function loadChat(
       now,
       approvalsByToolCallId,
       deferredApprovals,
+      ...(resolveToolKind ? { resolveToolKind } : {}),
     });
 
     const waiting = [...loadedApprovals.values()].filter(

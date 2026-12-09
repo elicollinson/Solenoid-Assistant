@@ -88,7 +88,7 @@ const runtimeConfigSchema = z.object({
   GEMINI_API_KEY: optionalEnvString,
   /** Gemini API base URL, for a credential proxy; unset uses Google's. */
   GEMINI_BASE_URL: optionalEnvString,
-  GEMINI_LIVE_MODEL: optionalEnvString.default("models/gemini-3.8-live-extended-thinking"),
+  GEMINI_LIVE_MODEL: optionalEnvString.default("models/gemini-4-live"),
   GEMINI_LIVE_THINKING_LEVEL: z.preprocess(
     (value) => (value === "" ? undefined : value),
     z.enum(["low", "medium", "high"]).default("high"),

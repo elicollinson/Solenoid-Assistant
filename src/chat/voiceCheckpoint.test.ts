@@ -314,7 +314,7 @@ describe("GeminiLiveSession checkpoint persistence", () => {
     expect(voiceWrite!.conversationId).toBe(conversationId);
     expect(voiceWrite!.input).toMatchObject({
       source: "voice",
-      model: "models/gemini-3.8-live-extended-thinking",
+      model: "models/gemini-4-live",
       screened: false,
       userText: "When is my next meeting?",
       assistantText: expect.stringContaining("Your design review is at noon."),
@@ -381,7 +381,7 @@ describe("Voice -> Typed Chat handoff", () => {
     // Right after voice ends, loadChat() hydrates the voice turns with `source: 'voice'`.
     const afterVoice = loadChat(db, conversationId);
     expect(afterVoice.voiceInvoked).toBe(true);
-    expect(afterVoice.model).toBe("models/gemini-3.8-live-extended-thinking");
+    expect(afterVoice.model).toBe("models/gemini-4-live");
     expect(afterVoice.turns.map((t) => ({ by: t.by, body: t.body, source: t.source }))).toEqual([
       { by: "user", body: "My project codename is solstice-42.", source: "voice" },
       { by: "agent", body: "Got it, solstice-42.", source: "voice" },
@@ -511,10 +511,10 @@ describe("Typed Chat -> Voice handoff and Extended Thinking reconnect", () => {
       await tracked.flush();
       expect(tracked.recorded.length).toBeGreaterThanOrEqual(1);
 
-      // Toggle Extended Thinking off -> reconnects to standard model and replays checkpoint history.
+      // Toggle Extended Thinking off -> reconnects without thinking and replays checkpoint history.
       await session.setExtendedThinking(false);
       expect(connections).toHaveLength(2);
-      expect(connections[1]!.model).toBe("models/gemini-3.8-live");
+      expect(connections[1]!.model).toBe("models/gemini-4-live");
       await receive({ setupComplete: {} });
 
       expect(clientContents).toEqual([

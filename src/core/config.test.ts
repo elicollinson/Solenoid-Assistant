@@ -23,7 +23,7 @@ describe("where it listens", () => {
 
 describe("loadRuntimeConfig", () => {
   test("defaults voice to Extended Thinking high and validates thinking levels", () => {
-    expect(loadRuntimeConfig({}).gemini.liveModel).toBe("models/gemini-3.8-live-extended-thinking");
+    expect(loadRuntimeConfig({}).gemini.liveModel).toBe("models/gemini-4-live");
     expect(loadRuntimeConfig({}).gemini.thinkingLevel).toBe("high");
     expect(loadRuntimeConfig({ GEMINI_LIVE_THINKING_LEVEL: "" }).gemini.thinkingLevel).toBe("high");
     for (const level of ["low", "medium", "high"] as const) {

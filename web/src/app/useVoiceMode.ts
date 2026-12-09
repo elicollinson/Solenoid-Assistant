@@ -233,12 +233,12 @@ export function useVoiceMode({ conversationId, onTurnComplete, ensureConversatio
             message?: string;
             reason?: string;
             working?: boolean;
-            model?: string;
+            thinking?: boolean;
           };
 
           if (msg.type === "ready") {
             readyRef.current = true;
-            if (msg.model) setExtendedThinking(msg.model.replace(/^models\//, "") === "gemini-3.8-live-extended-thinking");
+            if (typeof msg.thinking === "boolean") setExtendedThinking(msg.thinking);
             setStatus("open");
             setActive(true);
           } else if (msg.type === "reconnecting") {

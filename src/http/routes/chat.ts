@@ -407,6 +407,7 @@ export function createChatRoutes(
               data?: string;
               text?: string;
               enabled?: boolean;
+              level?: string;
             };
             if (data.type === "audio" && typeof data.data === "string") {
               liveSession.sendAudio(data.data);
@@ -414,6 +415,11 @@ export function createChatRoutes(
               liveSession.sendText(data.text);
             } else if (data.type === "set_extended_thinking" && typeof data.enabled === "boolean") {
               await liveSession.setExtendedThinking(data.enabled);
+            } else if (
+              data.type === "set_thinking_level" &&
+              (data.level === "low" || data.level === "medium" || data.level === "high")
+            ) {
+              await liveSession.setThinkingLevel(data.level);
             } else if (data.type === "stop") {
               liveSession.close();
               ws.close();

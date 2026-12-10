@@ -895,7 +895,7 @@ describe("checkpoint-backed surface hydration", () => {
         metadata: {
           [SOLENOID_METADATA_KEY]: {
             source: "voice",
-            model: "models/gemini-3.8-live-extended-thinking",
+            model: "models/gemini-4-live",
           },
         },
       },
@@ -906,7 +906,7 @@ describe("checkpoint-backed surface hydration", () => {
         metadata: {
           [SOLENOID_METADATA_KEY]: {
             source: "voice",
-            model: "models/gemini-3.8-live-extended-thinking",
+            model: "models/gemini-4-live",
           },
         },
       },
@@ -1019,7 +1019,7 @@ describe("checkpoint-backed surface hydration", () => {
 
     // 1. Checkpoint-backed chat with voice + open blocking approval (attention state).
     const chatA = startConversation(db, new Date("2026-08-25T13:50:00Z"));
-    markConversationVoiceInvoked(db, chatA, "models/gemini-3.8-live-extended-thinking");
+    markConversationVoiceInvoked(db, chatA, "models/gemini-4-live");
     await checkpointStore.save({
       sessionId: chatA,
       title: "Can the Latham review move to…",
@@ -1093,7 +1093,7 @@ describe("checkpoint-backed surface hydration", () => {
     expect(row.lede).toContain("Monday at 2pm is open.");
     expect(row.when).toBeTruthy();
     expect(row.state).toBe("attention");
-    expect(row.model).toBe("models/gemini-3.8-live-extended-thinking");
+    expect(row.model).toBe("models/gemini-4-live");
     expect(row.voiceInvoked).toBe(true);
     expect(list.waiting).toBe(1);
 

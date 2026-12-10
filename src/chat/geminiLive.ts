@@ -12,7 +12,7 @@ import {
   type Session,
 } from "@google/genai";
 import type { ExternalTurnToolCall } from "@elicollinson/solenoid-engine";
-import { loadRuntimeConfig, type RuntimeConfig } from "../core/config";
+import { DEFAULT_LIVE_MODEL, loadRuntimeConfig, type RuntimeConfig } from "../core/config";
 import type { Db } from "../db";
 import { loadChat } from "../db/queries/chat";
 import { TOOL_GROUP_CATALOG, buildToolGroups, type ToolGroupContext } from "../tools/groups";
@@ -92,7 +92,7 @@ export function convertToWav(rawData: string[], mimeType: string): Buffer {
 }
 
 export type GeminiLiveEvent =
-  | { type: "ready"; model: string; conversationId: string }
+  | { type: "ready"; model: string; conversationId: string; thinking: boolean; thinkingLevel: "low" | "medium" | "high" }
   | { type: "reconnecting" }
   | { type: "mode_change_rejected"; message: string }
   | { type: "audio"; data: string; mimeType: string }
@@ -309,10 +309,9 @@ export class GeminiLiveSession {
   private readonly pendingCalls = new Map<string, PendingCall>();
   private serverStatus = InteractionStatus.IDLE;
   private pendingVoiceWrites: Promise<void> | null = null;
-
-  private get extendedThinking(): boolean {
-    return this.config.gemini.liveModel.replace(/^models\//, "") === "gemini-3.8-live-extended-thinking";
-  }
+  /** Thinking mode: gemini-4-live is a single endpoint, so thinking is session
+   *  state (thinkingConfig + NON_BLOCKING tools) rather than a model variant. */
+  private extendedThinking: boolean;
 
   constructor(options: GeminiLiveSessionOptions) {
     this.db = options.db;
@@ -321,6 +320,10 @@ export class GeminiLiveSession {
     this.config = { ...config, gemini: { ...config.gemini } };
     this.coordinator = options.coordinator;
     this.onEvent = options.onEvent;
+    // A legacy standard-3.8 override predates thinking on a single model: that
+    // endpoint rejects thinkingConfig, so keep the old thinking-off + BLOCKING
+    // semantics for it instead of failing every connect.
+    this.extendedThinking = !this.config.gemini.liveModel.endsWith("gemini-3.8-live");
 
     this.initTools();
   }
@@ -385,7 +388,7 @@ export class GeminiLiveSession {
 
     const baseUrl = this.config.gemini.baseUrl;
     const ai = new GoogleGenAI({ apiKey, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
-    const model = this.config.gemini.liveModel || "models/gemini-3.8-live-extended-thinking";
+    const model = this.config.gemini.liveModel || DEFAULT_LIVE_MODEL;
 
     const datedPrompt = `${chatSystemPrompt()}\n\n${VOICE_APPROVAL_NOTE}\n\n${today()}`;
 
@@ -395,7 +398,7 @@ export class GeminiLiveSession {
     const liveConfig: LiveConnectConfig = {
       responseModalities: [Modality.AUDIO],
       mediaResolution: MediaResolution.MEDIA_RESOLUTION_MEDIUM,
-      // Standard 3.8 rejects thinkingConfig; Extended Thinking requires low/high/medium.
+      // Fast default mode omits thinkingConfig; thinking mode requires low/medium/high.
       ...(this.extendedThinking ? {
         thinkingConfig: { thinkingLevel: ThinkingLevel[this.config.gemini.thinkingLevel.toUpperCase() as "LOW" | "MEDIUM" | "HIGH"] },
       } : {}),
@@ -415,7 +418,7 @@ export class GeminiLiveSession {
       systemInstruction: {
         parts: [{ text: datedPrompt }],
       },
-      // Extended Thinking only accepts NON_BLOCKING tools and no scheduling options.
+      // Thinking mode only accepts NON_BLOCKING tools and no scheduling options.
       // No built-in googleSearch: it runs inside Google and never comes back as
       // a call, so a search was invisible on screen and in the transcript. Web
       // search is the tavily group, like typed chat.
@@ -435,7 +438,7 @@ export class GeminiLiveSession {
       initialized = true;
       if (history.length) connected.sendClientContent({ turns: history, turnComplete: false });
       this.connecting = false;
-      this.onEvent({ type: "ready", model, conversationId: this.conversationId });
+      this.emitReady(model);
     };
     try {
       connected = await ai.live.connect({
@@ -481,22 +484,56 @@ export class GeminiLiveSession {
 
   async setExtendedThinking(enabled: boolean): Promise<void> {
     if (this.closed) return;
-    if (this.connecting || this.pendingCalls.size || this.serverStatus !== InteractionStatus.IDLE || this.currentUserText) {
+    if (this.busyForModeChange()) {
       this.onEvent({ type: "mode_change_rejected", message: "Wait for the current response to finish before changing thinking mode." });
       return;
     }
     if (enabled === this.extendedThinking) {
-      this.onEvent({ type: "ready", model: this.config.gemini.liveModel, conversationId: this.conversationId });
+      this.emitReady();
       return;
     }
+    this.extendedThinking = enabled;
+    await this.reconnectForModeChange();
+  }
+
+  /** Picks the thinking depth and turns thinking on at that level. */
+  async setThinkingLevel(level: "low" | "medium" | "high"): Promise<void> {
+    if (this.closed) return;
+    if (this.busyForModeChange()) {
+      this.onEvent({ type: "mode_change_rejected", message: "Wait for the current response to finish before changing thinking mode." });
+      return;
+    }
+    if (this.extendedThinking && level === this.config.gemini.thinkingLevel) {
+      this.emitReady();
+      return;
+    }
+    this.config.gemini.thinkingLevel = level;
+    this.extendedThinking = true;
+    await this.reconnectForModeChange();
+  }
+
+  private busyForModeChange(): boolean {
+    return this.connecting || this.pendingCalls.size > 0 || this.serverStatus !== InteractionStatus.IDLE || this.currentUserText !== "";
+  }
+
+  private emitReady(model?: string): void {
+    this.onEvent({
+      type: "ready",
+      model: model ?? this.config.gemini.liveModel ?? DEFAULT_LIVE_MODEL,
+      conversationId: this.conversationId,
+      thinking: this.extendedThinking,
+      thinkingLevel: this.config.gemini.thinkingLevel,
+    });
+  }
+
+  private async reconnectForModeChange(): Promise<void> {
     this.onEvent({ type: "reconnecting" });
-    this.connectionGeneration++; // Ignore close/audio events from the old model.
+    this.connectionGeneration++; // Ignore close/audio events from the old session.
     const previous = this.session;
     this.session = undefined;
     this.finishInteraction();
     previous?.close();
     if (this.pendingVoiceWrites) await this.pendingVoiceWrites;
-    this.config.gemini.liveModel = enabled ? "models/gemini-3.8-live-extended-thinking" : "models/gemini-3.8-live";
     this.toolsByName.clear();
     this.declarations.length = 0;
     this.initTools();
@@ -740,7 +777,7 @@ export class GeminiLiveSession {
         return;
       }
       const toolCalls = this.currentTurnToolCalls.length ? [...this.currentTurnToolCalls] : undefined;
-      const model = this.config.gemini.liveModel || "models/gemini-3.8-live-extended-thinking";
+      const model = this.config.gemini.liveModel || DEFAULT_LIVE_MODEL;
       const assistantText = hasAssistantContent ? body || "(Voice response)" : undefined;
       const writePromise = this.coordinator
         .appendVoiceTurn(this.conversationId, {

@@ -17,6 +17,10 @@ export interface ModelRouteConfig {
   model: string;
 }
 
+/** The default Live Duplex model: one Gemini 4 Live endpoint with configurable
+ *  thinking. Keep this the single source of truth for the default model string. */
+export const DEFAULT_LIVE_MODEL = "models/gemini-4-live";
+
 const runtimeConfigSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65_535).default(3000),
   /**
@@ -88,7 +92,7 @@ const runtimeConfigSchema = z.object({
   GEMINI_API_KEY: optionalEnvString,
   /** Gemini API base URL, for a credential proxy; unset uses Google's. */
   GEMINI_BASE_URL: optionalEnvString,
-  GEMINI_LIVE_MODEL: optionalEnvString.default("models/gemini-3.8-live-extended-thinking"),
+  GEMINI_LIVE_MODEL: optionalEnvString.default(DEFAULT_LIVE_MODEL),
   GEMINI_LIVE_THINKING_LEVEL: z.preprocess(
     (value) => (value === "" ? undefined : value),
     z.enum(["low", "medium", "high"]).default("high"),

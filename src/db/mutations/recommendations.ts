@@ -28,13 +28,7 @@
 // read settles anyway — the same bargain ./workflows.ts strikes.
 import { asc, eq } from "drizzle-orm";
 import { ulid, type Db } from "../index";
-import {
-  narrate,
-  touch,
-  writePairs as writeAttributePairs,
-  writeProse as writeSlots,
-  type Tx,
-} from "./_shared";
+import { narrate, touch, writePairs as writeAttributePairs, writeProse as writeSlots, type Tx } from "./_shared";
 import * as s from "../schema";
 
 /** Thrown when the id names nothing this database knows — HTTP 404. */
@@ -56,10 +50,8 @@ export class RecommendationSettledError extends Error {
     this.name = "RecommendationSettledError";
   }
 }
-
-
 type Row = typeof s.recommendations.$inferSelect;
-type Confidence = (typeof s.CONFIDENCE)[number];
+type Confidence = typeof s.CONFIDENCE[number];
 /** A `[label, value]` line of "What changes if you say yes". */
 export type EffectPair = readonly [label: string, value: string];
 
@@ -109,18 +101,19 @@ export interface RecommendationDraft {
  * null, because "" and null mean the same thing to every reader of this table.
  */
 export type RecommendationRevision = Partial<Omit<RecommendationDraft, "formedAt">>;
-
-function require_(db: Db, id: string): Row {
-  const [row] = db.select().from(s.recommendations).where(eq(s.recommendations.id, id)).limit(1).all();
+async function require_(db: Db, id: string): Promise<Row> {
+  const [row] = await db.select().from(s.recommendations).where(eq(s.recommendations.id, id)).limit(1);
   if (!row) throw new NoSuchRecommendationError(id);
   return row;
 }
 
-
 /** Both or neither: a row with an affirm and no quiet answer offers you one
  *  way out of a question it is holding you to. */
-function checkWords(draft: { affirm?: string; quiet?: string }): void {
-  if ((draft.affirm == null) !== (draft.quiet == null)) {
+function checkWords(draft: {
+  affirm?: string;
+  quiet?: string;
+}): void {
+  if (draft.affirm == null !== (draft.quiet == null)) {
     throw new Error("A suggestion needs both words that settle it, or neither: give affirm and quiet together");
   }
 }
@@ -135,61 +128,70 @@ function checkWords(draft: { affirm?: string; quiet?: string }): void {
  * decision is written alongside it, because the affirm/quiet pair is a decision
  * like any other and the aside counts open decisions rather than statuses.
  */
-export function proposeRecommendation(db: Db, draft: RecommendationDraft, now: Date = new Date()): string {
+export async function proposeRecommendation(db: Db, draft: RecommendationDraft, now: Date = new Date()): Promise<string> {
   checkWords(draft);
   const title = draft.title.trim();
   if (!title) throw new Error("A suggestion needs a title: it is the thing you are being asked");
-
   const formedAt = draft.formedAt ?? now;
   const blurb = draft.blurb?.trim() || undefined;
-  const prose = (draft.prose ?? []).map((p) => p.trim()).filter(Boolean);
+  const prose = (draft.prose ?? []).map(p => p.trim()).filter(Boolean);
   const restraint = draft.restraint?.trim() || undefined;
-
-  return db.transaction((t) => {
+  return db.transaction(async t => {
     const id = ulid(formedAt.getTime());
-    t.insert(s.entities).values({ id, kind: "recommendation", createdAt: formedAt, updatedAt: now }).run();
+    await t.insert(s.entities).values({
+      id,
+      kind: "recommendation",
+      createdAt: formedAt,
+      updatedAt: now
+    });
 
     // Write order: the decision before the recommendation that names it, because
     // foreign keys here are not deferrable.
     const decisionId = ulid(formedAt.getTime());
-    t.insert(s.entities).values({ id: decisionId, kind: "decision", createdAt: formedAt, updatedAt: now }).run();
-    t.insert(s.decisions)
-      .values({
-        id: decisionId,
-        subjectId: id,
-        title,
-        // The aside draws this sentence, falling back to the title. Its one line
-        // is the blurb, not the whole account: the card is four lines tall.
-        body: blurb ?? prose[0] ?? null,
-        state: "open",
-        blocking: false,
-        openedAt: formedAt,
-      })
-      .run();
-
-    t.insert(s.recommendations)
-      .values({
-        id,
-        title,
-        status: "proposed",
-        confidence: draft.confidence ?? "worth_a_look",
-        formedAt,
-        basisLabel: draft.basisLabel?.trim() || null,
-        basisCount: draft.basisCount ?? null,
-        basisRunCount: draft.basisRunCount ?? null,
-        scopeLabel: draft.scopeLabel?.trim() || null,
-        scopeOkfUri: draft.scopeOkfUri?.trim() || null,
-        scopeWorkflowId: draft.scopeWorkflowId ?? null,
-        decisionId,
-        reRaiseCondition: draft.reRaiseCondition?.trim() || null,
-        reRaiseAfter: draft.reRaiseAfter ?? null,
-      })
-      .run();
-
-    writeProse(t, id, { blurb, prose, restraint }, formedAt);
-    writePairs(t, id, { from: draft.from, effect: draft.effect });
+    await t.insert(s.entities).values({
+      id: decisionId,
+      kind: "decision",
+      createdAt: formedAt,
+      updatedAt: now
+    });
+    await t.insert(s.decisions).values({
+      id: decisionId,
+      subjectId: id,
+      title,
+      // The aside draws this sentence, falling back to the title. Its one line
+      // is the blurb, not the whole account: the card is four lines tall.
+      body: blurb ?? prose[0] ?? null,
+      state: "open",
+      blocking: false,
+      openedAt: formedAt
+    });
+    await t.insert(s.recommendations).values({
+      id,
+      title,
+      status: "proposed",
+      confidence: draft.confidence ?? "worth_a_look",
+      formedAt,
+      basisLabel: draft.basisLabel?.trim() || null,
+      basisCount: draft.basisCount ?? null,
+      basisRunCount: draft.basisRunCount ?? null,
+      scopeLabel: draft.scopeLabel?.trim() || null,
+      scopeOkfUri: draft.scopeOkfUri?.trim() || null,
+      scopeWorkflowId: draft.scopeWorkflowId ?? null,
+      decisionId,
+      reRaiseCondition: draft.reRaiseCondition?.trim() || null,
+      reRaiseAfter: draft.reRaiseAfter ?? null
+    });
+    await writeProse(t, id, {
+      blurb,
+      prose,
+      restraint
+    }, formedAt);
+    await writePairs(t, id, {
+      from: draft.from,
+      effect: draft.effect
+    });
     if (draft.affirm && draft.quiet) {
-      writeWords(t, id, decisionId, draft.affirm, draft.quiet, formedAt);
+      await writeWords(t, id, decisionId, draft.affirm, draft.quiet, formedAt);
     }
     return id;
   });
@@ -207,20 +209,13 @@ export function proposeRecommendation(db: Db, draft: RecommendationDraft, now: D
  * rather than merged — there is no sensible way to patch the third paragraph of
  * an argument in place.
  */
-export function reviseRecommendation(
-  db: Db,
-  id: string,
-  patch: RecommendationRevision,
-  now: Date = new Date(),
-): void {
+export async function reviseRecommendation(db: Db, id: string, patch: RecommendationRevision, now: Date = new Date()): Promise<void> {
   checkWords(patch);
-  const row = require_(db, id);
+  const row = await require_(db, id);
   if (row.status !== "proposed") throw new RecommendationSettledError(id, row.status, "revise");
-
   const title = patch.title?.trim();
   if (patch.title != null && !title) throw new Error("A suggestion needs a title");
-
-  db.transaction((t) => {
+  await db.transaction(async t => {
     const set: Partial<typeof s.recommendations.$inferInsert> = {};
     if (title) set.title = title;
     if (patch.confidence) set.confidence = patch.confidence;
@@ -233,37 +228,51 @@ export function reviseRecommendation(
     if (patch.reRaiseCondition !== undefined) set.reRaiseCondition = patch.reRaiseCondition.trim() || null;
     if (patch.reRaiseAfter !== undefined) set.reRaiseAfter = patch.reRaiseAfter;
     if (Object.keys(set).length > 0) {
-      t.update(s.recommendations).set(set).where(eq(s.recommendations.id, id)).run();
+      await t.update(s.recommendations).set(set).where(eq(s.recommendations.id, id));
     }
-
     const blurb = patch.blurb?.trim();
-    const prose = patch.prose?.map((p) => p.trim()).filter(Boolean);
+    const prose = patch.prose?.map(p => p.trim()).filter(Boolean);
     const restraint = patch.restraint?.trim();
     if (blurb !== undefined || prose !== undefined || restraint !== undefined) {
-      writeProse(t, id, { blurb, prose, restraint }, now, { only: true });
+      await writeProse(t, id, {
+        blurb,
+        prose,
+        restraint
+      }, now, {
+        only: true
+      });
     }
     if (patch.from !== undefined || patch.effect !== undefined) {
-      writePairs(t, id, { from: patch.from, effect: patch.effect }, { only: true });
+      await writePairs(t, id, {
+        from: patch.from,
+        effect: patch.effect
+      }, {
+        only: true
+      });
     }
 
     // The decision's body is the aside's copy of the blurb, so it moves with it.
     if (blurb !== undefined && row.decisionId) {
-      t.update(s.decisions).set({ title: title ?? row.title, body: blurb || null }).where(eq(s.decisions.id, row.decisionId)).run();
+      await t.update(s.decisions).set({
+        title: title ?? row.title,
+        body: blurb || null
+      }).where(eq(s.decisions.id, row.decisionId));
     } else if (title && row.decisionId) {
-      t.update(s.decisions).set({ title }).where(eq(s.decisions.id, row.decisionId)).run();
+      await t.update(s.decisions).set({
+        title
+      }).where(eq(s.decisions.id, row.decisionId));
     }
-
     if (patch.affirm && patch.quiet && row.decisionId) {
-      writeWords(t, id, row.decisionId, patch.affirm, patch.quiet, now);
+      await writeWords(t, id, row.decisionId, patch.affirm, patch.quiet, now);
     }
-    touch(t, id, now);
+    await touch(t, id, now);
   });
 }
 
 /** Who settled it. The agent may record an answer you gave it in conversation;
  *  it may not give one on your behalf. */
 export interface Answer {
-  by?: (typeof s.AUTHOR)[number];
+  by?: typeof s.AUTHOR[number];
   /** What it rests on now that it is settled — "6 runs since". The half before
    *  the separator ("adopted aug 12") is derived, so this is only the count. */
   basisLabel?: string;
@@ -286,64 +295,46 @@ export interface Answer {
  * which of the two words you pressed — so the object can still say what you were
  * offered and what you picked, long after the buttons are gone from the screen.
  */
-export function answerRecommendation(
-  db: Db,
-  id: string,
-  stance: "adopted" | "declined",
-  answer: Answer = {},
-  now: Date = new Date(),
-): void {
-  const row = require_(db, id);
+export async function answerRecommendation(db: Db, id: string, stance: "adopted" | "declined", answer: Answer = {}, now: Date = new Date()): Promise<void> {
+  const row = await require_(db, id);
   if (row.status !== "proposed") throw new RecommendationSettledError(id, row.status, "answer");
-
-  db.transaction((t) => {
-    t.update(s.recommendations)
-      .set({
-        status: stance,
-        decidedAt: now,
-        decidedBy: answer.by ?? "user",
-        ...(answer.basisLabel !== undefined ? { basisLabel: answer.basisLabel.trim() || null } : {}),
-        ...(stance === "adopted"
-          ? {
-              appliedPermissionId: answer.appliedPermissionId ?? null,
-              appliedInstructionId: answer.appliedInstructionId ?? null,
-            }
-          : {}),
-      })
-      .where(eq(s.recommendations.id, id))
-      .run();
-
+  await db.transaction(async t => {
+    await t.update(s.recommendations).set({
+      status: stance,
+      decidedAt: now,
+      decidedBy: answer.by ?? "user",
+      ...(answer.basisLabel !== undefined ? {
+        basisLabel: answer.basisLabel.trim() || null
+      } : {}),
+      ...(stance === "adopted" ? {
+        appliedPermissionId: answer.appliedPermissionId ?? null,
+        appliedInstructionId: answer.appliedInstructionId ?? null
+      } : {})
+    }).where(eq(s.recommendations.id, id));
     if (row.decisionId) {
       // The word you pressed: the affirm one adopts, the quiet one declines.
       // They are ordinal 0 and 1 on the subject, written as a pair.
-      const words = t
-        .select({ id: s.actions.id, stance: s.actions.stance })
-        .from(s.actions)
-        .where(eq(s.actions.decisionId, row.decisionId))
-        .orderBy(asc(s.actions.ordinal))
-        .all();
-      const chosen = words.find((w) => (stance === "adopted" ? w.stance === "affirm" : w.stance !== "affirm"));
-
-      t.update(s.decisions)
-        .set({
-          state: "resolved",
-          resolvedAt: now,
-          resolvedBy: answer.by === "agent" ? "agent" : "user",
-          chosenActionId: chosen?.id ?? null,
-        })
-        .where(eq(s.decisions.id, row.decisionId))
-        .run();
-
+      const words = await t.select({
+        id: s.actions.id,
+        stance: s.actions.stance
+      }).from(s.actions).where(eq(s.actions.decisionId, row.decisionId)).orderBy(asc(s.actions.ordinal));
+      const chosen = words.find(w => stance === "adopted" ? w.stance === "affirm" : w.stance !== "affirm");
+      await t.update(s.decisions).set({
+        state: "resolved",
+        resolvedAt: now,
+        resolvedBy: answer.by === "agent" ? "agent" : "user",
+        chosenActionId: chosen?.id ?? null
+      }).where(eq(s.decisions.id, row.decisionId));
       if (chosen) {
-        t.update(s.actions)
-          .set({ invokedAt: now, invokedBy: answer.by === "agent" ? "agent" : "user", invokeState: "ok" })
-          .where(eq(s.actions.id, chosen.id))
-          .run();
+        await t.update(s.actions).set({
+          invokedAt: now,
+          invokedBy: answer.by === "agent" ? "agent" : "user",
+          invokeState: "ok"
+        }).where(eq(s.actions.id, chosen.id));
       }
     }
-
-    if (answer.outcome?.trim()) narrate(t, id, "outcome", answer.outcome.trim(), now);
-    touch(t, id, now);
+    if (answer.outcome?.trim()) await narrate(t, id, "outcome", answer.outcome.trim(), now);
+    await touch(t, id, now);
   });
 }
 
@@ -358,15 +349,10 @@ export function answerRecommendation(
  *
  * The decision is dismissed rather than resolved — nobody answered it.
  */
-export function withdrawRecommendation(
-  db: Db,
-  id: string,
-  because?: string,
-  now: Date = new Date(),
-): void {
-  const row = require_(db, id);
+export async function withdrawRecommendation(db: Db, id: string, because?: string, now: Date = new Date()): Promise<void> {
+  const row = await require_(db, id);
   if (row.status !== "proposed") throw new RecommendationSettledError(id, row.status, "withdraw");
-  db.transaction((t) => settle(t, row, "withdrawn", because, now));
+  await db.transaction(async t => settle(t, row, "withdrawn", because, now));
 }
 
 /**
@@ -376,49 +362,40 @@ export function withdrawRecommendation(
  * `supersedes` edge points from the new one at it, so the newer suggestion can
  * show what it grew out of instead of appearing from nowhere.
  */
-export function supersedeRecommendation(
-  db: Db,
-  id: string,
-  byId: string,
-  because?: string,
-  now: Date = new Date(),
-): void {
+export async function supersedeRecommendation(db: Db, id: string, byId: string, because?: string, now: Date = new Date()): Promise<void> {
   if (id === byId) throw new Error("A suggestion cannot supersede itself");
-  const row = require_(db, id);
-  const successor = require_(db, byId);
+  const row = await require_(db, id);
+  const successor = await require_(db, byId);
   if (row.status !== "proposed") throw new RecommendationSettledError(id, row.status, "supersede");
-
-  db.transaction((t) => {
-    settle(t, row, "superseded", because, now);
-    t.insert(s.links)
-      .values({
-        id: ulid(now.getTime()),
-        fromId: successor.id,
-        toId: row.id,
-        rel: "supersedes",
-        createdAt: now,
-        createdBy: "agent",
-      })
-      .onConflictDoNothing()
-      .run();
+  await db.transaction(async t => {
+    await settle(t, row, "superseded", because, now);
+    await t.insert(s.links).values({
+      id: ulid(now.getTime()),
+      fromId: successor.id,
+      toId: row.id,
+      rel: "supersedes",
+      createdAt: now,
+      createdBy: "agent"
+    }).onConflictDoNothing();
   });
 }
 
 /** Shared tail of withdraw and supersede: the agent closing its own question. */
-function settle(t: Tx, row: Row, status: "withdrawn" | "superseded", because: string | undefined, now: Date): void {
-  t.update(s.recommendations)
-    .set({ status, decidedAt: now, decidedBy: "agent" })
-    .where(eq(s.recommendations.id, row.id))
-    .run();
-
+async function settle(t: Tx, row: Row, status: "withdrawn" | "superseded", because: string | undefined, now: Date): Promise<void> {
+  await t.update(s.recommendations).set({
+    status,
+    decidedAt: now,
+    decidedBy: "agent"
+  }).where(eq(s.recommendations.id, row.id));
   if (row.decisionId) {
-    t.update(s.decisions)
-      .set({ state: "dismissed", resolvedAt: now, resolvedBy: "agent" })
-      .where(eq(s.decisions.id, row.decisionId))
-      .run();
+    await t.update(s.decisions).set({
+      state: "dismissed",
+      resolvedAt: now,
+      resolvedBy: "agent"
+    }).where(eq(s.decisions.id, row.decisionId));
   }
-  if (because?.trim()) narrate(t, row.id, "outcome", because.trim(), now);
-  touch(t, row.id, now);
+  if (because?.trim()) await narrate(t, row.id, "outcome", because.trim(), now);
+  await touch(t, row.id, now);
 }
 
 /**
@@ -437,19 +414,17 @@ function settle(t: Tx, row: Row, status: "withdrawn" | "superseded", because: st
  * orphan and `v_needs_you` keeps drawing an open question about a suggestion
  * nothing can open.
  */
-export function forgetRecommendation(db: Db, id: string): void {
-  const row = require_(db, id);
-  db.transaction((t) => {
-    const decisions = t
-      .select({ id: s.decisions.id })
-      .from(s.decisions)
-      .where(eq(s.decisions.subjectId, id))
-      .all();
-    for (const d of decisions) t.delete(s.entities).where(eq(s.entities.id, d.id)).run();
-    if (row.decisionId && !decisions.some((d) => d.id === row.decisionId)) {
-      t.delete(s.entities).where(eq(s.entities.id, row.decisionId)).run();
+export async function forgetRecommendation(db: Db, id: string): Promise<void> {
+  const row = await require_(db, id);
+  await db.transaction(async t => {
+    const decisions = await t.select({
+      id: s.decisions.id
+    }).from(s.decisions).where(eq(s.decisions.subjectId, id));
+    for (const d of decisions) await t.delete(s.entities).where(eq(s.entities.id, d.id));
+    if (row.decisionId && !decisions.some(d => d.id === row.decisionId)) {
+      await t.delete(s.entities).where(eq(s.entities.id, row.decisionId));
     }
-    t.delete(s.entities).where(eq(s.entities.id, id)).run();
+    await t.delete(s.entities).where(eq(s.entities.id, id));
   });
 }
 
@@ -482,53 +457,42 @@ export interface Citation {
  *
  * Answers with how many citations are now on the suggestion.
  */
-export function citeForRecommendation(
-  db: Db,
-  id: string,
-  citations: readonly Citation[],
-  opts: { replace?: boolean } = {},
-  now: Date = new Date(),
-): number {
-  require_(db, id);
-
-  return db.transaction((t) => {
-    if (opts.replace) t.delete(s.evidenceLinks).where(eq(s.evidenceLinks.subjectId, id)).run();
-
-    const existing = t
-      .select({ ordinal: s.evidenceLinks.ordinal })
-      .from(s.evidenceLinks)
-      .where(eq(s.evidenceLinks.subjectId, id))
-      .all();
+export async function citeForRecommendation(db: Db, id: string, citations: readonly Citation[], opts: {
+  replace?: boolean;
+} = {}, now: Date = new Date()): Promise<number> {
+  await require_(db, id);
+  return db.transaction(async t => {
+    if (opts.replace) await t.delete(s.evidenceLinks).where(eq(s.evidenceLinks.subjectId, id));
+    const existing = await t.select({
+      ordinal: s.evidenceLinks.ordinal
+    }).from(s.evidenceLinks).where(eq(s.evidenceLinks.subjectId, id));
     let ordinal = existing.reduce((high, e) => Math.max(high, e.ordinal + 1), 0);
-
     for (const citation of citations) {
-      const [source] = t.select({ id: s.entities.id }).from(s.entities).where(eq(s.entities.id, citation.sourceId)).limit(1).all();
+      const [source] = await t.select({
+        id: s.entities.id
+      }).from(s.entities).where(eq(s.entities.id, citation.sourceId)).limit(1);
       if (!source) throw new Error(`Nothing to cite with id ${citation.sourceId}: evidence points at what was read`);
-
-      t.insert(s.evidenceLinks)
-        .values({
-          id: ulid(now.getTime()),
-          subjectId: id,
-          sourceId: citation.sourceId,
-          ordinal: ordinal++,
-          title: citation.title?.trim() || null,
-          why: citation.why?.trim() || null,
-          pinKind: citation.quote?.trim() ? "range" : "whole",
-          pinQuote: citation.quote?.trim() || null,
-          addedBy: "agent",
-          addedAt: now,
-        })
-        .onConflictDoNothing()
-        .run();
+      await t.insert(s.evidenceLinks).values({
+        id: ulid(now.getTime()),
+        subjectId: id,
+        sourceId: citation.sourceId,
+        ordinal: ordinal++,
+        title: citation.title?.trim() || null,
+        why: citation.why?.trim() || null,
+        pinKind: citation.quote?.trim() ? "range" : "whole",
+        pinQuote: citation.quote?.trim() || null,
+        addedBy: "agent",
+        addedAt: now
+      }).onConflictDoNothing();
     }
-    touch(t, id, now);
-
-    return t.select({ id: s.evidenceLinks.id }).from(s.evidenceLinks).where(eq(s.evidenceLinks.subjectId, id)).all().length;
+    await touch(t, id, now);
+    return await (await t.select({
+      id: s.evidenceLinks.id
+    }).from(s.evidenceLinks).where(eq(s.evidenceLinks.subjectId, id))).length;
   });
 }
 
 /* ── the pieces each write shares ───────────────────────────────────────── */
-
 
 /**
  * The blurb, the account and the restraint.
@@ -537,14 +501,18 @@ export function citeForRecommendation(
  * it did not mention keeps what it had; without it every slot is written, which
  * is what a fresh suggestion wants.
  */
-function writeProse(
-  t: Tx,
-  id: string,
-  text: { blurb?: string; prose?: readonly string[]; restraint?: string },
-  now: Date,
-  opts: { only?: boolean } = {},
-): void {
-  writeSlots(t, id, { blurb: text.blurb, account: text.prose, restraint: text.restraint }, now, opts);
+async function writeProse(t: Tx, id: string, text: {
+  blurb?: string;
+  prose?: readonly string[];
+  restraint?: string;
+}, now: Date, opts: {
+  only?: boolean;
+} = {}): Promise<void> {
+  await writeSlots(t, id, {
+    blurb: text.blurb,
+    account: text.prose,
+    restraint: text.restraint
+  }, now, opts);
 }
 
 /**
@@ -554,17 +522,17 @@ function writeProse(
  * column — five drafts is not five runs — so it is stored, at meta ordinal 0.
  * The other three are derived at query time and nothing here writes them.
  */
-function writePairs(
-  t: Tx,
-  id: string,
-  pairs: { from?: string; effect?: readonly EffectPair[] },
-  opts: { only?: boolean } = {},
-): void {
+async function writePairs(t: Tx, id: string, pairs: {
+  from?: string;
+  effect?: readonly EffectPair[];
+}, opts: {
+  only?: boolean;
+} = {}): Promise<void> {
   if (!opts.only || pairs.from !== undefined) {
-    writeAttributePairs(t, id, "meta", pairs.from?.trim() ? [["From", pairs.from]] : []);
+    await writeAttributePairs(t, id, "meta", pairs.from?.trim() ? [["From", pairs.from]] : []);
   }
   if (!opts.only || pairs.effect !== undefined) {
-    writeAttributePairs(t, id, "effect", pairs.effect ?? []);
+    await writeAttributePairs(t, id, "effect", pairs.effect ?? []);
   }
 }
 
@@ -579,25 +547,28 @@ function writePairs(
  * into a standing rule; the quiet one is `resolve`, because saying no is only
  * the closing of the question.
  */
-function writeWords(t: Tx, id: string, decisionId: string, affirm: string, quiet: string, now: Date): void {
-  t.delete(s.actions).where(eq(s.actions.subjectId, id)).run();
-  const words = [
-    { label: affirm.trim(), stance: "affirm" as const, effectKind: "set_policy" as const },
-    { label: quiet.trim(), stance: "quiet" as const, effectKind: "resolve" as const },
-  ];
-  words.forEach((w, i) => {
-    t.insert(s.actions)
-      .values({
-        id: ulid(),
-        subjectId: id,
-        decisionId,
-        ordinal: i,
-        label: w.label,
-        stance: w.stance,
-        effectKind: w.effectKind,
-        effect: {},
-        createdAt: now,
-      })
-      .run();
-  });
+async function writeWords(t: Tx, id: string, decisionId: string, affirm: string, quiet: string, now: Date): Promise<void> {
+  await t.delete(s.actions).where(eq(s.actions.subjectId, id));
+  const words = [{
+    label: affirm.trim(),
+    stance: "affirm" as const,
+    effectKind: "set_policy" as const
+  }, {
+    label: quiet.trim(),
+    stance: "quiet" as const,
+    effectKind: "resolve" as const
+  }];
+  for (const [i, w] of words.entries()) {
+    await t.insert(s.actions).values({
+      id: ulid(),
+      subjectId: id,
+      decisionId,
+      ordinal: i,
+      label: w.label,
+      stance: w.stance,
+      effectKind: w.effectKind,
+      effect: {},
+      createdAt: now
+    });
+  }
 }

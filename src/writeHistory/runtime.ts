@@ -19,11 +19,10 @@ export function createHistoryRuntime(db: Db, root: string, refresh?: (root: stri
 export type HistoryRuntime = ReturnType<typeof createHistoryRuntime>;
 let runtime: HistoryRuntime | undefined;
 export function historyRuntime(): HistoryRuntime { return runtime ??= createHistoryRuntime(getDb(), DEFAULT_OKF_ROOT); }
-export function installHistoryRuntime() {
+export async function installHistoryRuntime() {
   const runtime = historyRuntime();
-  runtime.history.db.$client.exec("PRAGMA synchronous = FULL");
   configureFileMutation((root, actor, tool, stage) => runtime.files.mutate(root, actor, tool, stage));
-  runtime.history.prune();
+  await runtime.history.prune();
   void runtime.files.maintain();
   return runtime;
 }

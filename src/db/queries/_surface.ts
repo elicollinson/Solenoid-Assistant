@@ -27,14 +27,14 @@ const preference = (surface: Surface): readonly Surface[] =>
   surface === "desktop" ? ["desktop"] : [surface, "desktop"];
 
 /** A line about the screen itself. Empty when nothing has been written. */
-export function surfaceNote(
+export async function surfaceNote(
   db: Db,
   screen: s.Screen,
   slot: Slot = "line",
   surface: Surface = "desktop",
-): string {
+): Promise<string> {
   for (const wanted of preference(surface)) {
-    const [row] = db
+    const [row] = await db
       .select({ text: s.surfaceNotes.text })
       .from(s.surfaceNotes)
       .where(
@@ -46,22 +46,22 @@ export function surfaceNote(
         ),
       )
       .limit(1)
-      .all();
+      ;
     if (row?.text) return row.text;
   }
   return "";
 }
 
 /** A line about one day on that screen. `onDate` is a local 'YYYY-MM-DD'. */
-export function surfaceDayNote(
+export async function surfaceDayNote(
   db: Db,
   screen: s.Screen,
   onDate: string,
   slot: Slot = "line",
   surface: Surface = "desktop",
-): string {
+): Promise<string> {
   for (const wanted of preference(surface)) {
-    const [row] = db
+    const [row] = await db
       .select({ text: s.surfaceNotes.text })
       .from(s.surfaceNotes)
       .where(
@@ -73,7 +73,7 @@ export function surfaceDayNote(
         ),
       )
       .limit(1)
-      .all();
+      ;
     if (row?.text) return row.text;
   }
   return "";
@@ -86,20 +86,20 @@ export function surfaceDayNote(
  * slot. Same fallback: a day with no phone line keeps the desktop's, so the
  * merge is per-day rather than all-or-nothing.
  */
-export function surfaceDayNotes(
+export async function surfaceDayNotes(
   db: Db,
   screen: s.Screen,
   slot: Slot,
   surface: Surface = "desktop",
-): Map<string, string> {
+): Promise<Map<string, string>> {
   const found = new Map<string, string>();
   // Worst first, so the surface that wins overwrites the one it falls back to.
   for (const wanted of [...preference(surface)].reverse()) {
-    for (const note of db
+    for (const note of await db
       .select({ onDate: s.surfaceNotes.onDate, text: s.surfaceNotes.text })
       .from(s.surfaceNotes)
       .where(and(eq(s.surfaceNotes.screen, screen), eq(s.surfaceNotes.surface, wanted), eq(s.surfaceNotes.slot, slot)))
-      .all()) {
+      ) {
       if (note.onDate) found.set(note.onDate, note.text);
     }
   }

@@ -24,6 +24,7 @@ import { basename } from "node:path";
 import * as s from "../schema";
 import { okfFieldIds, okfObjectId, ulid, type Db } from "../index";
 import { openBundle, scanConcepts, type ScannedConcept } from "../../okf";
+import { rawAll } from "../raw";
 import { conflictGroups, extractFields } from "./fields";
 import { shelfFor } from "./classify";
 import { chronologyByConcept, dayInstant, parseLog, type Chronology } from "./chronology";
@@ -153,8 +154,7 @@ export async function reindexOkf(db: Db, options: ReindexOptions = {}): Promise<
   const root = options.root ?? "okf";
   const now = options.now ?? new Date();
 
-  const writeRevision = () => JSON.stringify(db.$client.query("SELECT id,execution FROM okf_writes ORDER BY id").all());
-  const beforeWrites = writeRevision();
+  const beforeWrites = JSON.stringify(await rawAll(db, "SELECT id,execution FROM okf_writes ORDER BY id"));
   const bundle = await openBundle(root);
   const { concepts, problems } = await scanConcepts(bundle);
 
@@ -163,8 +163,7 @@ export async function reindexOkf(db: Db, options: ReindexOptions = {}): Promise<
     : "";
   const chronologies = chronologyByConcept(parseLog(logText));
 
-  // Read every file's bytes up front: the transaction below is synchronous, and
-  // bun:sqlite transactions cannot await.
+  // Read every file's bytes up front; the transaction below stays short and atomic.
   const prepared: Prepared[] = [];
   const bytes = new Map<string, { size: number; mtime: Date | null; sha: string }>();
   for (const concept of concepts) {
@@ -188,8 +187,8 @@ export async function reindexOkf(db: Db, options: ReindexOptions = {}): Promise<
 
   const known = new Set(prepared.map((p) => p.conceptId));
 
-  return db.transaction((t) => {
-    if (hasPendingFileWrite(db, root) || beforeWrites !== writeRevision()) throw new HistoryConflict("Knowledge write is incomplete; finish or recover it before refreshing");
+  return await db.transaction(async (t) => {
+    if (await hasPendingFileWrite(db, root) || beforeWrites !== JSON.stringify(await rawAll(t, "SELECT id,execution FROM okf_writes ORDER BY id"))) throw new HistoryConflict("Knowledge write is incomplete; finish or recover it before refreshing");
     let fieldCount = 0;
     let conflictCount = 0;
     let linkCount = 0;
@@ -199,16 +198,16 @@ export async function reindexOkf(db: Db, options: ReindexOptions = {}): Promise<
     const indexerLinks = like(s.links.id, "okfl_%");
     if (problems.length) {
       // A parse error is not a deletion: keep every object, refresh only the parsed ones' edges.
-      for (const item of prepared) t.delete(s.links).where(and(eq(s.links.fromId, item.id), indexerLinks)).run();
+      for (const item of prepared) await t.delete(s.links).where(and(eq(s.links.fromId, item.id), indexerLinks));
     } else {
       // Keep evidence identities as tombstones, but exclude vanished files from current knowledge.
-      for (const old of t.select().from(s.okfObjects).all()) {
+      for (const old of await t.select().from(s.okfObjects)) {
         if (!known.has(old.uri.replace(/^okf:/, ""))) {
-          t.update(s.okfObjects).set({ status: "missing" }).where(eq(s.okfObjects.id, old.id)).run();
-          t.update(s.okfFields).set({ retiredAt: now }).where(eq(s.okfFields.objectId, old.id)).run();
+          await t.update(s.okfObjects).set({ status: "missing" }).where(eq(s.okfObjects.id, old.id));
+          await t.update(s.okfFields).set({ retiredAt: now }).where(eq(s.okfFields.objectId, old.id));
         }
       }
-      t.delete(s.links).where(indexerLinks).run();
+      await t.delete(s.links).where(indexerLinks);
     }
     for (const item of prepared) {
       const { concept, uri, id, chronology } = item;
@@ -225,10 +224,10 @@ export async function reindexOkf(db: Db, options: ReindexOptions = {}): Promise<
       const updated = chronology ? dayInstant(chronology.last.date) : (gen.at ?? now);
       const rev = chronology ? chronology.entries.length : 1;
 
-      t.insert(s.entities)
+      await t.insert(s.entities)
         .values({ id, kind: "okf_object", createdAt: created, updatedAt: updated })
         .onConflictDoUpdate({ target: s.entities.id, set: { updatedAt: updated } })
-        .run();
+;
 
       const row = {
         id,
@@ -257,9 +256,9 @@ export async function reindexOkf(db: Db, options: ReindexOptions = {}): Promise<
       };
 
       const { id: _id, createdAt: _createdAt, ...mutable } = row;
-      t.insert(s.okfObjects).values(row)
+      await t.insert(s.okfObjects).values(row)
         .onConflictDoUpdate({ target: s.okfObjects.id, set: mutable })
-        .run();
+;
 
       // Fields --------------------------------------------------------------
       const extracted = extractFields(concept.body);
@@ -281,25 +280,25 @@ export async function reindexOkf(db: Db, options: ReindexOptions = {}): Promise<
       // slot of the value it replaced. The upsert below lifts the live ones
       // back out as it renumbers them; the retired ones stay parked, ordered
       // among themselves and clear of anything the file can produce.
-      const held = t.select().from(s.okfFields).where(eq(s.okfFields.objectId, id)).all();
+      const held = await t.select().from(s.okfFields).where(eq(s.okfFields.objectId, id));
       const heldById = new Map(held.map((f) => [f.id, f]));
       let park = Math.min(0, ...held.map((f) => f.ordinal));
       for (const existing of held) {
         park -= 1;
         const retiring = !live.has(existing.id) && !existing.retiredAt;
-        t.update(s.okfFields)
+        await t.update(s.okfFields)
           .set(retiring ? { retiredAt: now, ordinal: park } : { ordinal: park })
           .where(eq(s.okfFields.id, existing.id))
-          .run();
+  ;
       }
 
-      extracted.forEach((field, index) => {
+      for (const [index, field] of extracted.entries()) {
         const fieldId = ids[index];
-        if (!fieldId) return;
-        t.insert(s.entities)
+        if (!fieldId) continue;
+        await t.insert(s.entities)
           .values({ id: fieldId, kind: "okf_field", createdAt: created, updatedAt: updated })
           .onConflictDoUpdate({ target: s.entities.id, set: { updatedAt: updated } })
-          .run();
+  ;
 
         const values = {
           objectId: id,
@@ -315,19 +314,19 @@ export async function reindexOkf(db: Db, options: ReindexOptions = {}): Promise<
           bodyStart: field.start,
           bodyEnd: field.end,
         };
-        t.insert(s.okfFields).values({ id: fieldId, ...values })
+        await t.insert(s.okfFields).values({ id: fieldId, ...values })
           .onConflictDoUpdate({ target: s.okfFields.id, set: values })
-          .run();
+  ;
         fieldCount++;
-      });
+      }
 
       // Conflicts -----------------------------------------------------------
       const openGroups = [...new Set(groups.filter((g): g is string => g !== null))];
       for (const groupId of openGroups) {
-        t.insert(s.okfConflicts)
+        await t.insert(s.okfConflicts)
           .values({ id: `okfc_${id}_${groupId}`, objectId: id, groupId, label: groupId, openedAt: now })
           .onConflictDoNothing()
-          .run();
+  ;
         conflictCount++;
       }
 
@@ -335,11 +334,11 @@ export async function reindexOkf(db: Db, options: ReindexOptions = {}): Promise<
       // Rewritten wholesale each index rather than upserted: log.md is
       // append-only and rev is its length, so the set of entries for an object
       // only ever grows, and a hand-edit that removes one should remove it here.
-      t.delete(s.subjectEvents)
+      await t.delete(s.subjectEvents)
         .where(and(eq(s.subjectEvents.subjectId, id), eq(s.subjectEvents.eventKind, "okf_log")))
-        .run();
+;
       for (const entry of chronology?.entries ?? []) {
-        t.insert(s.subjectEvents)
+        await t.insert(s.subjectEvents)
           .values({
             id: ulid(),
             subjectId: id,
@@ -349,10 +348,10 @@ export async function reindexOkf(db: Db, options: ReindexOptions = {}): Promise<
             text: entry.message,
             data: { kind: entry.kind },
           })
-          .run();
+  ;
       }
 
-      t.insert(s.okfSyncState)
+      await t.insert(s.okfSyncState)
         .values({
           path: relative,
           contentSha256: stat?.sha ?? null,
@@ -365,7 +364,7 @@ export async function reindexOkf(db: Db, options: ReindexOptions = {}): Promise<
           target: s.okfSyncState.path,
           set: { contentSha256: stat?.sha ?? null, fileMtime: stat?.mtime ?? null, lastIndexedAt: now, status: "ok", error: null },
         })
-        .run();
+;
     }
 
     // Links, second pass: both ends have to exist before an edge can name them.
@@ -374,23 +373,23 @@ export async function reindexOkf(db: Db, options: ReindexOptions = {}): Promise<
         if (!known.has(target)) continue; // a Related link to a file nobody wrote
         const toId = okfObjectId(uriFor(target));
         if (toId === item.id) continue;
-        t.insert(s.links)
+        await t.insert(s.links)
           .values({ id: `okfl_${sha256(`${item.id}:${toId}`)}`, fromId: item.id, toId, rel: "references", createdAt: now, createdBy: "agent" })
           .onConflictDoNothing()
-          .run();
+  ;
         linkCount++;
       }
     }
 
     for (const problem of problems) {
       const relative = problem.path.slice(problem.path.indexOf(basename(root)));
-      t.insert(s.okfSyncState)
+      await t.insert(s.okfSyncState)
         .values({ path: relative, lastIndexedAt: now, status: "parse_error", error: problem.message })
         .onConflictDoUpdate({
           target: s.okfSyncState.path,
           set: { lastIndexedAt: now, status: "parse_error", error: problem.message },
         })
-        .run();
+;
     }
 
     return {

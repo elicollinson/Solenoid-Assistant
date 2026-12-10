@@ -11,9 +11,9 @@ import type { Message } from "../imessage/reader";
 import type { PhotoRecord, QueryOptions } from "../utils/osxPhotos";
 import { assetPath, resolveAsset } from "./assets";
 
-export function storedContacts(db = getDb()): TrustGate {
-  assertCollected("contacts", db);
-  const contacts = records("contacts", db).map((r) =>
+export async function storedContacts(db = getDb()): Promise<TrustGate> {
+  await assertCollected("contacts", db);
+  const contacts = (await records("contacts", db)).map((r) =>
     contactSchema.parse(r.payload),
   );
   if (!contacts.length)
@@ -57,13 +57,13 @@ export function storedContacts(db = getDb()): TrustGate {
         ),
   };
 }
-export function storedMessages(
+export async function storedMessages(
   start: Date,
   end: Date,
   db = getDb(),
-): Message[] {
-  assertCollected("messages", db);
-  return records("messages", db)
+): Promise<Message[]> {
+  await assertCollected("messages", db);
+  return (await records("messages", db))
     .filter(
       (r) =>
         r.occurred >= start.toISOString() && r.occurred <= end.toISOString(),
@@ -77,10 +77,10 @@ export async function storedScreenshots(
   options: QueryOptions = {},
   db = getDb(),
 ): Promise<PhotoRecord[]> {
-  assertCollected("photos", db);
+  await assertCollected("photos", db);
   const from = options.fromDate ? new Date(options.fromDate).toISOString() : "",
     to = options.toDate ? new Date(options.toDate).toISOString() : "9999";
-  return records("photos", db)
+  return (await records("photos", db))
     .filter((r) => r.occurred >= from && r.occurred <= to)
     .slice(0, options.limit)
     .map((r) => {
@@ -121,7 +121,7 @@ export async function materializeStored(
   db: Db = getDb(),
 ): Promise<Map<string, string>> {
   const result = new Map<string, string>();
-  const indexed = new Map(records("photos", db).map((r) => [r.id, r.payload!]));
+  const indexed = new Map<string, Record<string, unknown>>((await records("photos", db)).map((r) => [r.id, r.payload!] as [string, Record<string, unknown>]));
   for (const photo of photos) {
     const stored = indexed.get(photo.uuid);
     if (!stored)

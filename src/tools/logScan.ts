@@ -108,9 +108,9 @@ export function logScanGroup(context: ToolGroupContext) {
   };
 
   /** Whether this run asked for a dry run. Read from the run, so the model cannot turn a dry run into a real one. */
-  const dryRunAsked = (): boolean => {
+  const dryRunAsked = async (): Promise<boolean> => {
     if (!runId) return false;
-    const row = db.select({ params: s.agentRuns.params }).from(s.agentRuns).where(eq(s.agentRuns.id, runId)).get();
+    const row = (await db.select({ params: s.agentRuns.params }).from(s.agentRuns).where(eq(s.agentRuns.id, runId)))[0];
     return (row?.params as Record<string, unknown> | null)?.dryRun === true;
   };
 
@@ -144,15 +144,15 @@ export function logScanGroup(context: ToolGroupContext) {
     let scan = scans.get(runId);
     if (!scan) {
       const { config, state } = settings();
-      const window = state.pending(runId);
+      const window = await state.pending(runId);
       if (!window) throw new Error("No scan is open. Call logs_open_scan first.");
-      state.acquire(now(), runId);
+      await state.acquire(now(), runId);
       scan = await build(state, config, window, false, signal);
       // The model looked for existing issues before the restart and will not think to again;
       // the list is what a create is checked against, so it is read back with the rest.
       await innerTool(scan, "github_find_issues").execute({ terms: [], page: 1 });
     }
-    scan.state.acquire(now(), runId);
+    await scan.state.acquire(now(), runId);
     scan.signal = signal;
     return scan;
   };
@@ -162,7 +162,7 @@ export function logScanGroup(context: ToolGroupContext) {
     try {
       return await innerTool(scan, name).execute(input);
     } catch (error) {
-      if (!scan.dryRun && !(error instanceof MistakenCall)) scan.state.fail(runId!, now());
+      if (!scan.dryRun && !(error instanceof MistakenCall)) await scan.state.fail(runId!, now());
       throw error;
     }
   };
@@ -191,27 +191,26 @@ export function logScanGroup(context: ToolGroupContext) {
           }
           const existing = scans.get(runId);
           if (existing) {
-            existing.state.acquire(now(), runId);
+            await existing.state.acquire(now(), runId);
             return { enabled: true, dryRun: existing.dryRun, ...existing.collection };
           }
           const { config, state } = settings();
-          const dryRun = dryRunAsked();
+          const dryRun = await dryRunAsked();
           if (!config.enabled && !dryRun) {
             return { enabled: false, message: "Log monitoring is not enabled (LOG_MONITOR_ENABLED). Nothing was scanned. A dry run still works." };
           }
           // A run that came to rest without finishing leaves its lease behind. Its window stays; the lease does not.
-          const holder = state.holder(now());
+          const holder = await state.holder(now());
           if (holder && holder !== runId) {
-            const going = db
+            const going = (await db
               .select({ id: s.agentRuns.id })
               .from(s.agentRuns)
-              .where(and(eq(s.agentRuns.id, holder), inArray(s.agentRuns.state, [...GOING])))
-              .get();
-            if (!going) state.release(holder);
+              .where(and(eq(s.agentRuns.id, holder), inArray(s.agentRuns.state, [...GOING]))))[0];
+            if (!going) await state.release(holder);
           }
-          const { completedTo } = state.acquire(now(), runId);
+          const { completedTo } = await state.acquire(now(), runId);
           const { from, to, skipped } = scanWindow(completedTo, now() - config.lagSeconds * 1000, config);
-          const window = dryRun ? { fromTime: from, toTime: to } : state.window(runId, from, to);
+          const window = dryRun ? { fromTime: from, toTime: to } : await state.window(runId, from, to);
           if (window.toTime <= window.fromTime) throw new Error("Invalid log scan window; check system clock");
           const scan = await build(state, config, window, dryRun, signal);
           // Only said when this call chose the window: a window kept from an earlier open was reported then.
@@ -272,15 +271,15 @@ export function logScanGroup(context: ToolGroupContext) {
         schema: resultSchema,
         execute: async (input, toolContext) => {
           const scan = await mine(toolContext?.signal ?? NEVER);
-          if (!scan.dryRun && scan.state.failed(runId!)) {
+          if (!scan.dryRun && await scan.state.failed(runId!)) {
             throw new Error("A read or write failed during this scan, so it cannot be marked complete. The window is unchanged and the next scan covers it again.");
           }
-          scan.inner.verify(input);
-          if (!scan.dryRun && scan.state.unresolved()) {
+          await scan.inner.verify(input);
+          if (!scan.dryRun && await scan.state.unresolved()) {
             throw new Error("Ambiguous GitHub issue creation needs reconciliation; checkpoint unchanged");
           }
-          if (!scan.dryRun) scan.state.complete(runId!, scan.window.toTime, now());
-          else scan.state.release(runId!);
+          if (!scan.dryRun) await scan.state.complete(runId!, scan.window.toTime, now());
+          else await scan.state.release(runId!);
           scans.delete(runId!);
           finished.add(runId!);
           return {

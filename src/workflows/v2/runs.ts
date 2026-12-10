@@ -14,7 +14,6 @@ import { workflowSkill, workflowTree } from "./link";
 import { isRunPermissionEffect, settlePermissionQuestion, writeRunLog, type RunPermissionEffect } from "./record";
 import type { WorkflowRuntime } from "./runtime";
 import { DrizzleQueueStore, runGrants, setRunGrant } from "./store";
-
 type Workflow = typeof s.workflows.$inferSelect;
 
 /** The request cannot become a run, and why. HTTP 409. */
@@ -37,20 +36,16 @@ export class SkillRunArgsError extends Error {
 const ACTIVE = ["queued", "running", "attention"] as const;
 
 /** The run of this workflow that is still going, if one is. */
-export function activeRun(db: Db, workflowId: string) {
-  const [run] = db
-    .select()
-    .from(s.workflowRuns)
-    .where(and(eq(s.workflowRuns.workflowId, workflowId), inArray(s.workflowRuns.state, [...ACTIVE])))
-    .orderBy(desc(s.workflowRuns.ordinal))
-    .limit(1)
-    .all();
+export async function activeRun(db: Db, workflowId: string) {
+  const [run] = await db.select().from(s.workflowRuns).where(and(eq(s.workflowRuns.workflowId, workflowId), inArray(s.workflowRuns.state, [...ACTIVE]))).orderBy(desc(s.workflowRuns.ordinal)).limit(1);
   return run;
 }
-
 export interface SkillRunRequest {
-  trigger?: (typeof s.RUN_TRIGGER)[number];
-  source?: { kind: "chat"; conversationId?: string };
+  trigger?: typeof s.RUN_TRIGGER[number];
+  source?: {
+    kind: "chat";
+    conversationId?: string;
+  };
   guidance?: string;
   now?: Date;
 }
@@ -63,96 +58,90 @@ export interface SkillRunRequest {
  * Refused, with the reason, when the workflow is paused, when it already has a
  * run going (one at a time), or when its tree needs approving.
  */
-export function requestSkillRun(
-  db: Db,
-  workflow: Workflow,
-  rawArgs: unknown,
-  options: SkillRunRequest = {},
-): { runId: string; ordinal: number } {
+export async function requestSkillRun(db: Db, workflow: Workflow, rawArgs: unknown, options: SkillRunRequest = {}): Promise<{ runId: string; ordinal: number }> {
   const now = options.now ?? new Date();
   const trigger = options.trigger ?? "manual";
-  const skill = workflowSkill(db, workflow);
+  const skill = await workflowSkill(db, workflow);
   if (!skill) throw new SkillRunRefused(workflow.slug, "there is no skill behind it");
   if (workflow.pausedAt) throw new SkillRunRefused(workflow.slug, "you paused it");
-
-  const going = activeRun(db, workflow.id);
+  const going = await activeRun(db, workflow.id);
   if (going) throw new SkillRunRefused(workflow.slug, `Run ${going.ordinal} is still going, and it runs one at a time`);
-
-  const tree = workflowTree(db, workflow)!;
+  const tree = (await workflowTree(db, workflow))!;
   if (tree.blockers.length) {
     throw new SkillRunRefused(workflow.slug, tree.blockers.join("; "));
   }
-
-  const args = rawArgs && typeof rawArgs === "object" ? (rawArgs as Record<string, unknown>) : {};
+  const args = rawArgs && typeof rawArgs === "object" ? rawArgs as Record<string, unknown> : {};
   // What a trigger passes goes over what the workflow has bound.
-  const parsed = parseSkillParams(skill, { ...workflow.params, ...args });
+  const parsed = parseSkillParams(skill, {
+    ...workflow.params,
+    ...args
+  });
   if (!parsed.ok) throw new SkillRunArgsError(workflow.slug, parsed.error);
-
-  const [previous] = db
-    .select({ ordinal: s.workflowRuns.ordinal })
-    .from(s.workflowRuns)
-    .where(eq(s.workflowRuns.workflowId, workflow.id))
-    .orderBy(desc(s.workflowRuns.ordinal))
-    .limit(1)
-    .all();
+  const [previous] = await db.select({
+    ordinal: s.workflowRuns.ordinal
+  }).from(s.workflowRuns).where(eq(s.workflowRuns.workflowId, workflow.id)).orderBy(desc(s.workflowRuns.ordinal)).limit(1);
   const ordinal = (previous?.ordinal ?? 0) + 1;
   const runId = ulid(now.getTime());
-
-  db.transaction((t) => {
-    t.insert(s.entities).values({ id: runId, kind: "workflow_run", createdAt: now, updatedAt: now }).run();
-    t.insert(s.workflowRuns)
-      .values({
-        id: runId,
-        workflowId: workflow.id,
-        versionId: workflow.currentVersionId,
-        ordinal,
-        trigger,
-        triggeredBy: trigger === "manual" ? "user" : "system",
-        state: "queued",
-        stepIndex: 0,
-        stepTotal: 1,
-        startedAt: null,
-      })
-      .run();
-    t.insert(s.agentRuns)
-      .values({
-        id: runId,
-        role: "parent",
-        rootId: runId,
-        workflowId: workflow.id,
-        skill: skill.slug,
-        skillRevision: skill.revision,
-        key: "parent",
-        params: parsed.params,
-        items: [],
-        state: "queued",
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
-    t.update(s.workflows).set({ lastRunId: runId }).where(eq(s.workflows.id, workflow.id)).run();
+  await db.transaction(async t => {
+    await t.insert(s.entities).values({
+      id: runId,
+      kind: "workflow_run",
+      createdAt: now,
+      updatedAt: now
+    });
+    await t.insert(s.workflowRuns).values({
+      id: runId,
+      workflowId: workflow.id,
+      versionId: workflow.currentVersionId,
+      ordinal,
+      trigger,
+      triggeredBy: trigger === "manual" ? "user" : "system",
+      state: "queued",
+      stepIndex: 0,
+      stepTotal: 1,
+      startedAt: null
+    });
+    await t.insert(s.agentRuns).values({
+      id: runId,
+      role: "parent",
+      rootId: runId,
+      workflowId: workflow.id,
+      skill: skill.slug,
+      skillRevision: skill.revision,
+      key: "parent",
+      params: parsed.params,
+      items: [],
+      state: "queued",
+      createdAt: now,
+      updatedAt: now
+    });
+    await t.update(s.workflows).set({
+      lastRunId: runId
+    }).where(eq(s.workflows.id, workflow.id));
   });
-
   const by = options.source?.kind === "chat" ? "from chat" : trigger === "schedule" ? "by the schedule" : "by you";
-  writeRunLog(db, runId, "info", `Run ${ordinal} queued ${by}. The worker starts it when the parent slot is free.`, now);
-  writeRunLog(db, runId, "debug", `Parameters: ${safeJson(parsed.params)}`, now);
+  await writeRunLog(db, runId, "info", `Run ${ordinal} queued ${by}. The worker starts it when the parent slot is free.`, now);
+  await writeRunLog(db, runId, "debug", `Parameters: ${safeJson(parsed.params)}`, now);
   if (options.guidance) {
-    writeRunLog(db, runId, "warn", "Guidance for this run was given and not passed on: a skill-run workflow takes parameters only.", now);
+    await writeRunLog(db, runId, "warn", "Guidance for this run was given and not passed on: a skill-run workflow takes parameters only.", now);
   }
-  return { runId, ordinal };
+  return {
+    runId,
+    ordinal
+  };
 }
 
 /** Note on the run that is going that a firing was skipped because of it. */
-export function recordSkippedFiring(db: Db, workflow: Workflow, now: Date = new Date()): number | undefined {
-  const going = activeRun(db, workflow.id);
+export async function recordSkippedFiring(db: Db, workflow: Workflow, now: Date = new Date()): Promise<number | undefined> {
+  const going = await activeRun(db, workflow.id);
   if (!going) return undefined;
-  writeRunLog(db, going.id, "warn", `A scheduled firing was skipped: Run ${going.ordinal} was still going, and this workflow runs one at a time.`, now);
+  await writeRunLog(db, going.id, "warn", `A scheduled firing was skipped: Run ${going.ordinal} was still going, and this workflow runs one at a time.`, now);
   return going.ordinal;
 }
 
 /** Cancel the run of this workflow that is going, and everything under it. */
 export async function cancelActiveRun(runtime: WorkflowRuntime, db: Db, workflow: Workflow): Promise<string | undefined> {
-  const going = activeRun(db, workflow.id);
+  const going = await activeRun(db, workflow.id);
   if (!going) return undefined;
   await runtime.queue.cancel(going.id, "stopped by you");
   return going.id;
@@ -166,23 +155,18 @@ export async function cancelActiveRun(runtime: WorkflowRuntime, db: Db, workflow
  * A run that is going, or paused on a question, is left alone.
  * Answers the ordinal of the run it ended.
  */
-export async function supersedeStoppedRun(
-  runtime: WorkflowRuntime,
-  db: Db,
-  workflow: Workflow,
-  now: Date = new Date(),
-): Promise<number | undefined> {
-  const going = activeRun(db, workflow.id);
-  if (!going || new DrizzleQueueStore(db).get(going.id)?.state !== "stopped") return undefined;
-  writeRunLog(db, going.id, "warn", "The next scheduled run started while this one was stopped, so this one was ended. What it had not finished is the next run's to do.", now);
+export async function supersedeStoppedRun(runtime: WorkflowRuntime, db: Db, workflow: Workflow, now: Date = new Date()): Promise<number | undefined> {
+  const going = await activeRun(db, workflow.id);
+  if (!going || (await new DrizzleQueueStore(db).get(going.id))?.state !== "stopped") return undefined;
+  await writeRunLog(db, going.id, "warn", "The next scheduled run started while this one was stopped, so this one was ended. What it had not finished is the next run's to do.", now);
   await runtime.queue.cancel(going.id, "ended to let the next scheduled run start");
   return going.ordinal;
 }
 
 /** Continue the stopped run of this workflow. */
 export async function continueStoppedRun(runtime: WorkflowRuntime, db: Db, workflow: Workflow): Promise<string> {
-  const going = activeRun(db, workflow.id);
-  const parent = going ? new DrizzleQueueStore(db).get(going.id) : undefined;
+  const going = await activeRun(db, workflow.id);
+  const parent = going ? await new DrizzleQueueStore(db).get(going.id) : undefined;
   if (!going || parent?.state !== "stopped") {
     throw new SkillRunRefused(workflow.slug, "it has no stopped run to continue");
   }
@@ -191,11 +175,17 @@ export async function continueStoppedRun(runtime: WorkflowRuntime, db: Db, workf
 }
 
 /** A pressed permission button, if that is what this action is. */
-export function readRunPermission(db: Db, actionId: string): (RunPermissionEffect & { open: boolean; label: string }) | undefined {
-  const [action] = db.select().from(s.actions).where(eq(s.actions.id, actionId)).limit(1).all();
+export async function readRunPermission(db: Db, actionId: string): Promise<(RunPermissionEffect & { open: boolean; label: string }) | undefined> {
+  const [action] = await db.select().from(s.actions).where(eq(s.actions.id, actionId)).limit(1);
   if (!action || !isRunPermissionEffect(action.effect) || !action.decisionId) return undefined;
-  const [decision] = db.select({ state: s.decisions.state }).from(s.decisions).where(eq(s.decisions.id, action.decisionId)).limit(1).all();
-  return { ...action.effect, open: decision?.state === "open", label: action.label };
+  const [decision] = await db.select({
+    state: s.decisions.state
+  }).from(s.decisions).where(eq(s.decisions.id, action.decisionId)).limit(1);
+  return {
+    ...action.effect,
+    open: decision?.state === "open",
+    label: action.label
+  };
 }
 
 /**
@@ -206,55 +196,56 @@ export function readRunPermission(db: Db, actionId: string): (RunPermissionEffec
  * the worker then releases (see \`releaseAnsweredPauses\`); the reverse would
  * let writes through under a question that still reads as open.
  */
-export async function answerRunPermission(
-  runtime: WorkflowRuntime,
-  db: Db,
-  actionId: string,
-  now: Date = new Date(),
-): Promise<{ outcome: string; released: number }> {
-  const pressed = readRunPermission(db, actionId);
+export async function answerRunPermission(runtime: WorkflowRuntime, db: Db, actionId: string, now: Date = new Date()): Promise<{
+  outcome: string;
+  released: number;
+}> {
+  const pressed = await readRunPermission(db, actionId);
   if (!pressed) throw new Error(`Action ${actionId} is not a workflow permission answer`);
-  const { runId, capability, choice } = pressed;
+  const {
+    runId,
+    capability,
+    choice
+  } = pressed;
   const allow = choice !== "deny";
-
   if (choice === "allow_always") {
-    const [row] = db
-      .select({ slug: s.workflows.slug })
-      .from(s.workflowRuns)
-      .innerJoin(s.workflows, eq(s.workflows.id, s.workflowRuns.workflowId))
-      .where(eq(s.workflowRuns.id, runId))
-      .limit(1)
-      .all();
-    if (row) grantWorkflowPermission(db, row.slug, { capability, mode: "allow", by: "user" });
+    const [row] = await db.select({
+      slug: s.workflows.slug
+    }).from(s.workflowRuns).innerJoin(s.workflows, eq(s.workflows.id, s.workflowRuns.workflowId)).where(eq(s.workflowRuns.id, runId)).limit(1);
+    if (row) await grantWorkflowPermission(db, row.slug, {
+      capability,
+      mode: "allow",
+      by: "user"
+    });
   }
   // On the run as well, whichever was chosen: later subagents of it get the
   // same answer without asking, and it is what a release tried again reads.
-  setRunGrant(db, runId, capability, allow ? "allow" : "deny");
-
-  const waiting = new DrizzleQueueStore(db)
-    .list({ rootId: runId, states: ["paused"] })
-    .filter((run: HeadlessRun) => run.pause?.capability === capability).length;
-  const outcome = allow
-    ? `You said "${pressed.label}". ${waiting} waiting ${waiting === 1 ? "subagent carries" : "subagents carry"} on from where ${waiting === 1 ? "it" : "they"} stopped.`
-    : `You said "${pressed.label}". ${waiting} waiting ${waiting === 1 ? "subagent" : "subagents"} failed as not approved, and nothing was written.`;
-  settlePermissionQuestion(db, { runId, capability, actionId, state: "resolved", outcome }, now);
-  writeRunLog(db, runId, allow ? "ok" : "warn", `${capability}: ${outcome}`, now);
-
+  await setRunGrant(db, runId, capability, allow ? "allow" : "deny");
+  const waiting = (await new DrizzleQueueStore(db).list({
+    rootId: runId,
+    states: ["paused"]
+  })).filter((run: HeadlessRun) => run.pause?.capability === capability).length;
+  const outcome = allow ? `You said "${pressed.label}". ${waiting} waiting ${waiting === 1 ? "subagent carries" : "subagents carry"} on from where ${waiting === 1 ? "it" : "they"} stopped.` : `You said "${pressed.label}". ${waiting} waiting ${waiting === 1 ? "subagent" : "subagents"} failed as not approved, and nothing was written.`;
+  await settlePermissionQuestion(db, {
+    runId,
+    capability,
+    actionId,
+    state: "resolved",
+    outcome
+  }, now);
+  await writeRunLog(db, runId, allow ? "ok" : "warn", `${capability}: ${outcome}`, now);
   try {
     const released = await runtime.queue.answer(runId, capability, allow);
-    return { outcome, released };
+    return {
+      outcome,
+      released
+    };
   } catch (error) {
     // The question already reads as answered, and the runs it was about are
     // still paused. Say so on the run, where a person looking for why nothing
     // moved will find it; the hour's clock fails whatever is left.
     const reason = error instanceof Error ? error.message : String(error);
-    writeRunLog(
-      db,
-      runId,
-      "error",
-      `${capability}: the answer was recorded but the waiting subagents could not be released (${reason}). The worker releases them at its next check.`,
-      now,
-    );
+    await writeRunLog(db, runId, "error", `${capability}: the answer was recorded but the waiting subagents could not be released (${reason}). The worker releases them at its next check.`, now);
     throw error;
   }
 }
@@ -270,19 +261,21 @@ export async function answerRunPermission(
  * not read here: a run only pauses when that rule gave no answer.
  */
 export async function releaseAnsweredPauses(runtime: WorkflowRuntime, db: Db, now: Date = new Date()): Promise<number> {
-  const paused = new DrizzleQueueStore(db).list({ states: ["paused"] });
+  const paused = await new DrizzleQueueStore(db).list({
+    states: ["paused"]
+  });
   const settled = new Map<string, boolean>();
   for (const run of paused) {
     const capability = run.pause?.capability;
     if (!capability) continue;
-    const answer = runGrants(db, run.rootId)[capability];
+    const answer = (await runGrants(db, run.rootId))[capability];
     if (answer) settled.set(`${run.rootId}\u0000${capability}`, answer === "allow");
   }
   let released = 0;
   for (const [key, allow] of settled) {
     const [rootId, capability] = key.split("\u0000") as [string, string];
     const count = await runtime.queue.answer(rootId, capability, allow);
-    if (count) writeRunLog(db, rootId, "info", `${capability}: ${count} waiting ${count === 1 ? "subagent was" : "subagents were"} released on the answer already given.`, now);
+    if (count) await writeRunLog(db, rootId, "info", `${capability}: ${count} waiting ${count === 1 ? "subagent was" : "subagents were"} released on the answer already given.`, now);
     released += count;
   }
   return released;

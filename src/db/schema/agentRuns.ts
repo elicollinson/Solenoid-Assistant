@@ -15,7 +15,7 @@ import type {
   SkillParamValue,
 } from "@elicollinson/solenoid-engine";
 import { sql } from "drizzle-orm";
-import { check, index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { check, index, integer, primaryKey, pgTable, text } from "drizzle-orm/pg-core";
 import { bool, inList, json, ts, tsReq } from "./_shared";
 import { workflowRuns, workflows } from "./workflows";
 
@@ -26,7 +26,7 @@ export const AGENT_RUN_STATE = [
 ] as const;
 export const AGENT_RUN_ROLE = ["parent", "child"] as const;
 
-export const agentRuns = sqliteTable("agent_runs", {
+export const agentRuns = pgTable("agent_runs", {
   id: text().primaryKey(),
   role: text({ enum: AGENT_RUN_ROLE }).notNull(),
   /** The parent run, which is the workflow run. A parent's own id. */
@@ -85,7 +85,7 @@ export const AGENT_KEY_OUTCOME = ["done", "failed", "dead"] as const;
  * What is kept about a finished key once its run has expired: enough for
  * `dedupe: "workflow"` to skip it and for a dead item to stay skipped.
  */
-export const agentRunKeys = sqliteTable("agent_run_keys", {
+export const agentRunKeys = pgTable("agent_run_keys", {
   workflowId: text().notNull().references(() => workflows.id, { onDelete: "cascade" }),
   skill: text().notNull(),
   key: text().notNull(),
@@ -100,7 +100,7 @@ export const agentRunKeys = sqliteTable("agent_run_keys", {
 ]);
 
 /** A list of references: what a fetch tool answers with, and what a parent queues over. */
-export const referenceLists = sqliteTable("reference_lists", {
+export const referenceLists = pgTable("reference_lists", {
   id: text().primaryKey(),
   /** The run that made it. Null for one made outside a run. */
   rootId: text().references(() => workflowRuns.id, { onDelete: "cascade" }),
@@ -111,7 +111,7 @@ export const referenceLists = sqliteTable("reference_lists", {
 }, (t) => [index("reference_lists_root").on(t.rootId)]);
 
 /** Content with no other home, such as text a parent wrote. The id is the hash of the text. */
-export const scratchContent = sqliteTable("scratch_content", {
+export const scratchContent = pgTable("scratch_content", {
   id: text().primaryKey(),
   rootId: text().references(() => workflowRuns.id, { onDelete: "cascade" }),
   text: text().notNull(),
@@ -120,7 +120,7 @@ export const scratchContent = sqliteTable("scratch_content", {
 }, (t) => [index("scratch_content_root").on(t.rootId)]);
 
 /** What a keyed write returned, so a repeat answers from here instead of writing again. */
-export const toolIdempotency = sqliteTable("tool_idempotency", {
+export const toolIdempotency = pgTable("tool_idempotency", {
   key: text().primaryKey(),
   rootId: text().notNull().references(() => workflowRuns.id, { onDelete: "cascade" }),
   tool: text().notNull(),
@@ -129,7 +129,7 @@ export const toolIdempotency = sqliteTable("tool_idempotency", {
 }, (t) => [index("tool_idempotency_root").on(t.rootId)]);
 
 /** The small state a workflow keeps between runs (a cursor), as last committed. */
-export const workflowState = sqliteTable("workflow_state", {
+export const workflowState = pgTable("workflow_state", {
   workflowId: text().primaryKey().references(() => workflows.id, { onDelete: "cascade" }),
   value: json<unknown>(),
   updatedAt: tsReq(),

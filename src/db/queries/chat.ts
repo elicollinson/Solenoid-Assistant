@@ -17,17 +17,9 @@ import * as s from "../schema";
 import { APPROVAL_META_LABEL, findInSessionTail, loadSessionLists, parseApprovalMeta } from "../chatCheckpoints";
 import { hydrateTurnsFromThread } from "../../chat/translator";
 import type { Surface } from "../../shared/surface";
-import type {
-  ChatApproval,
-  ChatChoice,
-  ChatConversationRow,
-  ChatListPayload,
-  ChatPayload,
-  ChatTurnRow,
-} from "../../shared/chat";
+import type { ChatApproval, ChatChoice, ChatConversationRow, ChatListPayload, ChatPayload, ChatTurnRow } from "../../shared/chat";
 import { clock, dayKey, dayName, stampLong } from "./_format";
 import { surfaceNote } from "./_surface";
-
 export type * from "../../shared/chat";
 
 /**
@@ -49,16 +41,9 @@ export type * from "../../shared/chat";
  * time a run finished.
  */
 export function yoursOnly(db: Db) {
-  return and(
-    eq(s.conversations.channel, "agent_chat"),
-    notInArray(
-      s.conversations.id,
-      db
-        .select({ id: s.workflowRuns.transcriptConversationId })
-        .from(s.workflowRuns)
-        .where(isNotNull(s.workflowRuns.transcriptConversationId)),
-    ),
-  );
+  return and(eq(s.conversations.channel, "agent_chat"), notInArray(s.conversations.id, db.select({
+    id: s.workflowRuns.transcriptConversationId
+  }).from(s.workflowRuns).where(isNotNull(s.workflowRuns.transcriptConversationId))));
 }
 
 /**
@@ -69,11 +54,10 @@ export function yoursOnly(db: Db) {
  * saying it back — and it says it in the second person because the whole page
  * is the agent talking to you.
  */
-function settledLine(
-  state: ChatApproval["state"],
-  written: readonly string[],
-  chosen: { label: string; approves: boolean } | undefined,
-): string | null {
+function settledLine(state: ChatApproval["state"], written: readonly string[], chosen: {
+  label: string;
+  approves: boolean;
+} | undefined): string | null {
   if (state === "open") return null;
   // What the agent actually wrote at the time, in one or two sentences — see
   // `noteApprovalOutcome` in ../mutations/chat.ts on why there can be two.
@@ -91,15 +75,21 @@ function settledLine(
  * transcript, else from the thread. Read from the end of the checkpoint log,
  * which holds changes rather than copies (see ../chatCheckpoints.ts).
  */
-function tailFromCheckpoint(db: Db, sessionId: string): { body: string; by: string | null } | undefined {
-  const said = (m: ChatMessage | Message) =>
-    (m.role === "assistant" || m.role === "user") && typeof m.content === "string" && m.content.trim()
-      ? { body: m.content, by: m.role === "user" ? "user" : "agent" }
-      : undefined;
-  return (
-    findInSessionTail<ChatMessage, { body: string; by: string }>(db, sessionId, "transcript", said) ??
-    findInSessionTail<Message, { body: string; by: string }>(db, sessionId, "thread", said)
-  );
+async function tailFromCheckpoint(db: Db, sessionId: string): Promise<{
+  body: string;
+  by: string | null;
+} | undefined> {
+  const said = (m: ChatMessage | Message) => (m.role === "assistant" || m.role === "user") && typeof m.content === "string" && m.content.trim() ? {
+    body: m.content,
+    by: m.role === "user" ? "user" : "agent"
+  } : undefined;
+  return (await findInSessionTail<ChatMessage, {
+    body: string;
+    by: string;
+  }>(db, sessionId, "transcript", said)) ?? (await findInSessionTail<Message, {
+    body: string;
+    by: string;
+  }>(db, sessionId, "thread", said));
 }
 
 /**
@@ -111,89 +101,67 @@ function tailFromCheckpoint(db: Db, sessionId: string): { body: string; by: stri
  * the lede is the last thing the agent said in it, first sentence only,
  * because a list row is one line and the turn it comes from is four.
  */
-export function loadConversations(
-  db: Db,
-  now = new Date(),
-  surface: Surface = "desktop",
-): ChatListPayload {
-  const rows = db
-    .select({
-      id: s.conversations.id,
-      title: s.conversations.title,
-      model: s.conversations.model,
-      voiceInvoked: s.conversations.voiceInvoked,
-      lastMessageAt: s.conversations.lastMessageAt,
-      startedAt: s.conversations.startedAt,
-    })
-    .from(s.conversations)
-    .where(yoursOnly(db))
-    .orderBy(desc(s.conversations.lastMessageAt))
-    .all();
-
+export async function loadConversations(db: Db, now = new Date(), surface: Surface = "desktop"): Promise<ChatListPayload> {
+  const rows = await db.select({
+    id: s.conversations.id,
+    title: s.conversations.title,
+    model: s.conversations.model,
+    voiceInvoked: s.conversations.voiceInvoked,
+    lastMessageAt: s.conversations.lastMessageAt,
+    startedAt: s.conversations.startedAt
+  }).from(s.conversations).where(yoursOnly(db)).orderBy(desc(s.conversations.lastMessageAt));
   if (!rows.length) {
     return {
       conversations: [],
-      lede: surfaceNote(db, "chat", "line", surface),
-      restraint: surfaceNote(db, "chat", "restraint", surface) || null,
-      waiting: 0,
+      lede: await surfaceNote(db, "chat", "line", surface),
+      restraint: await surfaceNote(db, "chat", "restraint", surface) || null,
+      waiting: 0
     };
   }
-
-  const ids = rows.map((row) => row.id);
+  const ids = rows.map(row => row.id);
 
   // Conversations with ANY open approval — blocking turn gates OR deferred
   // subagent approvals — need the user's attention.
-  const waiting = new Set(
-    db
-      .select({ subjectId: s.decisions.subjectId })
-      .from(s.decisions)
-      .where(and(inArray(s.decisions.subjectId, ids), eq(s.decisions.state, "open")))
-      .all()
-      .map((row) => row.subjectId)
-      .filter((id): id is string => Boolean(id)),
-  );
+  const waiting = new Set((await db.select({
+    subjectId: s.decisions.subjectId
+  }).from(s.decisions).where(and(inArray(s.decisions.subjectId, ids), eq(s.decisions.state, "open")))).map(row => row.subjectId).filter((id): id is string => Boolean(id)));
 
   // The top-level `chat_sessions` behind these conversations. What was last
   // said in each is read from its checkpoint log below, a session at a time.
-  const checkpointRows = db
-    .select({
-      sessionId: s.chatSessions.id,
-      title: s.chatSessions.title,
-      status: s.chatSessions.status,
-      updatedAt: s.chatSessions.updatedAt,
-    })
-    .from(s.chatSessions)
-    .where(and(inArray(s.chatSessions.id, ids), isNull(s.chatSessions.parentId)))
-    .all();
-  const checkpointById = new Map(checkpointRows.map((row) => [row.sessionId, row]));
+  const checkpointRows = await db.select({
+    sessionId: s.chatSessions.id,
+    title: s.chatSessions.title,
+    status: s.chatSessions.status,
+    updatedAt: s.chatSessions.updatedAt
+  }).from(s.chatSessions).where(and(inArray(s.chatSessions.id, ids), isNull(s.chatSessions.parentId)));
+  const checkpointById = new Map(checkpointRows.map(row => [row.sessionId, row]));
 
   // Fallback to legacy `messages` only for conversations without a checkpoint.
-  const legacyIds = ids.filter((id) => !checkpointById.has(id));
-  const last = new Map<string, { body: string; by: string | null }>();
+  const legacyIds = ids.filter(id => !checkpointById.has(id));
+  const last = new Map<string, {
+    body: string;
+    by: string | null;
+  }>();
   if (legacyIds.length) {
-    for (const row of db
-      .select({
-        conversationId: s.messages.conversationId,
-        body: s.messages.body,
-        sentBy: s.messages.sentBy,
-        seq: s.messages.seq,
-      })
-      .from(s.messages)
-      .where(inArray(s.messages.conversationId, legacyIds))
-      .orderBy(asc(s.messages.seq))
-      .all()) {
-      last.set(row.conversationId, { body: row.body, by: row.sentBy });
+    for (const row of await db.select({
+      conversationId: s.messages.conversationId,
+      body: s.messages.body,
+      sentBy: s.messages.sentBy,
+      seq: s.messages.seq
+    }).from(s.messages).where(inArray(s.messages.conversationId, legacyIds)).orderBy(asc(s.messages.seq))) {
+      last.set(row.conversationId, {
+        body: row.body,
+        by: row.sentBy
+      });
     }
   }
-
-  const conversations: ChatConversationRow[] = rows.map((row): ChatConversationRow => {
+  const conversations: ChatConversationRow[] = [];
+  for (const row of rows) {
     const cp = checkpointById.get(row.id);
-    const tail = cp ? tailFromCheckpoint(db, row.id) : last.get(row.id);
+    const tail = cp ? await tailFromCheckpoint(db, row.id) : last.get(row.id);
     const cpTitle = cp?.title && cp.title !== "Untitled session" ? cp.title : null;
-    const stampAt =
-      row.lastMessageAt ?? (cp?.updatedAt ? new Date(cp.updatedAt) : null) ?? row.startedAt ?? now;
+    const stampAt = row.lastMessageAt ?? (cp?.updatedAt ? new Date(cp.updatedAt) : null) ?? row.startedAt ?? now;
     const isWaiting = waiting.has(row.id) || cp?.status === "waiting_approval";
-
     let state: ChatConversationRow["state"];
     if (isWaiting) {
       state = "attention";
@@ -206,23 +174,21 @@ export function loadConversations(
     } else {
       state = "idle";
     }
-
-    return {
+    conversations.push({
       id: row.id,
       title: row.title ?? cpTitle,
       lede: ledeFor(tail),
       when: listStamp(stampAt, now),
       state,
       model: row.model ?? null,
-      voiceInvoked: Boolean(row.voiceInvoked),
-    };
-  });
-
+      voiceInvoked: Boolean(row.voiceInvoked)
+    });
+  }
   return {
     conversations,
-    lede: surfaceNote(db, "chat", "line", surface),
-    restraint: surfaceNote(db, "chat", "restraint", surface) || null,
-    waiting: conversations.filter((c) => c.state === "attention").length,
+    lede: await surfaceNote(db, "chat", "line", surface),
+    restraint: await surfaceNote(db, "chat", "restraint", surface) || null,
+    waiting: conversations.filter(c => c.state === "attention").length
   };
 }
 
@@ -233,31 +199,34 @@ export function loadConversations(
  * quotation in that case, because "Anything I need to look at?" sitting in a
  * list without quotes reads as the agent asking you.
  */
-function ledeFor(tail: { body: string; by: string | null } | undefined): string {
+function ledeFor(tail: {
+  body: string;
+  by: string | null;
+} | undefined): string {
   if (!tail) return "Nothing said yet.";
   const first = tail.body.trim().split(/(?<=[.!?])\s/)[0]?.trim() ?? tail.body.trim();
   const line = first.length > 110 ? `${first.slice(0, 109)}…` : first;
   return tail.by === "user" ? `You: ${line}` : line;
 }
-
 function extractPendingInterrupts(pending: unknown): PendingInterrupt[] {
   if (!pending || typeof pending !== "object") return [];
-  const list = (pending as { interrupts?: unknown }).interrupts;
+  const list = (pending as {
+    interrupts?: unknown;
+  }).interrupts;
   if (!Array.isArray(list)) return [];
-  return list.filter(
-    (item): item is PendingInterrupt =>
-      Boolean(item) && typeof item === "object" && typeof (item as { toolCallId?: unknown }).toolCallId === "string",
-  );
+  return list.filter((item): item is PendingInterrupt => Boolean(item) && typeof item === "object" && typeof (item as {
+    toolCallId?: unknown;
+  }).toolCallId === "string");
 }
 
 /** Everything one conversation draws. */
-export function loadChat(
+export async function loadChat(
   db: Db,
   conversationId: string,
   now = new Date(),
   surface: Surface = "desktop",
-): ChatPayload {
-  const conversation = db
+): Promise<ChatPayload> {
+  const conversation = (await db
     .select({
       title: s.conversations.title,
       model: s.conversations.model,
@@ -265,39 +234,27 @@ export function loadChat(
     })
     .from(s.conversations)
     .where(eq(s.conversations.id, conversationId))
-    .get();
+    .limit(1))[0];
 
   // `pending` is the newest row's own; the thread is folded from every row.
-  const newest = db
-    .select({ pending: s.chatCheckpoints.pending })
-    .from(s.chatCheckpoints)
-    .where(eq(s.chatCheckpoints.sessionId, conversationId))
-    .orderBy(desc(s.chatCheckpoints.seq))
-    .limit(1)
-    .get();
-  const latestCheckpoint = newest
-    ? { pending: newest.pending, thread: loadSessionLists(db, conversationId).thread }
-    : undefined;
-
+  const newest = (await db.select({
+    pending: s.chatCheckpoints.pending
+  }).from(s.chatCheckpoints).where(eq(s.chatCheckpoints.sessionId, conversationId)).orderBy(desc(s.chatCheckpoints.seq)).limit(1))[0];
+  const latestCheckpoint = newest ? {
+    pending: newest.pending,
+    thread: (await loadSessionLists(db, conversationId)).thread
+  } : undefined;
   if (latestCheckpoint) {
-    const sessionRow = db
-      .select({ title: s.chatSessions.title })
-      .from(s.chatSessions)
-      .where(eq(s.chatSessions.id, conversationId))
-      .get();
-
-    const conversationDecisions = db
-      .select({ id: s.decisions.id })
-      .from(s.decisions)
-      .where(eq(s.decisions.subjectId, conversationId))
-      .orderBy(asc(s.decisions.openedAt))
-      .all();
-
+    const sessionRow = (await db.select({
+      title: s.chatSessions.title
+    }).from(s.chatSessions).where(eq(s.chatSessions.id, conversationId)).limit(1))[0];
+    const conversationDecisions = await db.select({
+      id: s.decisions.id
+    }).from(s.decisions).where(eq(s.decisions.subjectId, conversationId)).orderBy(asc(s.decisions.openedAt));
     const pendingInterrupts = extractPendingInterrupts(latestCheckpoint.pending);
     const interruptToolCallByApprovalId = new Map<string, string>();
     const allDecisionIds: string[] = [];
     const seenIds = new Set<string>();
-
     for (const row of conversationDecisions) {
       seenIds.add(row.id);
       allDecisionIds.push(row.id);
@@ -311,11 +268,9 @@ export function loadChat(
         }
       }
     }
-
-    const loadedApprovals = loadApprovalsWithMeta(db, allDecisionIds);
+    const loadedApprovals = await loadApprovalsWithMeta(db, allDecisionIds);
     const approvalsByToolCallId = new Map<string, ChatApproval>();
     const deferredApprovals: ChatApproval[] = [];
-
     for (const id of allDecisionIds) {
       const entry = loadedApprovals.get(id);
       if (!entry) continue;
@@ -335,57 +290,40 @@ export function loadChat(
         approvalsByToolCallId.set(interrupt.toolCallId, entry.approval);
       }
     }
-
     const turns = hydrateTurnsFromThread(latestCheckpoint.thread, {
       now,
       approvalsByToolCallId,
       deferredApprovals,
+
     });
-
-    const waiting = [...loadedApprovals.values()].filter(
-      (entry) => entry.approval.state === "open",
-    ).length;
-
-    const sessionTitle =
-      sessionRow?.title && sessionRow.title !== "Untitled session" ? sessionRow.title : null;
-
+    const waiting = [...loadedApprovals.values()].filter(entry => entry.approval.state === "open").length;
+    const sessionTitle = sessionRow?.title && sessionRow.title !== "Untitled session" ? sessionRow.title : null;
     return {
       conversationId,
       title: conversation?.title ?? sessionTitle,
       model: conversation?.model ?? null,
-      voiceInvoked:
-        Boolean(conversation?.voiceInvoked) || turns.some((turn) => turn.source === "voice"),
-      lede: surfaceNote(db, "chat", "line", surface),
-      restraint: surfaceNote(db, "chat", "restraint", surface) || null,
+      voiceInvoked: Boolean(conversation?.voiceInvoked) || turns.some(turn => turn.source === "voice"),
+      lede: await surfaceNote(db, "chat", "line", surface),
+      restraint: await surfaceNote(db, "chat", "restraint", surface) || null,
       turns,
-      waiting,
+      waiting
     };
   }
 
   // Legacy path for conversations without checkpoints (direct `messages` + `agent_turns`).
-  const rows = db
-    .select({
-      id: s.messages.id,
-      body: s.messages.body,
-      sentAt: s.messages.sentAt,
-      sentBy: s.messages.sentBy,
-      direction: s.messages.direction,
-      note: s.agentTurns.note,
-      toolSummary: s.agentTurns.toolSummary,
-      decisionId: s.agentTurns.decisionId,
-    })
-    .from(s.messages)
-    .leftJoin(s.agentTurns, eq(s.agentTurns.messageId, s.messages.id))
-    .where(eq(s.messages.conversationId, conversationId))
-    .orderBy(asc(s.messages.seq))
-    .all();
-
-  const turnDecisionIds = rows
-    .map((row) => row.decisionId)
-    .filter((id): id is string => Boolean(id));
-  const approvals = loadApprovals(db, turnDecisionIds);
-
-  const turns: ChatTurnRow[] = rows.map((row) => ({
+  const rows = await db.select({
+    id: s.messages.id,
+    body: s.messages.body,
+    sentAt: s.messages.sentAt,
+    sentBy: s.messages.sentBy,
+    direction: s.messages.direction,
+    note: s.agentTurns.note,
+    toolSummary: s.agentTurns.toolSummary,
+    decisionId: s.agentTurns.decisionId
+  }).from(s.messages).leftJoin(s.agentTurns, eq(s.agentTurns.messageId, s.messages.id)).where(eq(s.messages.conversationId, conversationId)).orderBy(asc(s.messages.seq));
+  const turnDecisionIds = rows.map(row => row.decisionId).filter((id): id is string => Boolean(id));
+  const approvals = await loadApprovals(db, turnDecisionIds);
+  const turns: ChatTurnRow[] = rows.map(row => ({
     id: row.id,
     // `direction` is the fallback rather than the source: `sentBy` is the
     // column that means "who wrote this", and inbound/outbound is about which
@@ -398,26 +336,21 @@ export function loadChat(
     // Only the summary is stored. The calls behind it are `run_steps`, which a
     // chat turn does not create yet — see ../schema/chat.ts on `runId`.
     calls: [],
-    approval: row.decisionId ? approvals.get(row.decisionId) ?? null : null,
+    approval: row.decisionId ? approvals.get(row.decisionId) ?? null : null
   }));
-
   const turnDecisionSet = new Set(turnDecisionIds);
-  const extraOpenDecisions = db
-    .select({ id: s.decisions.id })
-    .from(s.decisions)
-    .where(and(eq(s.decisions.subjectId, conversationId), eq(s.decisions.state, "open")))
-    .all()
-    .filter((row) => !turnDecisionSet.has(row.id));
-
+  const extraOpenDecisions = (await db.select({
+    id: s.decisions.id
+  }).from(s.decisions).where(and(eq(s.decisions.subjectId, conversationId), eq(s.decisions.state, "open")))).filter(row => !turnDecisionSet.has(row.id));
   return {
     conversationId,
     title: conversation?.title ?? null,
     model: conversation?.model ?? null,
     voiceInvoked: Boolean(conversation?.voiceInvoked),
-    lede: surfaceNote(db, "chat", "line", surface),
-    restraint: surfaceNote(db, "chat", "restraint", surface) || null,
+    lede: await surfaceNote(db, "chat", "line", surface),
+    restraint: await surfaceNote(db, "chat", "restraint", surface) || null,
     turns,
-    waiting: turns.filter((turn) => turn.approval?.state === "open").length + extraOpenDecisions.length,
+    waiting: turns.filter(turn => turn.approval?.state === "open").length + extraOpenDecisions.length
   };
 }
 
@@ -445,7 +378,6 @@ function turnStamp(at: Date, now: Date): string {
 function listStamp(at: Date, now: Date): string {
   return sameDay(at, now) ? clock(at) : dayName(at, now);
 }
-
 interface LoadedApprovalEntry {
   approval: ChatApproval;
   blocking: boolean;
@@ -453,140 +385,90 @@ interface LoadedApprovalEntry {
 }
 
 /** Every approval named by a conversation/transcript, in one pass with metadata. */
-function loadApprovalsWithMeta(
-  db: Db,
-  ids: readonly string[],
-): Map<string, LoadedApprovalEntry> {
+async function loadApprovalsWithMeta(db: Db, ids: readonly string[]): Promise<Map<string, LoadedApprovalEntry>> {
   const found = new Map<string, LoadedApprovalEntry>();
   if (!ids.length) return found;
-
-  const decisions = db
-    .select({
-      id: s.decisions.id,
-      title: s.decisions.title,
-      body: s.decisions.body,
-      state: s.decisions.state,
-      blocking: s.decisions.blocking,
-      chosenActionId: s.decisions.chosenActionId,
-    })
-    .from(s.decisions)
-    .where(inArray(s.decisions.id, [...ids]))
-    .all();
-
-  const buttons = db
-    .select({
-      id: s.actions.id,
-      decisionId: s.actions.decisionId,
-      label: s.actions.label,
-      stance: s.actions.stance,
-      effectKind: s.actions.effectKind,
-      effect: s.actions.effect,
-    })
-    .from(s.actions)
-    .where(inArray(s.actions.decisionId, [...ids]))
-    .orderBy(asc(s.actions.ordinal))
-    .all();
-
-  const facts = db
-    .select({
-      subjectId: s.attributes.subjectId,
-      label: s.attributes.label,
-      value: s.attributes.value,
-    })
-    .from(s.attributes)
-    .where(and(inArray(s.attributes.subjectId, [...ids]), eq(s.attributes.groupSlot, "effect")))
-    .orderBy(asc(s.attributes.ordinal))
-    .all();
-
-  const metaAttrs = db
-    .select({
-      subjectId: s.attributes.subjectId,
-      label: s.attributes.label,
-      value: s.attributes.value,
-    })
-    .from(s.attributes)
-    .where(
-      and(
-        inArray(s.attributes.subjectId, [...ids]),
-        eq(s.attributes.groupSlot, "meta"),
-        inArray(s.attributes.label, ["ref", APPROVAL_META_LABEL]),
-      ),
-    )
-    .all();
-
-  const prose = db
-    .select({
-      subjectId: s.narratives.subjectId,
-      slot: s.narratives.slot,
-      ordinal: s.narratives.ordinal,
-      text: s.narratives.text,
-    })
-    .from(s.narratives)
-    .where(and(
-      inArray(s.narratives.subjectId, [...ids]),
-      inArray(s.narratives.slot, ["restraint", "outcome"]),
-    ))
-    .orderBy(asc(s.narratives.ordinal))
-    .all();
-
+  const decisions = await db.select({
+    id: s.decisions.id,
+    title: s.decisions.title,
+    body: s.decisions.body,
+    state: s.decisions.state,
+    blocking: s.decisions.blocking,
+    chosenActionId: s.decisions.chosenActionId
+  }).from(s.decisions).where(inArray(s.decisions.id, [...ids]));
+  const buttons = await db.select({
+    id: s.actions.id,
+    decisionId: s.actions.decisionId,
+    label: s.actions.label,
+    stance: s.actions.stance,
+    effectKind: s.actions.effectKind,
+    effect: s.actions.effect
+  }).from(s.actions).where(inArray(s.actions.decisionId, [...ids])).orderBy(asc(s.actions.ordinal));
+  const facts = await db.select({
+    subjectId: s.attributes.subjectId,
+    label: s.attributes.label,
+    value: s.attributes.value
+  }).from(s.attributes).where(and(inArray(s.attributes.subjectId, [...ids]), eq(s.attributes.groupSlot, "effect"))).orderBy(asc(s.attributes.ordinal));
+  const metaAttrs = await db.select({
+    subjectId: s.attributes.subjectId,
+    label: s.attributes.label,
+    value: s.attributes.value
+  }).from(s.attributes).where(and(inArray(s.attributes.subjectId, [...ids]), eq(s.attributes.groupSlot, "meta"), inArray(s.attributes.label, ["ref", APPROVAL_META_LABEL])));
+  const prose = await db.select({
+    subjectId: s.narratives.subjectId,
+    slot: s.narratives.slot,
+    ordinal: s.narratives.ordinal,
+    text: s.narratives.text
+  }).from(s.narratives).where(and(inArray(s.narratives.subjectId, [...ids]), inArray(s.narratives.slot, ["restraint", "outcome"]))).orderBy(asc(s.narratives.ordinal));
   for (const decision of decisions) {
-    const mine = buttons.filter((button) => button.decisionId === decision.id);
-    const chosenRow = mine.find((button) => button.id === decision.chosenActionId);
-    const chosen = chosenRow
-      ? {
-          label: chosenRow.label,
-          approves:
-            (chosenRow.effect as { approves?: unknown }).approves === true ||
-            chosenRow.effectKind === "tool_call",
-        }
-      : undefined;
-    const mineProse = (slot: string) =>
-      prose.filter((line) => line.subjectId === decision.id && line.slot === slot).map((line) => line.text);
-
-    const ref =
-      metaAttrs.find((row) => row.subjectId === decision.id && row.label === "ref")?.value ?? "";
-    const meta = parseApprovalMeta(
-      metaAttrs.find((row) => row.subjectId === decision.id && row.label === APPROVAL_META_LABEL)
-        ?.value,
-    );
+    const mine = buttons.filter(button => button.decisionId === decision.id);
+    const chosenRow = mine.find(button => button.id === decision.chosenActionId);
+    const chosen = chosenRow ? {
+      label: chosenRow.label,
+      approves: (chosenRow.effect as {
+        approves?: unknown;
+      }).approves === true || chosenRow.effectKind === "tool_call"
+    } : undefined;
+    const mineProse = (slot: string) => prose.filter(line => line.subjectId === decision.id && line.slot === slot).map(line => line.text);
+    const ref = metaAttrs.find(row => row.subjectId === decision.id && row.label === "ref")?.value ?? "";
+    const meta = parseApprovalMeta(metaAttrs.find(row => row.subjectId === decision.id && row.label === APPROVAL_META_LABEL)?.value);
     const isDeferred = meta?.mode === "deferred" || !decision.blocking;
-    const subagentName =
-      typeof meta?.scope?.subagentName === "string" ? meta.scope.subagentName : null;
-    const toolCallId =
-      typeof meta?.scope?.toolCallId === "string" ? meta.scope.toolCallId : undefined;
-
+    const subagentName = typeof meta?.scope?.subagentName === "string" ? meta.scope.subagentName : null;
+    const toolCallId = typeof meta?.scope?.toolCallId === "string" ? meta.scope.toolCallId : undefined;
     const approval: ChatApproval = {
       decisionId: decision.id,
       ref,
       title: decision.title,
       why: decision.body ?? null,
       hold: mineProse("restraint").join(" ") || null,
-      facts: facts
-        .filter((fact) => fact.subjectId === decision.id)
-        .map((fact) => [fact.label, fact.value] as [string, string]),
+      facts: facts.filter(fact => fact.subjectId === decision.id).map(fact => [fact.label, fact.value] as [string, string]),
       choices: mine.map((button): ChatChoice => ({
         id: button.id,
         label: button.label,
-        stance: button.stance,
+        stance: button.stance
       })),
       state: decision.state,
       chosenId: decision.chosenActionId ?? null,
       settled: settledLine(decision.state, mineProse("outcome"), chosen),
-      ...(isDeferred ? { deferred: true, subagentName } : {}),
+      ...(isDeferred ? {
+        deferred: true,
+        subagentName
+      } : {})
     };
-
     found.set(decision.id, {
       approval,
       blocking: !isDeferred,
-      ...(toolCallId ? { toolCallId } : {}),
+      ...(toolCallId ? {
+        toolCallId
+      } : {})
     });
   }
   return found;
 }
 
 /** Every approval named by the transcript, in one pass rather than one per turn. */
-function loadApprovals(db: Db, ids: readonly string[]): Map<string, ChatApproval> {
-  const withMeta = loadApprovalsWithMeta(db, ids);
+async function loadApprovals(db: Db, ids: readonly string[]): Promise<Map<string, ChatApproval>> {
+  const withMeta = await loadApprovalsWithMeta(db, ids);
   const plain = new Map<string, ChatApproval>();
   for (const [id, entry] of withMeta) {
     plain.set(id, entry.approval);

@@ -12,22 +12,14 @@
 import { and, asc, desc, eq } from "drizzle-orm";
 import type { Db } from "../index";
 import * as s from "../schema";
-import type {
-  RecommendationDetailPayload,
-  RecommendationGroup,
-  RecommendationPair,
-  RecommendationRow,
-  RecommendationsPayload,
-} from "../../shared/recommendations";
+import type { RecommendationDetailPayload, RecommendationGroup, RecommendationPair, RecommendationRow } from "../../shared/recommendations";
 import type { HomeAction, HomeState } from "../../shared/home";
 import { capitalise, dayName, spell, stampLong } from "./_format";
 import { surfaceNote } from "./_surface";
 import { evidenceFor } from "./_evidence";
-
 export type * from "../../shared/recommendations";
-
 type Recommendation = typeof s.recommendations.$inferSelect;
-type Status = (typeof s.RECOMMENDATION_STATUS)[number];
+type Status = typeof s.RECOMMENDATION_STATUS[number];
 
 /** The order the list draws them in. */
 export const GROUPS: readonly RecommendationGroup[] = ["Waiting on you", "Standing", "Set aside"];
@@ -44,7 +36,7 @@ const SHELF: Record<Status, RecommendationGroup> = {
   adopted: "Standing",
   declined: "Set aside",
   withdrawn: "Set aside",
-  superseded: "Set aside",
+  superseded: "Set aside"
 };
 
 /** Something you turned down is quiet; something I took back is not. */
@@ -53,7 +45,7 @@ const MARK: Record<Status, HomeState> = {
   adopted: "done",
   declined: "idle",
   withdrawn: "failed",
-  superseded: "idle",
+  superseded: "idle"
 };
 
 /** The verb over the date in the aside's first pair, and in the basis. */
@@ -62,7 +54,7 @@ const VERB: Record<Status, string> = {
   adopted: "Adopted",
   declined: "Declined",
   withdrawn: "Dropped",
-  superseded: "Superseded",
+  superseded: "Superseded"
 };
 
 /**
@@ -70,10 +62,10 @@ const VERB: Record<Status, string> = {
  * answered, the honest word is your answer: a declined suggestion is not
  * "worth a look", whatever the agent thought of it at the time.
  */
-const CONFIDENCE: Record<(typeof s.CONFIDENCE)[number], string> = {
+const CONFIDENCE: Record<typeof s.CONFIDENCE[number], string> = {
   strong: "Strong",
   worth_a_look: "Worth a look",
-  weak: "Weak",
+  weak: "Weak"
 };
 
 /** …and once you have, the word for where it stands. Not the same word as the
@@ -82,9 +74,8 @@ const STANDING: Record<Exclude<Status, "proposed">, string> = {
   adopted: "In force",
   declined: "Declined",
   withdrawn: "Dropped",
-  superseded: "Superseded",
+  superseded: "Superseded"
 };
-
 function strengthOf(r: Recommendation): string {
   return r.status === "proposed" ? CONFIDENCE[r.confidence] : STANDING[r.status];
 }
@@ -123,9 +114,8 @@ function basisOf(r: Recommendation, now: Date): string {
  * ends up offering to settle something that is already settled.
  */
 function actionsFor(bySubject: Map<string, HomeAction[]>, r: Recommendation): HomeAction[] {
-  return r.status === "proposed" ? (bySubject.get(r.id) ?? []) : [];
+  return r.status === "proposed" ? bySubject.get(r.id) ?? [] : [];
 }
-
 function rowFor(r: Recommendation, blurb: string, actions: HomeAction[], now: Date): RecommendationRow {
   return {
     id: r.id,
@@ -136,7 +126,7 @@ function rowFor(r: Recommendation, blurb: string, actions: HomeAction[], now: Da
     basis: basisOf(r, now),
     when: whenOf(r, now),
     scope: r.scopeOkfUri,
-    actions,
+    actions
   };
 }
 
@@ -148,47 +138,45 @@ function rowFor(r: Recommendation, blurb: string, actions: HomeAction[], now: Da
  * draws is a single sentence that does both jobs, and writing it twice into two
  * slots would be two places for it to drift.
  */
-function blurbs(db: Db): Map<string, string> {
+async function blurbs(db: Db): Promise<Map<string, string>> {
   const bySubject = new Map<string, string>();
-  for (const n of db
-    .select()
-    .from(s.narratives)
-    .where(eq(s.narratives.slot, "account"))
-    .orderBy(desc(s.narratives.ordinal))
-    .all()) {
+  for (const n of await db.select().from(s.narratives).where(eq(s.narratives.slot, "account")).orderBy(desc(s.narratives.ordinal))) {
     bySubject.set(n.subjectId, n.text);
   }
-  for (const n of db.select().from(s.narratives).where(eq(s.narratives.slot, "blurb")).all()) {
+  for (const n of await db.select().from(s.narratives).where(eq(s.narratives.slot, "blurb"))) {
     bySubject.set(n.subjectId, n.text);
   }
   return bySubject;
 }
-
-function actionsBySubject(db: Db): Map<string, HomeAction[]> {
+async function actionsBySubject(db: Db): Promise<Map<string, HomeAction[]>> {
   const bySubject = new Map<string, HomeAction[]>();
-  for (const a of db.select().from(s.actions).orderBy(asc(s.actions.ordinal)).all()) {
+  for (const a of await db.select().from(s.actions).orderBy(asc(s.actions.ordinal))) {
     const list = bySubject.get(a.subjectId) ?? [];
-    list.push({ id: a.id, label: a.label, stance: a.stance, effectKind: a.effectKind, effect: a.effect });
+    list.push({
+      id: a.id,
+      label: a.label,
+      stance: a.stance,
+      effectKind: a.effectKind,
+      effect: a.effect
+    });
     bySubject.set(a.subjectId, list);
   }
   return bySubject;
 }
-
-export function loadRecommendations(db: Db, now: Date = new Date()): RecommendationsPayload {
-  const blurb = blurbs(db);
-  const actions = actionsBySubject(db);
-
-  const rows = db
-    .select()
-    .from(s.recommendations)
-    .all()
-    // Newest first inside a shelf: what I formed this morning is what you have
-    // not seen, and what you settled longest ago is what you least need again.
-    .map((r) => ({ row: rowFor(r, blurb.get(r.id) ?? "", actionsFor(actions, r), now), rank: rankOf(r) }))
-    .sort((a, b) => GROUPS.indexOf(a.row.group) - GROUPS.indexOf(b.row.group) || b.rank - a.rank)
-    .map((r) => r.row);
-
-  return { lede: [surfaceNote(db, "recommendations"), waitingClause(rows)].filter(Boolean).join(" "), rows };
+export async function loadRecommendations(db: Db, now: Date = new Date()): Promise<{ lede: string; rows: RecommendationRow[] }> {
+  const blurb = await blurbs(db);
+  const actions = await actionsBySubject(db);
+  const rows = (await db.select().from(s.recommendations)
+  // Newest first inside a shelf: what I formed this morning is what you have
+  // not seen, and what you settled longest ago is what you least need again.
+  ).map(r => ({
+    row: rowFor(r, blurb.get(r.id) ?? "", actionsFor(actions, r), now),
+    rank: rankOf(r)
+  })).sort((a, b) => GROUPS.indexOf(a.row.group) - GROUPS.indexOf(b.row.group) || b.rank - a.rank).map(r => r.row);
+  return {
+    lede: [await surfaceNote(db, "recommendations"), waitingClause(rows)].filter(Boolean).join(" "),
+    rows
+  };
 }
 
 /** When it last moved: when you answered it, or when I formed it if you have
@@ -199,56 +187,37 @@ function rankOf(r: Recommendation): number {
 
 /** The clause the design writes about how many are yours to answer. */
 function waitingClause(rows: readonly RecommendationRow[]): string {
-  const open = rows.filter((r) => r.group === "Waiting on you").length;
+  const open = rows.filter(r => r.group === "Waiting on you").length;
   if (open === 0) return "Nothing is waiting on you right now.";
   if (open === 1) return "One is waiting on you, and I haven't acted on it.";
   return `${capitalise(spell(open))} are waiting on you, and I haven't acted on any of them.`;
 }
-
-export function loadRecommendation(db: Db, id: string, now: Date = new Date()): RecommendationDetailPayload | null {
-  const [rec] = db.select().from(s.recommendations).where(eq(s.recommendations.id, id)).limit(1).all();
+export async function loadRecommendation(db: Db, id: string, now: Date = new Date()): Promise<RecommendationDetailPayload | null> {
+  const [rec] = await db.select().from(s.recommendations).where(eq(s.recommendations.id, id)).limit(1);
   if (!rec) return null;
-
-  const prose = db
-    .select({ text: s.narratives.text })
-    .from(s.narratives)
-    .where(and(eq(s.narratives.subjectId, rec.id), eq(s.narratives.slot, "account")))
-    .orderBy(asc(s.narratives.ordinal))
-    .all()
-    .map((n) => n.text);
-
-  const [restraint] = db
-    .select({ text: s.narratives.text })
-    .from(s.narratives)
-    .where(and(eq(s.narratives.subjectId, rec.id), eq(s.narratives.slot, "restraint")))
-    .limit(1)
-    .all();
-
-  const [blurb] = db
-    .select({ text: s.narratives.text })
-    .from(s.narratives)
-    .where(and(eq(s.narratives.subjectId, rec.id), eq(s.narratives.slot, "blurb")))
-    .limit(1)
-    .all();
-
+  const prose = (await db.select({
+    text: s.narratives.text
+  }).from(s.narratives).where(and(eq(s.narratives.subjectId, rec.id), eq(s.narratives.slot, "account"))).orderBy(asc(s.narratives.ordinal))).map(n => n.text);
+  const [restraint] = await db.select({
+    text: s.narratives.text
+  }).from(s.narratives).where(and(eq(s.narratives.subjectId, rec.id), eq(s.narratives.slot, "restraint"))).limit(1);
+  const [blurb] = await db.select({
+    text: s.narratives.text
+  }).from(s.narratives).where(and(eq(s.narratives.subjectId, rec.id), eq(s.narratives.slot, "blurb"))).limit(1);
   return {
-    ...rowFor(rec, blurb?.text ?? prose[0] ?? "", actionsFor(actionsBySubject(db), rec), now),
+    ...rowFor(rec, blurb?.text ?? prose[0] ?? "", actionsFor(await actionsBySubject(db), rec), now),
     prose,
     restraint: restraint?.text ?? null,
-    effect: pairs(db, rec.id, "effect"),
-    meta: metaFor(db, rec, now),
-    evidence: evidenceFor(db, rec.id, now),
+    effect: await pairs(db, rec.id, "effect"),
+    meta: await metaFor(db, rec, now),
+    evidence: await evidenceFor(db, rec.id, now)
   };
 }
-
-function pairs(db: Db, subjectId: string, group: (typeof s.ATTRIBUTE_GROUP)[number]): RecommendationPair[] {
-  return db
-    .select()
-    .from(s.attributes)
-    .where(and(eq(s.attributes.subjectId, subjectId), eq(s.attributes.groupSlot, group)))
-    .orderBy(asc(s.attributes.ordinal))
-    .all()
-    .map((a) => ({ label: a.label, value: a.value }));
+async function pairs(db: Db, subjectId: string, group: typeof s.ATTRIBUTE_GROUP[number]): Promise<RecommendationPair[]> {
+  return (await db.select().from(s.attributes).where(and(eq(s.attributes.subjectId, subjectId), eq(s.attributes.groupSlot, group))).orderBy(asc(s.attributes.ordinal))).map(a => ({
+    label: a.label,
+    value: a.value
+  }));
 }
 
 /**
@@ -260,12 +229,17 @@ function pairs(db: Db, subjectId: string, group: (typeof s.ATTRIBUTE_GROUP)[numb
  * agent's own unit — five drafts is not five runs — so it is read as written,
  * and it sits second because that is where the design puts it.
  */
-function metaFor(db: Db, r: Recommendation, now: Date): RecommendationPair[] {
-  const meta: RecommendationPair[] = [
-    { label: VERB[r.status], value: stampLong(r.decidedAt ?? r.formedAt, now) },
-    ...pairs(db, r.id, "meta"),
-    { label: "Confidence", value: strengthOf(r) },
-  ];
-  if (r.scopeLabel) meta.push({ label: "Scope", value: r.scopeLabel });
+async function metaFor(db: Db, r: Recommendation, now: Date): Promise<RecommendationPair[]> {
+  const meta: RecommendationPair[] = [{
+    label: VERB[r.status],
+    value: stampLong(r.decidedAt ?? r.formedAt, now)
+  }, ...await pairs(db, r.id, "meta"), {
+    label: "Confidence",
+    value: strengthOf(r)
+  }];
+  if (r.scopeLabel) meta.push({
+    label: "Scope",
+    value: r.scopeLabel
+  });
   return meta;
 }

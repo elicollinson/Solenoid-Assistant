@@ -12,14 +12,14 @@
 // regenerates the same ids and evidence links survive it. See the note on
 // okfFieldId about why `value` is part of the hash.
 import { sql } from "drizzle-orm";
-import { check, index, integer, sqliteTable, text, uniqueIndex, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
+import { bigserial, check, index, integer, pgTable, text, uniqueIndex, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { ACTOR, inList, json, ts, tsReq } from "./_shared";
 import { entityId } from "./entities";
 import { decisions } from "./decisions";
 
 export const OKF_STATE = ["attention", "running", "done", "idle"] as const;
 
-export const okfObjects = sqliteTable("okf_objects", {
+export const okfObjects = pgTable("okf_objects", {
   id: entityId(),
   /** "okf:contact/ferris" */
   uri: text().notNull(),
@@ -70,7 +70,7 @@ export const okfObjects = sqliteTable("okf_objects", {
  */
 export const FIELD_PROVENANCE = ["user", "agent_inferred", "agent_confirmed", "document", "tool"] as const;
 
-export const okfFields = sqliteTable("okf_fields", {
+export const okfFields = pgTable("okf_fields", {
   id: entityId(),
   objectId: text().notNull().references(() => okfObjects.id, { onDelete: "cascade" }),
   ordinal: integer().notNull(),
@@ -86,7 +86,7 @@ export const okfFields = sqliteTable("okf_fields", {
   /** Two billing addresses share this and neither is superseded — overwriting
    *  would have hidden the change from you. */
   conflictGroupId: text(),
-  supersededById: text().references((): AnySQLiteColumn => okfFields.id, { onDelete: "set null" }),
+  supersededById: text().references((): AnyPgColumn => okfFields.id, { onDelete: "set null" }),
   retiredAt: ts(),
   /** Where in the markdown it came from, so a write can patch in place. */
   section: text(),
@@ -100,7 +100,7 @@ export const okfFields = sqliteTable("okf_fields", {
 
 export const CONFLICT_RESOLUTION = ["kept_older", "kept_newer", "merged", "kept_both"] as const;
 
-export const okfConflicts = sqliteTable("okf_conflicts", {
+export const okfConflicts = pgTable("okf_conflicts", {
   id: text().primaryKey(),
   objectId: text().notNull().references(() => okfObjects.id, { onDelete: "cascade" }),
   /** Matches okfFields.conflictGroupId. */
@@ -121,8 +121,8 @@ export const ACCESS_MODE = ["read", "write", "create", "retire"] as const;
  * survive a full reindex that drops and rebuilds the projection tables. The uri
  * is the durable join key.
  */
-export const okfAccessLog = sqliteTable("okf_access_log", {
-  id: integer().primaryKey({ autoIncrement: true }),
+export const okfAccessLog = pgTable("okf_access_log", {
+  id: bigserial({ mode: "number" }).primaryKey(),
   objectId: text(),
   okfUri: text().notNull(),
   at: tsReq(),
@@ -137,7 +137,7 @@ export const okfAccessLog = sqliteTable("okf_access_log", {
 
 export const SYNC_STATUS = ["ok", "parse_error", "missing", "conflict"] as const;
 
-export const okfSyncState = sqliteTable("okf_sync_state", {
+export const okfSyncState = pgTable("okf_sync_state", {
   path: text().primaryKey(),
   contentSha256: text(),
   fileMtime: ts(),

@@ -35,18 +35,18 @@ const preference = (surface: Surface): readonly Written[] => [surface, "any"];
  * question. Pass the ids when you have them; the screens that genuinely want
  * all of them simply do not.
  */
-export function narrativeBySubject(
+export async function narrativeBySubject(
   db: Db,
   slot: Slot,
   surface: Surface = "desktop",
   subjectIds?: readonly string[],
-): Map<string, string> {
+): Promise<Map<string, string>> {
   const wanted = preference(surface);
   const found = new Map<string, string>();
   const rank = new Map<string, number>();
   if (subjectIds?.length === 0) return found;
 
-  for (const n of db
+  for (const n of await db
     .select({ subjectId: s.narratives.subjectId, surface: s.narratives.surface, text: s.narratives.text })
     .from(s.narratives)
     .where(and(
@@ -55,7 +55,7 @@ export function narrativeBySubject(
       inArray(s.narratives.surface, [...wanted]),
       ...(subjectIds ? [inArray(s.narratives.subjectId, [...subjectIds])] : []),
     ))
-    .all()) {
+    ) {
     const preferred = wanted.indexOf(n.surface);
     const standing = rank.get(n.subjectId);
     if (standing != null && standing <= preferred) continue;
@@ -66,9 +66,9 @@ export function narrativeBySubject(
 }
 
 /** The same, for one subject. Null when nobody has written this slot. */
-export function narrativeFor(db: Db, subjectId: string, slot: Slot, surface: Surface = "desktop"): string | null {
+export async function narrativeFor(db: Db, subjectId: string, slot: Slot, surface: Surface = "desktop"): Promise<string | null> {
   const wanted = preference(surface);
-  const rows = db
+  const rows = await db
     .select({ surface: s.narratives.surface, text: s.narratives.text })
     .from(s.narratives)
     .where(
@@ -80,7 +80,7 @@ export function narrativeFor(db: Db, subjectId: string, slot: Slot, surface: Sur
       ),
     )
     .orderBy(asc(s.narratives.ordinal))
-    .all();
+    ;
 
   for (const surfaceWanted of wanted) {
     const row = rows.find((r) => r.surface === surfaceWanted);
@@ -98,14 +98,14 @@ export function narrativeFor(db: Db, subjectId: string, slot: Slot, surface: Sur
  * the surface fallback, so an account written for the phone was visible to the
  * UI and invisible to the agent tools reading the same row.
  */
-export function narrativeLines(
+export async function narrativeLines(
   db: Db,
   subjectId: string,
   slot: Slot,
   surface: Surface = "desktop",
-): string[] {
+): Promise<string[]> {
   const wanted = preference(surface);
-  const rows = db
+  const rows = await db
     .select({ surface: s.narratives.surface, ordinal: s.narratives.ordinal, text: s.narratives.text })
     .from(s.narratives)
     .where(and(
@@ -114,7 +114,7 @@ export function narrativeLines(
       inArray(s.narratives.surface, [...wanted]),
     ))
     .orderBy(asc(s.narratives.ordinal))
-    .all();
+    ;
 
   // The whole slot in one surface or the other, never a mixture: half an
   // account written for the phone and half for the desktop is not a paragraph

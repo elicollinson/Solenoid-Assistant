@@ -341,7 +341,7 @@ export class OkfStore {
         "Creation",
         `Established [${input.title ?? titleFromId(id)}](/${id}.md).`,
       );
-      return { ...this.summarize(id, frontmatter), path, ...this.indexWritten([id]) };
+      return { ...this.summarize(id, frontmatter), path, ...(await this.indexWritten([id])) };
     }));
   }
 
@@ -382,7 +382,7 @@ export class OkfStore {
       await writeFileAtomic(conceptPath(this.bundle, id), serializeConcept({ frontmatter, body }));
       await regenerateIndexChain(this.bundle, parentDirId(id));
       await appendLogEntry(this.bundle, "Update", `Updated [${displayTitle(id, frontmatter)}](/${id}.md).`);
-      return { ...this.summarize(id, frontmatter), ...this.indexWritten([id]) };
+      return { ...this.summarize(id, frontmatter), ...(await this.indexWritten([id])) };
     }));
   }
 
@@ -442,7 +442,7 @@ export class OkfStore {
         "Move",
         `Moved [${displayTitle(toId, concept.frontmatter)}](/${toId}.md) from \`${fromId}\`.`,
       );
-      return { from: fromId, to: toId, rewrittenIn: rewrittenIn.sort(), ...this.indexWritten([toId, ...rewrittenIn]) };
+      return { from: fromId, to: toId, rewrittenIn: rewrittenIn.sort(), ...(await this.indexWritten([toId, ...rewrittenIn])) };
     }));
   }
 
@@ -494,7 +494,7 @@ export class OkfStore {
         supersededByExists?: boolean;
       };
       if (supersededByExists !== undefined) summary.supersededByExists = supersededByExists;
-      return { ...summary, ...this.indexWritten([conceptId]) };
+      return { ...summary, ...(await this.indexWritten([conceptId])) };
     }));
   }
 
@@ -507,9 +507,9 @@ export class OkfStore {
     if (!handler) return direct();
     return handler(this.bundle.root, this.actor, tool, root => staged(new OkfStore({ ...this.opts, root, index: undefined }, true)));
   }
-  private indexWritten(ids: string[]): { indexing?: Indexing } {
+  private async indexWritten(ids: string[]): Promise<{ indexing?: Indexing }> {
     if (!this.index) return {};
-    try { return { indexing: this.index.reconcile({ enroll: ids }) }; }
+    try { return { indexing: await this.index.reconcile({ enroll: ids }) }; }
     catch { return { indexing: { error: "Memory saved; search indexing unavailable. Worker reconciliation will retry." } }; }
   }
   private prepareIndexWrite() {

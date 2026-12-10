@@ -9,23 +9,13 @@
 // queue, which pauses the run on an `ask` and puts the question to a person
 // (./v2/runtime.ts). This file is the rule itself, which that reads too, and
 // the gate for the callers that reach a workflow's tools without a run.
-import {
-  DEFAULT_PERMISSION_MODE,
-  capabilityFor,
-  resolveScopedPermission,
-  withToolGate,
-  type ToolGate,
-  type ToolRequest,
-  type ToolVerdict,
-} from "@elicollinson/solenoid-security";
+import { DEFAULT_PERMISSION_MODE, capabilityFor, resolveScopedPermission, withToolGate, type ToolGate, type ToolRequest, type ToolVerdict } from "@elicollinson/solenoid-security";
 import { and, eq, isNull } from "drizzle-orm";
 import { log as baseLog, type LogAttributes } from "../core/logger";
 import type { Db } from "../db";
 import * as s from "../db/schema";
-
 const log = baseLog.child("permissions");
-
-export type PermissionMode = (typeof s.PERMISSION_MODE)[number];
+export type PermissionMode = typeof s.PERMISSION_MODE[number];
 
 /** What governs a capability nobody has written a rule for. */
 export const DEFAULT_MODE: PermissionMode = DEFAULT_PERMISSION_MODE;
@@ -37,76 +27,74 @@ export { capabilityFor };
  * The live rule for a capability: this workflow's, else the global one, else
  * the default (`ask`), resolved through `@elicollinson/solenoid-security`.
  */
-export function resolvePermission(
-  db: Db,
-  /** Undefined where the caller is not a synced workflow; global rules govern. */
-  workflowId: string | undefined,
-  capability: string,
-): { mode: PermissionMode; scope: "workflow" | "global" | "default" } {
-  const own = workflowId
-    ? live(db, eq(s.workflowPermissions.workflowId, workflowId), capability)
-    : undefined;
-  const global = live(db, isNull(s.workflowPermissions.workflowId), capability);
+export async function resolvePermission(db: Db, /** Undefined where the caller is not a synced workflow; global rules govern. */
+workflowId: string | undefined, capability: string): Promise<{
+  mode: PermissionMode;
+  scope: "workflow" | "global" | "default";
+}> {
+  const own = workflowId ? await live(db, eq(s.workflowPermissions.workflowId, workflowId), capability) : undefined;
+  const global = await live(db, isNull(s.workflowPermissions.workflowId), capability);
   const resolved = resolveScopedPermission({
     tool: capability,
-    ...(own ? { workflow: { [capability]: own } } : {}),
-    ...(global ? { global: { [capability]: global } } : {}),
+    ...(own ? {
+      workflow: {
+        [capability]: own
+      }
+    } : {}),
+    ...(global ? {
+      global: {
+        [capability]: global
+      }
+    } : {})
   });
   return {
     mode: resolved.mode,
-    scope:
-      resolved.scope === "workflow" || resolved.scope === "global"
-        ? resolved.scope
-        : "default",
+    scope: resolved.scope === "workflow" || resolved.scope === "global" ? resolved.scope : "default"
   };
 }
-
-function live(
-  db: Db,
-  scope: ReturnType<typeof eq> | ReturnType<typeof isNull>,
-  capability: string,
-): PermissionMode | undefined {
-  const [row] = db
-    .select({ mode: s.workflowPermissions.mode })
-    .from(s.workflowPermissions)
-    .where(
-      and(
-        scope,
-        eq(s.workflowPermissions.capability, capability),
-        isNull(s.workflowPermissions.retiredAt),
-      ),
-    )
-    .limit(1)
-    .all();
+async function live(db: Db, scope: ReturnType<typeof eq> | ReturnType<typeof isNull>, capability: string): Promise<PermissionMode | undefined> {
+  const [row] = await db.select({
+    mode: s.workflowPermissions.mode
+  }).from(s.workflowPermissions).where(and(scope, eq(s.workflowPermissions.capability, capability), isNull(s.workflowPermissions.retiredAt))).limit(1);
   return row?.mode;
 }
-
-function shared(
-  db: Db,
-  scope: { workflowId?: string; slug: string },
-  request: ToolRequest,
-): { capability: string; verdict: ToolVerdict | null; fields: LogAttributes } {
+async function shared(db: Db, scope: {
+  workflowId?: string;
+  slug: string;
+}, request: ToolRequest): Promise<{
+  capability: string;
+  verdict: ToolVerdict | null;
+  fields: LogAttributes;
+}> {
   if (request.kind === "read") {
     return {
       capability: capabilityFor(request.tool),
-      verdict: { allow: true },
-      fields: { workflow: scope.slug },
+      verdict: {
+        allow: true
+      },
+      fields: {
+        workflow: scope.slug
+      }
     };
   }
   const capability = capabilityFor(request.tool);
-  const resolved = resolvePermission(db, scope.workflowId, capability);
+  const resolved = await resolvePermission(db, scope.workflowId, capability);
   const fields: LogAttributes = {
     workflow: scope.slug,
     capability,
     mode: resolved.mode,
-    scope: resolved.scope,
+    scope: resolved.scope
   };
-
   if (resolved.mode === "allow") {
     log.debug(`${request.tool} allowed under ${capability}`, fields);
-    return { capability, verdict: { allow: true }, fields };
+    return {
+      capability,
+      verdict: {
+        allow: true
+      },
+      fields
+    };
   }
-
   if (resolved.mode === "deny") {
     log.warn(`${request.tool} refused: ${capability} is denied`, fields);
     return {
@@ -114,38 +102,32 @@ function shared(
       fields,
       verdict: {
         allow: false,
-        tell:
-          `Refused. This workflow is not allowed to ${capability.replace(".write", "")}: ` +
-          `the standing rule for "${capability}" is deny. NOTHING WAS WRITTEN. Do not try ` +
-          "another route to the same change — say in your result that you could not do it, " +
-          "and why.",
-      },
+        tell: `Refused. This workflow is not allowed to ${capability.replace(".write", "")}: ` + `the standing rule for "${capability}" is deny. NOTHING WAS WRITTEN. Do not try ` + "another route to the same change — say in your result that you could not do it, " + "and why."
+      }
     };
   }
-
-  return { capability, verdict: null, fields };
+  return {
+    capability,
+    verdict: null,
+    fields
+  };
 }
 
 /** Run `fn` under a workflow's permissions when there is no run to hang them on. */
-export function withWorkflowPermissions<T>(
-  db: Db,
-  slug: string,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const [row] = db
-    .select({ id: s.workflows.id })
-    .from(s.workflows)
-    .where(eq(s.workflows.slug, slug))
-    .limit(1)
-    .all();
+export async function withWorkflowPermissions<T>(db: Db, slug: string, fn: () => Promise<T>): Promise<T> {
+  const [row] = await db.select({
+    id: s.workflows.id
+  }).from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1);
   if (!row) {
-    log.warn(
-      `No workflow row for "${slug}", so nothing it ships with is in force here — ` +
-        "every write it makes will fall to the default. Run `bun run db:sync-workflows`.",
-      { workflow: slug },
-    );
+    log.warn(`No workflow row for "${slug}", so nothing it ships with is in force here — ` + "every write it makes will fall to the default. Run `bun run db:sync-workflows`.", {
+      workflow: slug
+    });
   }
-  return withToolGate(directConsent({ db, workflowId: row?.id, slug }), fn);
+  return withToolGate(directConsent({
+    db,
+    workflowId: row?.id,
+    slug
+  }), fn);
 }
 
 /** Which workflow's rules govern, for a caller that is not a run. */
@@ -159,22 +141,17 @@ export interface DirectContext {
 /** The gate such a caller is governed by: `ask` refuses, because there is
  *  nothing here that could carry the question to a person. */
 export function directConsent(context: DirectContext): ToolGate {
-  return (request: ToolRequest) => {
-    const { capability, verdict, fields } = shared(context.db, context, request);
+  return async (request: ToolRequest) => {
+    const {
+      capability,
+      verdict,
+      fields
+    } = await shared(context.db, context, request);
     if (verdict) return verdict;
-
-    log.warn(
-      `${request.tool} refused: ${capability} needs a person and this is not a run`,
-      fields,
-    );
+    log.warn(`${request.tool} refused: ${capability} needs a person and this is not a run`, fields);
     return {
       allow: false,
-      tell:
-        `Not done. "${capability}" is set to ask, and this was not started as a run — there ` +
-        "is no record to attach the question to, so it has NOT been put to anybody and " +
-        "NOTHING WAS WRITTEN. Do not try another route to the same change; carry on with the " +
-        "rest, and say in your result that this one needs to be run from the Workflows screen, " +
-        "where the same write would be kept for them to answer.",
+      tell: `Not done. "${capability}" is set to ask, and this was not started as a run — there ` + "is no record to attach the question to, so it has NOT been put to anybody and " + "NOTHING WAS WRITTEN. Do not try another route to the same change; carry on with the " + "rest, and say in your result that this one needs to be run from the Workflows screen, " + "where the same write would be kept for them to answer."
     };
   };
 }

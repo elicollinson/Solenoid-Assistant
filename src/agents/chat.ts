@@ -405,7 +405,7 @@ export class ChatAgent {
       : undefined;
 
     const onToolSettled = turn
-      ? (info: ToolSettledInfo) => {
+      ? async (info: ToolSettledInfo) => {
           const decisionId = gatedByCallId.get(info.toolCallId);
           if (!decisionId) return;
           gatedByCallId.delete(info.toolCallId);
@@ -413,10 +413,10 @@ export class ChatAgent {
 
           const called = displayName(info.tool);
           if (info.responseQuarantined || info.outcome.quarantined) {
-            turn.settled(decisionId, null, called, "response_quarantined");
+            await turn.settled(decisionId, null, called, "response_quarantined");
             return;
           }
-          turn.settled(
+          await turn.settled(
             decisionId,
             info.outcome.ok ? null : (info.outcome.error ?? info.outcome.output),
             called,

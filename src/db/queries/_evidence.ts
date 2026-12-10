@@ -20,21 +20,21 @@ import { clock, stampLong, stampYear } from "./_format";
  * shapes come back — a conversation, a capture, a fetched page — and the
  * viewer draws each one the way that kind is actually read.
  */
-export function evidenceFor(db: Db, subjectId: string, now: Date): ReminderEvidence[] {
-  const links = db
+export async function evidenceFor(db: Db, subjectId: string, now: Date): Promise<ReminderEvidence[]> {
+  const links = await db
     .select()
     .from(s.evidenceLinks)
     .where(eq(s.evidenceLinks.subjectId, subjectId))
     .orderBy(asc(s.evidenceLinks.ordinal))
-    .all();
+    ;
   if (links.length === 0) return [];
 
   const out: ReminderEvidence[] = [];
   for (const link of links) {
     const item =
-      conversationEvidence(db, link.sourceId, link.pinQuote, now) ??
-      screenshotEvidence(db, link.sourceId, now) ??
-      articleEvidence(db, link.sourceId, link.pinQuote, now);
+      (await conversationEvidence(db, link.sourceId, link.pinQuote, now)) ??
+      (await screenshotEvidence(db, link.sourceId, now)) ??
+      (await articleEvidence(db, link.sourceId, link.pinQuote, now));
     // The citation names the source; the source's own name is the fallback.
     if (item) out.push({ ...item, id: link.id, title: link.title ?? item.title, why: link.why ?? undefined });
   }
@@ -46,25 +46,24 @@ type Unlinked = Omit<ReminderEvidence, "id" | "why">;
 /** "3 messages · 1 pinned", "2 regions", "540 words". */
 const support = (parts: readonly (string | null)[]) => parts.filter(Boolean).join(" · ") || undefined;
 
-function conversationEvidence(db: Db, id: string, pin: string | null, now: Date): Unlinked | null {
-  const [conversation] = db.select().from(s.conversations).where(eq(s.conversations.id, id)).limit(1).all();
+async function conversationEvidence(db: Db, id: string, pin: string | null, now: Date): Promise<Unlinked | null> {
+  const [conversation] = await db.select().from(s.conversations).where(eq(s.conversations.id, id)).limit(1);
   if (!conversation) return null;
 
-  const messages = db.select().from(s.messages).where(eq(s.messages.conversationId, id)).orderBy(asc(s.messages.seq)).all();
+  const messages = await db.select().from(s.messages).where(eq(s.messages.conversationId, id)).orderBy(asc(s.messages.seq));
   const kind: ReminderEvidenceKind =
     conversation.channel === "agent_chat" ? "chat" : conversation.channel === "email" ? "email" : "thread";
 
   // Who I was talking to, and which side of it you were on.
-  const them = db
+  const them = (await db
     .select({ participant: s.participants })
     .from(s.conversationParticipants)
     .innerJoin(s.participants, eq(s.participants.id, s.conversationParticipants.participantId))
     .where(and(eq(s.conversationParticipants.conversationId, id), eq(s.conversationParticipants.role, "them")))
-    .all()
-    .map((r) => r.participant)[0];
+    ).map((r) => r.participant)[0];
 
   const handle = them
-    ? db.select().from(s.participantHandles).where(and(eq(s.participantHandles.participantId, them.id), eq(s.participantHandles.kind, "phone"))).limit(1).all()[0]
+    ? (await db.select().from(s.participantHandles).where(and(eq(s.participantHandles.participantId, them.id), eq(s.participantHandles.kind, "phone"))).limit(1))[0]
     : undefined;
 
   const outbound = messages.length > 0 && messages.every((m) => m.direction === "outbound");
@@ -84,9 +83,9 @@ function conversationEvidence(db: Db, id: string, pin: string | null, now: Date)
   if (kind === "email") {
     const [mail] = messages;
     if (!mail) return null;
-    const [headers] = db.select().from(s.emailMessages).where(eq(s.emailMessages.messageId, mail.id)).limit(1).all();
+    const [headers] = await db.select().from(s.emailMessages).where(eq(s.emailMessages.messageId, mail.id)).limit(1);
     const body = mail.body.split("\n\n");
-    const files = db.select().from(s.attachments).where(eq(s.attachments.messageId, mail.id)).all();
+    const files = await db.select().from(s.attachments).where(eq(s.attachments.messageId, mail.id));
     const pinned = pin ? body.indexOf(pin) : -1;
     return {
       kind,
@@ -127,23 +126,23 @@ function conversationEvidence(db: Db, id: string, pin: string | null, now: Date)
   };
 }
 
-function screenshotEvidence(db: Db, id: string, now: Date): Unlinked | null {
-  const [shot] = db.select().from(s.screenshots).where(eq(s.screenshots.id, id)).limit(1).all();
+async function screenshotEvidence(db: Db, id: string, now: Date): Promise<Unlinked | null> {
+  const [shot] = await db.select().from(s.screenshots).where(eq(s.screenshots.id, id)).limit(1);
   if (!shot) return null;
 
   // The analysis the agent actually saw, not whatever OCR says today.
-  const [analysis] = db
+  const [analysis] = await db
     .select()
     .from(s.screenshotAnalyses)
     .where(and(eq(s.screenshotAnalyses.screenshotId, id), eq(s.screenshotAnalyses.isCurrent, true)))
     .limit(1)
-    .all();
+    ;
   const regions = analysis
-    ? db.select().from(s.screenshotRegions).where(eq(s.screenshotRegions.analysisId, analysis.id)).orderBy(asc(s.screenshotRegions.ordinal)).all()
+    ? await db.select().from(s.screenshotRegions).where(eq(s.screenshotRegions.analysisId, analysis.id)).orderBy(asc(s.screenshotRegions.ordinal))
     : [];
 
   const [run] = shot.capturedInRunId
-    ? db.select({ ordinal: s.workflowRuns.ordinal }).from(s.workflowRuns).where(eq(s.workflowRuns.id, shot.capturedInRunId)).limit(1).all()
+    ? await db.select({ ordinal: s.workflowRuns.ordinal }).from(s.workflowRuns).where(eq(s.workflowRuns.id, shot.capturedInRunId)).limit(1)
     : [];
 
   return {
@@ -162,8 +161,8 @@ function screenshotEvidence(db: Db, id: string, now: Date): Unlinked | null {
   };
 }
 
-function articleEvidence(db: Db, id: string, pin: string | null, now: Date): Unlinked | null {
-  const [doc] = db.select().from(s.webDocuments).where(eq(s.webDocuments.id, id)).limit(1).all();
+async function articleEvidence(db: Db, id: string, pin: string | null, now: Date): Promise<Unlinked | null> {
+  const [doc] = await db.select().from(s.webDocuments).where(eq(s.webDocuments.id, id)).limit(1);
   if (!doc) return null;
   const body = doc.bodyText.split("\n\n");
   const pinned = pin ? body.indexOf(pin) : -1;

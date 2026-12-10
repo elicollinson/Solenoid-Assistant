@@ -14,7 +14,6 @@
 import { and, eq, inArray, isNotNull, lt, or } from "drizzle-orm";
 import type { Db } from "../../db";
 import * as s from "../../db/schema";
-
 export const DEFAULT_RETENTION_DAYS = 30;
 
 /** WORKFLOW_RETENTION_DAYS, or thirty. */
@@ -27,38 +26,36 @@ export function retentionDays(env: Record<string, string | undefined> = process.
 const AT_REST = ["done", "failed", "cancelled", "stopped"] as const;
 
 /** Remove what runs that came to rest more than `days` ago left behind. Answers how many runs it cleared. */
-export function sweepExpiredRuns(db: Db, now: Date = new Date(), days: number = retentionDays()): number {
+export async function sweepExpiredRuns(db: Db, now: Date = new Date(), days: number = retentionDays()): Promise<number> {
   const cutoff = new Date(now.getTime() - days * 24 * 3600_000);
-  const expired = db
-    .select({ id: s.agentRuns.id })
-    .from(s.agentRuns)
-    .where(and(
-      eq(s.agentRuns.role, "parent"),
-      inArray(s.agentRuns.state, [...AT_REST]),
-      // A stopped run has no end time: it rests from its last change.
-      or(lt(s.agentRuns.endedAt, cutoff), and(eq(s.agentRuns.state, "stopped"), lt(s.agentRuns.updatedAt, cutoff))),
-    ))
-    .all()
-    .map((row) => row.id);
-
+  const expired = (await db.select({
+    id: s.agentRuns.id
+  }).from(s.agentRuns).where(and(eq(s.agentRuns.role, "parent"), inArray(s.agentRuns.state, [...AT_REST]),
+  // A stopped run has no end time: it rests from its last change.
+  or(lt(s.agentRuns.endedAt, cutoff), and(eq(s.agentRuns.state, "stopped"), lt(s.agentRuns.updatedAt, cutoff)))))).map(row => row.id);
   let cleared = 0;
   for (const rootId of expired) {
-    const children = db
-      .select({ id: s.agentRuns.id, sessionId: s.agentRuns.sessionId })
-      .from(s.agentRuns)
-      .where(and(eq(s.agentRuns.rootId, rootId), eq(s.agentRuns.role, "child")))
-      .all();
-    const lists = db.select({ id: s.referenceLists.id }).from(s.referenceLists).where(eq(s.referenceLists.rootId, rootId)).limit(1).all();
-    const sessions = db.select({ id: s.chatSessions.id }).from(s.chatSessions).where(or(eq(s.chatSessions.id, rootId), eq(s.chatSessions.parentId, rootId))).limit(1).all();
+    const children = await db.select({
+      id: s.agentRuns.id,
+      sessionId: s.agentRuns.sessionId
+    }).from(s.agentRuns).where(and(eq(s.agentRuns.rootId, rootId), eq(s.agentRuns.role, "child")));
+    const lists = await db.select({
+      id: s.referenceLists.id
+    }).from(s.referenceLists).where(eq(s.referenceLists.rootId, rootId)).limit(1);
+    const sessions = await db.select({
+      id: s.chatSessions.id
+    }).from(s.chatSessions).where(or(eq(s.chatSessions.id, rootId), eq(s.chatSessions.parentId, rootId))).limit(1);
     if (!children.length && !lists.length && !sessions.length) continue;
-    db.transaction((t) => {
+    await db.transaction(async t => {
       // A child's session is filed under its parent's id; the parent's own is the run id.
-      t.delete(s.chatSessions).where(or(eq(s.chatSessions.id, rootId), eq(s.chatSessions.parentId, rootId))).run();
-      t.delete(s.agentRuns).where(and(eq(s.agentRuns.rootId, rootId), eq(s.agentRuns.role, "child"))).run();
-      t.delete(s.referenceLists).where(eq(s.referenceLists.rootId, rootId)).run();
-      t.delete(s.scratchContent).where(eq(s.scratchContent.rootId, rootId)).run();
-      t.delete(s.toolIdempotency).where(eq(s.toolIdempotency.rootId, rootId)).run();
-      t.update(s.agentRuns).set({ stagedState: null }).where(and(eq(s.agentRuns.id, rootId), isNotNull(s.agentRuns.stagedState))).run();
+      await t.delete(s.chatSessions).where(or(eq(s.chatSessions.id, rootId), eq(s.chatSessions.parentId, rootId)));
+      await t.delete(s.agentRuns).where(and(eq(s.agentRuns.rootId, rootId), eq(s.agentRuns.role, "child")));
+      await t.delete(s.referenceLists).where(eq(s.referenceLists.rootId, rootId));
+      await t.delete(s.scratchContent).where(eq(s.scratchContent.rootId, rootId));
+      await t.delete(s.toolIdempotency).where(eq(s.toolIdempotency.rootId, rootId));
+      await t.update(s.agentRuns).set({
+        stagedState: null
+      }).where(and(eq(s.agentRuns.id, rootId), isNotNull(s.agentRuns.stagedState)));
     });
     cleared++;
   }

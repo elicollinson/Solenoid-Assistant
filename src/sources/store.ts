@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { getDb, type Db } from "../db";
+import { rawAll, rawGet, rawRun } from "../db/raw";
 import {
   contactSchema,
   messageSchema,
@@ -9,170 +10,183 @@ import {
 
 export const digest = (value: string | Uint8Array) =>
   createHash("sha256").update(value).digest("hex");
-export function sourceEpoch(db = getDb()): string {
-  db.$client
-    .query("INSERT OR IGNORE INTO source_meta(key,value) VALUES('epoch',?)")
-    .run(randomUUID());
-  return (
-    db.$client
-      .query("SELECT value FROM source_meta WHERE key='epoch'")
-      .get() as { value: string }
-  ).value;
+
+function toISO(value: Date | string | null): string {
+  return value instanceof Date ? value.toISOString() : String(value);
 }
-export function records(kind: SourceKind, db = getDb()): SourceRecord[] {
-  return (
-    db.$client
-      .query(
-        "SELECT * FROM source_records WHERE kind=? AND deleted=0 ORDER BY occurred,id",
-      )
-      .all(kind) as Array<Omit<SourceRecord, "payload"> & { payload: string }>
-  ).map((r) => ({ ...r, payload: JSON.parse(r.payload) }));
+
+export async function sourceEpoch(db = getDb()): Promise<string> {
+  await rawRun(db, "INSERT INTO source_meta(key,value) VALUES('epoch',?) ON CONFLICT(key) DO NOTHING", [randomUUID()]);
+  const row = await rawGet<{ value: string }>(db, "SELECT value FROM source_meta WHERE key='epoch'");
+  return row!.value;
+}
+
+export async function records(kind: SourceKind, db = getDb()): Promise<SourceRecord[]> {
+  const rows = await rawAll<Omit<SourceRecord, "payload"> & { payload: string; occurred: Date | string; deleted: boolean }>(
+    db,
+    "SELECT * FROM source_records WHERE kind=? AND deleted=false ORDER BY occurred,id",
+    [kind],
+  );
+  return rows.map((r) => ({
+    ...r,
+    occurred: toISO(r.occurred),
+    deleted: !!r.deleted,
+    payload: r.payload ? JSON.parse(r.payload) : null,
+  }));
 }
 /** One live record by id, without reading the rest of its kind. */
-export function record(kind: SourceKind, id: string, db = getDb()): SourceRecord | null {
-  const row = db.$client
-    .query("SELECT * FROM source_records WHERE kind=? AND id=? AND deleted=0")
-    .get(kind, id) as (Omit<SourceRecord, "payload"> & { payload: string }) | null;
-  return row ? { ...row, payload: JSON.parse(row.payload) } : null;
+export async function record(kind: SourceKind, id: string, db = getDb()): Promise<SourceRecord | null> {
+  const row = await rawGet<Omit<SourceRecord, "payload"> & { payload: string; occurred: Date | string; deleted: boolean }>(
+    db,
+    "SELECT * FROM source_records WHERE kind=? AND id=? AND deleted=false",
+    [kind, id],
+  );
+  return row
+    ? { ...row, occurred: toISO(row.occurred), deleted: !!row.deleted, payload: row.payload ? JSON.parse(row.payload) : null }
+    : null;
 }
-export function putRecord(
+
+export async function putRecord(
   kind: SourceKind,
   id: string,
   payload: Record<string, unknown> | null,
   occurred: string,
   db: Db,
-): void {
+): Promise<void> {
   const serialized = payload ? JSON.stringify(payload) : null;
   const revision = digest(serialized ?? "deleted");
-  const previous = db.$client
-    .query("SELECT revision FROM source_records WHERE kind=? AND id=?")
-    .get(kind, id) as { revision: string } | null;
+  const previous = await rawGet<{ revision: string }>(db, "SELECT revision FROM source_records WHERE kind=? AND id=?", [kind, id]);
   if (previous?.revision === revision) return;
-  const result = db.$client
-    .query(
-      "INSERT INTO source_changes(kind,id,payload,occurred,revision,deleted) VALUES(?,?,?,?,?,?)",
-    )
-    .run(kind, id, null, occurred, revision, payload ? 0 : 1);
-  db.$client
-    .query(
-      "INSERT INTO source_records(kind,id,payload,occurred,revision,deleted,seq) VALUES(?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload,occurred=excluded.occurred,revision=excluded.revision,deleted=excluded.deleted,seq=excluded.seq",
-    )
-    .run(
-      kind,
-      id,
-      serialized,
-      occurred,
-      revision,
-      payload ? 0 : 1,
-      Number(result.lastInsertRowid),
-    );
+  const changed = await rawGet<{ seq: number }>(
+    db,
+    "INSERT INTO source_changes(kind,id,payload,occurred,revision,deleted) VALUES(?,?,?,?,?,?) RETURNING seq",
+    [kind, id, null, new Date(occurred), revision, payload ? false : true],
+  );
+  await rawRun(
+    db,
+    "INSERT INTO source_records(kind,id,payload,occurred,revision,deleted,seq) VALUES(?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload,occurred=excluded.occurred,revision=excluded.revision,deleted=excluded.deleted,seq=excluded.seq",
+    [kind, id, serialized, new Date(occurred), revision, payload ? false : true, changed!.seq],
+  );
 }
-export function importBatch(
+
+export async function importBatch(
   kind: "messages" | "contacts",
   input: unknown[],
   db = getDb(),
-): number {
+): Promise<number> {
   const parsed = input.map((r) =>
     kind === "messages" ? messageSchema.parse(r) : contactSchema.parse(r),
   );
-  db.$client.transaction(() => {
+  await db.transaction(async (tx) => {
     for (const value of parsed) {
       const id = "sourceId" in value ? value.sourceId : value.handle;
       const occurred =
         "timestamp" in value ? value.timestamp : "1970-01-01T00:00:00.000Z";
-      putRecord(kind, id, value, occurred, db);
+      await putRecord(kind, id, value, occurred, tx as unknown as Db);
     }
-  })();
+  });
   return parsed.length;
 }
-export function completeInventory(
+
+export async function completeInventory(
   kind: SourceKind,
   ids: string[],
   from: string,
   to: string,
   db = getDb(),
-): void {
+): Promise<void> {
   const kept = new Set(ids);
-  db.$client.transaction(() => {
-    for (const r of records(kind, db)) {
+  await db.transaction(async (tx) => {
+    const dbx = tx as unknown as Db;
+    for (const r of await records(kind, dbx)) {
       if (
         !kept.has(r.id) &&
         (kind === "contacts" || (r.occurred >= from && r.occurred <= to))
       )
-        putRecord(kind, r.id, null, r.occurred, db);
+        await putRecord(kind, r.id, null, r.occurred, dbx);
     }
     if (kind === "photos") {
-      const pending = db.$client
-        .query("SELECT id,payload FROM source_photo_candidates")
-        .all() as { id: string; payload: string }[];
+      const pending = await rawAll<{ id: string; payload: string }>(dbx, "SELECT id,payload FROM source_photo_candidates");
       for (const r of pending) {
         const p = JSON.parse(r.payload);
         if (!kept.has(r.id) && p.date >= from && p.date <= to)
-          db.$client
-            .query("DELETE FROM source_photo_candidates WHERE id=?")
-            .run(r.id);
+          await rawRun(dbx, "DELETE FROM source_photo_candidates WHERE id=?", [r.id]);
       }
     }
-    db.$client
-      .query(
-        "INSERT INTO source_status(kind,collected_at,coverage_from,coverage_to) VALUES(?,?,?,?) ON CONFLICT(kind) DO UPDATE SET collected_at=excluded.collected_at,coverage_from=min(source_status.coverage_from,excluded.coverage_from),coverage_to=max(source_status.coverage_to,excluded.coverage_to)",
-      )
-      .run(kind, new Date().toISOString(), from, to);
-  })();
+    await rawRun(
+      dbx,
+      "INSERT INTO source_status(kind,collected_at,coverage_from,coverage_to) VALUES(?,?,?,?) ON CONFLICT(kind) DO UPDATE SET collected_at=excluded.collected_at,coverage_from=min(source_status.coverage_from,excluded.coverage_from),coverage_to=max(source_status.coverage_to,excluded.coverage_to)",
+      [kind, new Date(), new Date(from), new Date(to)],
+    );
+  });
 }
-export function sourceStatus(db = getDb()) {
-  return db.$client.query("SELECT * FROM source_status ORDER BY kind").all();
+
+export async function sourceStatus(db = getDb()) {
+  const rows = await rawAll<{ kind: string; collected_at: Date | string; coverage_from: Date | string; coverage_to: Date | string }>(
+    db,
+    "SELECT * FROM source_status ORDER BY kind",
+  );
+  return rows.map((r) => ({
+    kind: r.kind,
+    collected_at: toISO(r.collected_at),
+    coverage_from: toISO(r.coverage_from),
+    coverage_to: toISO(r.coverage_to),
+  }));
 }
-export function assertCollected(kind: SourceKind, db = getDb()): void {
-  if (!db.$client.query("SELECT 1 FROM source_status WHERE kind=?").get(kind))
+
+export async function assertCollected(kind: SourceKind, db = getDb()): Promise<void> {
+  if (!(await rawGet<{ one: number }>(db, "SELECT 1 AS one FROM source_status WHERE kind=?", [kind])))
     throw new Error(
       `${kind} have not been collected. Run the mini collector or source:catch-up for this instance.`,
     );
 }
-export function changesSince(cursor: number, db = getDb()) {
+
+export async function changesSince(cursor: number, db = getDb()) {
   // Current records carry their latest sequence, avoiding historical copies of
   // sensitive data. A later update remains visible after an earlier page.
-  const rows = db.$client
-    .query("SELECT * FROM source_records WHERE seq>? ORDER BY seq LIMIT 500")
-    .all(cursor) as Array<
-    Omit<SourceRecord, "payload"> & { payload: string | null }
-  >;
+  const rows = await rawAll<Omit<SourceRecord, "payload"> & { payload: string | null; occurred: Date | string; deleted: boolean }>(
+    db,
+    "SELECT * FROM source_records WHERE seq>? ORDER BY seq LIMIT 500",
+    [cursor],
+  );
   return {
-    epoch: sourceEpoch(db),
+    epoch: await sourceEpoch(db),
     cursor: rows.at(-1)?.seq ?? cursor,
     changes: rows.map((r) => ({
       ...r,
+      occurred: toISO(r.occurred),
+      deleted: !!r.deleted,
       payload: r.payload ? JSON.parse(r.payload) : null,
     })),
-    status: sourceStatus(db),
+    status: await sourceStatus(db),
   };
 }
-export function applyReplica(
-  page: ReturnType<typeof changesSince>,
+
+export async function applyReplica(
+  page: Awaited<ReturnType<typeof changesSince>>,
   db: Db,
-): void {
-  db.$client.transaction(() => {
-    const previous = db.$client
-      .query("SELECT value FROM source_meta WHERE key='remote_epoch'")
-      .get() as { value: string } | null;
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    const dbx = tx as unknown as Db;
+    const previous = await rawGet<{ value: string }>(dbx, "SELECT value FROM source_meta WHERE key='remote_epoch'");
     if (previous && previous.value !== page.epoch)
       throw new Error(
         "Remote source identity changed; use source:catch-up --reset to rebuild source data only.",
       );
     for (const r of page.changes)
-      db.$client
-        .query(
-          "INSERT INTO source_records(kind,id,payload,occurred,revision,deleted,seq) VALUES(?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload,occurred=excluded.occurred,revision=excluded.revision,deleted=excluded.deleted,seq=excluded.seq",
-        )
-        .run(
+      await rawRun(
+        dbx,
+        "INSERT INTO source_records(kind,id,payload,occurred,revision,deleted,seq) VALUES(?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload,occurred=excluded.occurred,revision=excluded.revision,deleted=excluded.deleted,seq=excluded.seq",
+        [
           r.kind,
           r.id,
           r.payload ? JSON.stringify(r.payload) : null,
-          r.occurred,
+          new Date(r.occurred),
           r.revision,
           r.deleted,
           r.seq,
-        );
+        ],
+      );
     for (const raw of page.status) {
       const r = raw as {
         kind: string;
@@ -180,17 +194,17 @@ export function applyReplica(
         coverage_from: string;
         coverage_to: string;
       };
-      db.$client
-        .query("INSERT OR REPLACE INTO source_status VALUES(?,?,?,?)")
-        .run(r.kind, r.collected_at, r.coverage_from, r.coverage_to);
+      await rawRun(
+        dbx,
+        "INSERT INTO source_status(kind,collected_at,coverage_from,coverage_to) VALUES(?,?,?,?) ON CONFLICT(kind) DO UPDATE SET collected_at=excluded.collected_at,coverage_from=excluded.coverage_from,coverage_to=excluded.coverage_to",
+        [r.kind, new Date(r.collected_at), new Date(r.coverage_from), new Date(r.coverage_to)],
+      );
     }
     for (const [key, value] of [
       ["remote_epoch", page.epoch],
       ["remote_cursor", String(page.cursor)],
       ["replica_synced_at", new Date().toISOString()],
     ])
-      db.$client
-        .query("INSERT OR REPLACE INTO source_meta(key,value) VALUES(?,?)")
-        .run(key!, value!);
-  })();
+      await rawRun(dbx, "INSERT INTO source_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [key!, value!]);
+  });
 }

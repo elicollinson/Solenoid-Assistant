@@ -82,15 +82,15 @@ export function createMonitorTools(options: {
         if (!recentRead || !issues) throw new MistakenCall("Read the scan and call github_find_issues before creating or linking an incident.");
         const ids = [...new Set(input.evidenceIds)];
         const selected = ids.map(id => { const e = evidence.get(id); if (!e) throw new MistakenCall("Unknown evidence ID"); return e; });
-        state.renew(owner);
-        const previous = ids.map(id => state.incident(id));
+        await state.renew(owner);
+        const previous = await Promise.all(ids.map(id => state.incident(id)));
         const local = previous.find(p => p?.status === "linked");
         const remote = issues.find(issue => ids.some(id => issue.body.includes(marker(state.scope, id))));
         const existing = input.existingIssueNumber === null ? undefined : issues.find(i => i.number === input.existingIssueNumber);
         if (input.existingIssueNumber !== null && !existing) throw new MistakenCall("Existing issue must come from this repository's issue listing");
         const match = local?.issueNumber && local.issueUrl ? { number: local.issueNumber, url: local.issueUrl } : remote ?? existing;
         if (match) {
-          if (!dryRun) state.link(ids, match);
+          if (!dryRun) await state.link(ids, match);
           ids.forEach(id => handled.add(id));
           const outcome = { status: "existing", number: match.number, url: match.url };
           outcomes.push(outcome); return outcome;
@@ -103,23 +103,24 @@ export function createMonitorTools(options: {
           ids.forEach(id => handled.add(id));
           const outcome = { status: "dry_run", title, body }; outcomes.push(outcome); return outcome;
         }
-        state.reserve(ids);
+        await state.reserve(ids);
         const issue = await github.create(title, body, current());
         // A successful HTTP response must always be journaled, even if stop was
         // pressed just after GitHub committed it.
-        state.link(ids, issue);
+        await state.link(ids, issue);
         issues.push(issue);
         ids.forEach(id => handled.add(id));
         const outcome = { status: "created", number: issue.number, url: issue.url }; outcomes.push(outcome); return outcome;
       }),
     }),
   ];
-  return { tools, outcomes, verify(result: z.infer<typeof resultSchema>) {
+  return { tools, outcomes, async verify(result: z.infer<typeof resultSchema>) {
     if (failure) throw failure;
     if (!recentRead) throw new Error("Agent did not read the all-service collection");
     const reviewed = new Set(result.reviewed.map(r => r.id));
     if (reviewed.size !== result.reviewed.length || reviewed.size !== evidence.size || [...reviewed].some(id => !evidence.has(id))) throw new Error("Agent did not review every log pattern; checkpoint unchanged");
     // Linked in the database counts too: a scan carried on after a restart has lost `handled`, not the link.
-    if (result.reviewed.some(r => r.disposition === "incident" && !handled.has(r.id) && state.incident(r.id)?.status !== "linked")) throw new Error("Incident was not created/linked (possibly permission denied); checkpoint unchanged");
+    const linked = await Promise.all(result.reviewed.map(async r => (await state.incident(r.id))?.status === "linked"));
+    if (result.reviewed.some((r, i) => r.disposition === "incident" && !handled.has(r.id) && !linked[i])) throw new Error("Incident was not created/linked (possibly permission denied); checkpoint unchanged");
   } };
 }

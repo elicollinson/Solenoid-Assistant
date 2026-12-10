@@ -70,23 +70,26 @@ export function nameFrom(text: string): string {
  * design has a screen for exactly that: "New conversation", sitting at the top
  * of the list with "Nothing said yet" under it.
  */
-export function startConversation(db: Db, now = new Date()): string {
-  return db.transaction((tx) => {
+export async function startConversation(db: Db, now = new Date()): Promise<string> {
+  return db.transaction(async tx => {
     const id = ulid();
-    tx.insert(s.entities).values({ id, kind: "conversation", createdAt: now, updatedAt: now }).run();
-    tx.insert(s.conversations)
-      .values({
-        id,
-        channel: "agent_chat",
-        counterpartyLabel: "Solenoid",
-        startedAt: now,
-        lastMessageAt: now,
-        // Nothing else in the product is trusted at this level, and nothing
-        // else should be: this is the only conversation whose other half is us.
-        trustState: "trusted",
-        safetyState: "clean",
-      })
-      .run();
+    await tx.insert(s.entities).values({
+      id,
+      kind: "conversation",
+      createdAt: now,
+      updatedAt: now
+    });
+    await tx.insert(s.conversations).values({
+      id,
+      channel: "agent_chat",
+      counterpartyLabel: "Solenoid",
+      startedAt: now,
+      lastMessageAt: now,
+      // Nothing else in the product is trusted at this level, and nothing
+      // else should be: this is the only conversation whose other half is us.
+      trustState: "trusted",
+      safetyState: "clean"
+    });
     return id;
   });
 }
@@ -101,38 +104,19 @@ export function startConversation(db: Db, now = new Date()): string {
  * Also requires no engine session or checkpoints so a checkpoint-only thread
  * is never mistaken for blank.
  */
-export function blankConversation(db: Db, now = new Date()): string {
-  const untouched = db
-    .select({ id: s.conversations.id })
-    .from(s.conversations)
-    .where(
-      and(
-        yoursOnly(db),
-        eq(s.conversations.messageCount, 0),
-        eq(s.conversations.voiceInvoked, false),
-        isNull(s.conversations.archivedAt),
-        notExists(
-          db
-            .select({ id: s.chatSessions.id })
-            .from(s.chatSessions)
-            .where(eq(s.chatSessions.id, s.conversations.id)),
-        ),
-        notExists(
-          db
-            .select({ sessionId: s.chatCheckpoints.sessionId })
-            .from(s.chatCheckpoints)
-            .where(eq(s.chatCheckpoints.sessionId, s.conversations.id)),
-        ),
-      ),
-    )
-    .orderBy(desc(s.conversations.lastMessageAt))
-    .limit(1)
-    .get();
+export async function blankConversation(db: Db, now = new Date()): Promise<string> {
+  const untouched = (await db.select({
+    id: s.conversations.id
+  }).from(s.conversations).where(and(yoursOnly(db), eq(s.conversations.messageCount, 0), eq(s.conversations.voiceInvoked, false), isNull(s.conversations.archivedAt), notExists(db.select({
+    id: s.chatSessions.id
+  }).from(s.chatSessions).where(eq(s.chatSessions.id, s.conversations.id))), notExists(db.select({
+    sessionId: s.chatCheckpoints.sessionId
+  }).from(s.chatCheckpoints).where(eq(s.chatCheckpoints.sessionId, s.conversations.id))))).orderBy(desc(s.conversations.lastMessageAt)).limit(1))[0];
   if (!untouched) return startConversation(db, now);
-  db.update(s.conversations)
-    .set({ startedAt: now, lastMessageAt: now })
-    .where(eq(s.conversations.id, untouched.id))
-    .run();
+  await db.update(s.conversations).set({
+    startedAt: now,
+    lastMessageAt: now
+  }).where(eq(s.conversations.id, untouched.id));
   return untouched.id;
 }
 
@@ -143,62 +127,57 @@ export function blankConversation(db: Db, now = new Date()): string {
  * `startConversation` is always free to make another, and the list is what the
  * screens actually navigate.
  */
-export function latestConversation(db: Db, now = new Date()): string {
-  const existing = db
-    .select({ id: s.conversations.id })
-    .from(s.conversations)
-    // The same predicate the list uses, and it has to be: a run transcript is
-    // also an agent_chat row, so "the most recent one" would otherwise hand you
-    // a workflow's record to type into.
-    .where(yoursOnly(db))
-    .orderBy(desc(s.conversations.lastMessageAt))
-    .limit(1)
-    .get();
+export async function latestConversation(db: Db, now = new Date()): Promise<string> {
+  const existing = (await db.select({
+    id: s.conversations.id
+  }).from(s.conversations)
+  // The same predicate the list uses, and it has to be: a run transcript is
+  // also an agent_chat row, so "the most recent one" would otherwise hand you
+  // a workflow's record to type into.
+  .where(yoursOnly(db)).orderBy(desc(s.conversations.lastMessageAt)).limit(1))[0];
   return existing?.id ?? startConversation(db, now);
 }
 
 /** The next position in a conversation. */
-function nextSeq(tx: Tx, conversationId: string): number {
-  const last = tx
-    .select({ seq: s.messages.seq })
-    .from(s.messages)
-    .where(eq(s.messages.conversationId, conversationId))
-    .orderBy(desc(s.messages.seq))
-    .limit(1)
-    .get();
+async function nextSeq(tx: Tx, conversationId: string): Promise<number> {
+  const last = (await tx.select({
+    seq: s.messages.seq
+  }).from(s.messages).where(eq(s.messages.conversationId, conversationId)).orderBy(desc(s.messages.seq)).limit(1))[0];
   return (last?.seq ?? 0) + 1;
 }
 
 /** One message row, plus the counters on the conversation that describe it. */
-function append(
-  tx: Tx,
-  conversationId: string,
-  values: { direction: "inbound" | "outbound"; body: string; sentBy: "user" | "agent" },
-  now: Date,
-): string {
+async function append(tx: Tx, conversationId: string, values: {
+  direction: "inbound" | "outbound";
+  body: string;
+  sentBy: "user" | "agent";
+}, now: Date): Promise<string> {
   const id = ulid();
-  tx.insert(s.entities).values({ id, kind: "message", createdAt: now, updatedAt: now }).run();
-  tx.insert(s.messages)
-    .values({
-      id,
-      conversationId,
-      seq: nextSeq(tx, conversationId),
-      direction: values.direction,
-      sentAt: now,
-      body: values.body,
-      sentBy: values.sentBy,
-      // Both halves of this conversation are screened, and neither is screened
-      // here: what you type goes through ../../core/rawAgent.ts as `operator`
-      // and what the agent says went through it as model output. Recording
-      // "clean" would be claiming a result this function never saw.
-      safetyState: "unscreened",
-    })
-    .run();
-  tx.update(s.conversations)
-    .set({ lastMessageAt: now, messageCount: sql`${s.conversations.messageCount} + 1` })
-    .where(eq(s.conversations.id, conversationId))
-    .run();
-  touch(tx, conversationId, now);
+  await tx.insert(s.entities).values({
+    id,
+    kind: "message",
+    createdAt: now,
+    updatedAt: now
+  });
+  await tx.insert(s.messages).values({
+    id,
+    conversationId,
+    seq: await nextSeq(tx, conversationId),
+    direction: values.direction,
+    sentAt: now,
+    body: values.body,
+    sentBy: values.sentBy,
+    // Both halves of this conversation are screened, and neither is screened
+    // here: what you type goes through ../../core/rawAgent.ts as `operator`
+    // and what the agent says went through it as model output. Recording
+    // "clean" would be claiming a result this function never saw.
+    safetyState: "unscreened"
+  });
+  await tx.update(s.conversations).set({
+    lastMessageAt: now,
+    messageCount: sql`${s.conversations.messageCount} + 1`
+  }).where(eq(s.conversations.id, conversationId));
+  await touch(tx, conversationId, now);
   return id;
 }
 
@@ -210,23 +189,24 @@ function append(
  * the name can be honest: an untitled row is a conversation nobody has had yet,
  * and the design draws it as exactly that.
  */
-export function appendUserMessage(db: Db, conversationId: string, body: string, now = new Date()): string {
+export async function appendUserMessage(db: Db, conversationId: string, body: string, now = new Date()): Promise<string> {
   const text = body.trim();
   if (!text) throw new Error("A chat message needs something in it");
-  return db.transaction((tx) => {
-    const existing = tx
-      .select({ title: s.conversations.title })
-      .from(s.conversations)
-      .where(eq(s.conversations.id, conversationId))
-      .get();
+  return db.transaction(async tx => {
+    const existing = (await tx.select({
+      title: s.conversations.title
+    }).from(s.conversations).where(eq(s.conversations.id, conversationId)))[0];
     if (!existing) throw new NoSuchConversationError(conversationId);
     if (!existing.title) {
-      tx.update(s.conversations)
-        .set({ title: nameFrom(text) })
-        .where(eq(s.conversations.id, conversationId))
-        .run();
+      await tx.update(s.conversations).set({
+        title: nameFrom(text)
+      }).where(eq(s.conversations.id, conversationId));
     }
-    return append(tx, conversationId, { direction: "inbound", body: text, sentBy: "user" }, now);
+    return append(tx, conversationId, {
+      direction: "inbound",
+      body: text,
+      sentBy: "user"
+    }, now);
   });
 }
 
@@ -247,31 +227,34 @@ export interface AgentTurn {
  * which is what makes it a sparse extension rather than four nullable columns
  * on `messages`: most turns are prose and nothing else.
  */
-export function appendAgentMessage(
-  db: Db,
-  conversationId: string,
-  body: string,
-  turn: AgentTurn = {},
-  now = new Date(),
-): string {
-  return db.transaction((tx) => {
-    const id = append(tx, conversationId, { direction: "outbound", body, sentBy: "agent" }, now);
+export async function appendAgentMessage(db: Db, conversationId: string, body: string, turn: AgentTurn = {}, now = new Date()): Promise<string> {
+  return db.transaction(async tx => {
+    const id = await append(tx, conversationId, {
+      direction: "outbound",
+      body,
+      sentBy: "agent"
+    }, now);
     const sparse = turn.note || turn.toolSummary || turn.decisionId || turn.runId;
     if (sparse) {
-      tx.insert(s.agentTurns)
-        .values({
-          messageId: id,
-          ...(turn.decisionId ? { decisionId: turn.decisionId } : {}),
-          ...(turn.runId ? { runId: turn.runId } : {}),
-          ...(turn.toolSummary ? { toolSummary: turn.toolSummary } : {}),
-          ...(turn.note ? { note: turn.note } : {}),
-        })
-        .run();
+      await tx.insert(s.agentTurns).values({
+        messageId: id,
+        ...(turn.decisionId ? {
+          decisionId: turn.decisionId
+        } : {}),
+        ...(turn.runId ? {
+          runId: turn.runId
+        } : {}),
+        ...(turn.toolSummary ? {
+          toolSummary: turn.toolSummary
+        } : {}),
+        ...(turn.note ? {
+          note: turn.note
+        } : {})
+      });
     }
     return id;
   });
 }
-
 export interface ApprovalDraft {
   conversationId: string;
   /** The sentence the buttons answer. */
@@ -291,15 +274,22 @@ export interface ApprovalDraft {
   /** The machine facts under the ask: the tool, and what it was called with. */
   facts: readonly Pair[];
   /** The two buttons, in the order they are drawn. */
-  choices: ReadonlyArray<{ label: string; stance: (typeof s.ACTION_STANCE)[number]; approves: boolean }>;
+  choices: ReadonlyArray<{
+    label: string;
+    stance: typeof s.ACTION_STANCE[number];
+    approves: boolean;
+  }>;
 }
-
 export interface OpenedApproval {
   decisionId: string;
   /** The short human reference the bubble prints: `ap/0824-2`. */
   ref: string;
   messageId: string;
-  actions: ReadonlyArray<{ id: string; label: string; stance: (typeof s.ACTION_STANCE)[number] }>;
+  actions: ReadonlyArray<{
+    id: string;
+    label: string;
+    stance: typeof s.ACTION_STANCE[number];
+  }>;
 }
 
 /**
@@ -321,90 +311,104 @@ export interface OpenedApproval {
  * never collide in conversation. Counted within the day rather than globally,
  * which is what makes the second half a small number instead of a serial.
  */
-export function nextApprovalRef(tx: Tx, now: Date): string {
+export async function nextApprovalRef(tx: Tx, now: Date): Promise<string> {
   const day = new Intl.DateTimeFormat("en-CA", {
     timeZone: s.APP_TZ,
     month: "2-digit",
-    day: "2-digit",
+    day: "2-digit"
   }).format(now).replace("-", "");
   const since = new Date(now.getTime() - 36 * 3600_000);
-  const today = tx
-    .select({ openedAt: s.decisions.openedAt })
-    .from(s.decisions)
-    .where(gte(s.decisions.openedAt, since))
-    .all();
-  const sameDay = today.filter((row) => day ===
-    new Intl.DateTimeFormat("en-CA", { timeZone: s.APP_TZ, month: "2-digit", day: "2-digit" })
-      .format(row.openedAt).replace("-", "")).length;
+  const today = await tx.select({
+    openedAt: s.decisions.openedAt
+  }).from(s.decisions).where(gte(s.decisions.openedAt, since));
+  const sameDay = today.filter(row => day === new Intl.DateTimeFormat("en-CA", {
+    timeZone: s.APP_TZ,
+    month: "2-digit",
+    day: "2-digit"
+  }).format(row.openedAt).replace("-", "")).length;
   return `ap/${day}-${sameDay + 1}`;
 }
-
-function nextRef(tx: Tx, now: Date): string {
+async function nextRef(tx: Tx, now: Date): Promise<string> {
   return nextApprovalRef(tx, now);
 }
-
-export function openApproval(db: Db, draft: ApprovalDraft, now = new Date()): OpenedApproval {
-  return db.transaction((tx) => {
+export async function openApproval(db: Db, draft: ApprovalDraft, now = new Date()): Promise<OpenedApproval> {
+  return db.transaction(async tx => {
     const decisionId = ulid();
-    tx.insert(s.entities).values({ id: decisionId, kind: "decision", createdAt: now, updatedAt: now }).run();
-    tx.insert(s.decisions)
-      .values({
-        id: decisionId,
-        subjectId: draft.conversationId,
-        title: draft.title,
-        ...(draft.why ? { body: draft.why } : {}),
-        state: "open",
-        blocking: true,
-        openedAt: now,
-      })
-      .run();
-
-    writePairs(tx, decisionId, "effect", draft.facts);
-    if (draft.hold?.trim()) narrate(tx, decisionId, "restraint", draft.hold.trim(), now);
+    await tx.insert(s.entities).values({
+      id: decisionId,
+      kind: "decision",
+      createdAt: now,
+      updatedAt: now
+    });
+    await tx.insert(s.decisions).values({
+      id: decisionId,
+      subjectId: draft.conversationId,
+      title: draft.title,
+      ...(draft.why ? {
+        body: draft.why
+      } : {}),
+      state: "open",
+      blocking: true,
+      openedAt: now
+    });
+    await writePairs(tx, decisionId, "effect", draft.facts);
+    if (draft.hold?.trim()) await narrate(tx, decisionId, "restraint", draft.hold.trim(), now);
 
     // Stored rather than re-derived: the count it is taken from moves every
     // time another decision opens, so a ref computed at read time would change
     // under a bubble that had already printed it.
-    const ref = nextRef(tx, now);
-    tx.insert(s.attributes)
-      .values({ id: ulid(), subjectId: decisionId, groupSlot: "meta", ordinal: 0, label: "ref", value: ref })
-      .run();
-
-    const actions = draft.choices.map((choice, ordinal) => {
-      const id = ulid();
-      tx.insert(s.actions)
-        .values({
-          id,
-          subjectId: decisionId,
-          decisionId,
-          ordinal,
-          label: choice.label,
-          stance: choice.stance,
-          // "resolve" rather than "tool_call". The effect a tool_call action
-          // describes is one the CLIENT fires; this one is already loaded in a
-          // suspended agent loop, and the button's whole job is to let it go.
-          // Writing it as tool_call would invite a second, unheld call.
-          effectKind: "resolve",
-          effect: { approves: choice.approves },
-          destructive: choice.stance === "danger",
-          createdAt: now,
-        })
-        .run();
-      return { id, label: choice.label, stance: choice.stance };
+    const ref = await nextRef(tx, now);
+    await tx.insert(s.attributes).values({
+      id: ulid(),
+      subjectId: decisionId,
+      groupSlot: "meta",
+      ordinal: 0,
+      label: "ref",
+      value: ref
     });
-
-    const messageId = append(
-      tx,
-      draft.conversationId,
-      { direction: "outbound", body: draft.title, sentBy: "agent" },
-      now,
-    );
-    tx.insert(s.agentTurns).values({ messageId, decisionId }).run();
-
-    return { decisionId, ref, messageId, actions };
+    const actions = await Promise.all(draft.choices.map(async (choice, ordinal) => {
+      const id = ulid();
+      await tx.insert(s.actions).values({
+        id,
+        subjectId: decisionId,
+        decisionId,
+        ordinal,
+        label: choice.label,
+        stance: choice.stance,
+        // "resolve" rather than "tool_call". The effect a tool_call action
+        // describes is one the CLIENT fires; this one is already loaded in a
+        // suspended agent loop, and the button's whole job is to let it go.
+        // Writing it as tool_call would invite a second, unheld call.
+        effectKind: "resolve",
+        effect: {
+          approves: choice.approves
+        },
+        destructive: choice.stance === "danger",
+        createdAt: now
+      });
+      return {
+        id,
+        label: choice.label,
+        stance: choice.stance
+      };
+    }));
+    const messageId = await append(tx, draft.conversationId, {
+      direction: "outbound",
+      body: draft.title,
+      sentBy: "agent"
+    }, now);
+    await tx.insert(s.agentTurns).values({
+      messageId,
+      decisionId
+    });
+    return {
+      decisionId,
+      ref,
+      messageId,
+      actions
+    };
   });
 }
-
 export type { ApprovalOutcome } from "../../shared/chat";
 
 /**
@@ -415,47 +419,42 @@ export type { ApprovalOutcome } from "../../shared/chat";
  * finds the decision already out of `open` and gets NoSuchDecisionError, which
  * the route turns into a 409 and the screen turns into a re-read.
  */
-export function settleApproval(
-  db: Db,
-  decisionId: string,
-  settlement: { actionId?: string; outcome: ApprovalOutcome; said?: string },
-  now = new Date(),
-): ApprovalOutcome {
-  return db.transaction((tx) => {
-    const open = tx
-      .select({ id: s.decisions.id })
-      .from(s.decisions)
-      .where(and(eq(s.decisions.id, decisionId), eq(s.decisions.state, "open")))
-      .get();
+export async function settleApproval(db: Db, decisionId: string, settlement: {
+  actionId?: string;
+  outcome: ApprovalOutcome;
+  said?: string;
+}, now = new Date()): Promise<ApprovalOutcome> {
+  return db.transaction(async tx => {
+    const open = (await tx.select({
+      id: s.decisions.id
+    }).from(s.decisions).where(and(eq(s.decisions.id, decisionId), eq(s.decisions.state, "open"))))[0];
     if (!open) throw new NoSuchDecisionError(decisionId);
-
-    tx.update(s.decisions)
-      .set({
-        // A decline is an answer, not an absence: it resolves. Only the clock
-        // running out leaves it unanswered.
-        state: settlement.outcome === "expired" ? "expired" : "resolved",
-        resolvedAt: now,
-        resolvedBy: settlement.outcome === "expired" ? "timeout" : "user",
-        ...(settlement.actionId ? { chosenActionId: settlement.actionId } : {}),
-      })
-      .where(eq(s.decisions.id, decisionId))
-      .run();
-
+    await tx.update(s.decisions).set({
+      // A decline is an answer, not an absence: it resolves. Only the clock
+      // running out leaves it unanswered.
+      state: settlement.outcome === "expired" ? "expired" : "resolved",
+      resolvedAt: now,
+      resolvedBy: settlement.outcome === "expired" ? "timeout" : "user",
+      ...(settlement.actionId ? {
+        chosenActionId: settlement.actionId
+      } : {})
+    }).where(eq(s.decisions.id, decisionId));
     if (settlement.actionId) {
-      tx.update(s.actions)
-        .set({ invokedAt: now, invokedBy: "user", invokeState: "ok" })
-        .where(eq(s.actions.id, settlement.actionId))
-        .run();
+      await tx.update(s.actions).set({
+        invokedAt: now,
+        invokedBy: "user",
+        invokeState: "ok"
+      }).where(eq(s.actions.id, settlement.actionId));
     }
     // The bubble's closing line, in the `outcome` slot the whole product uses
     // for "what followed once a decision was settled". Written now with what is
     // certainly true — who chose what, and when — and appended to by
     // `noteApprovalOutcome` once the call it released has actually run.
     if (settlement.said) {
-      clearSlot(tx, decisionId, "outcome");
-      narrate(tx, decisionId, "outcome", settlement.said, now);
+      await clearSlot(tx, decisionId, "outcome");
+      await narrate(tx, decisionId, "outcome", settlement.said, now);
     }
-    touch(tx, decisionId, now);
+    await touch(tx, decisionId, now);
     return settlement.outcome;
   });
 }
@@ -467,18 +466,21 @@ export function settleApproval(
  * post `{approved: true}` for a button labelled "Not this one" is a screen that
  * can write the wrong answer into a record of what you chose.
  */
-export function readChoice(
-  db: Db,
-  actionId: string,
-): { decisionId: string; approves: boolean; label: string } | undefined {
-  const row = db
-    .select({ decisionId: s.actions.decisionId, effect: s.actions.effect, label: s.actions.label })
-    .from(s.actions)
-    .where(eq(s.actions.id, actionId))
-    .get();
+export async function readChoice(db: Db, actionId: string): Promise<{ decisionId: string; approves: boolean; label: string } | undefined> {
+  const row = (await db.select({
+    decisionId: s.actions.decisionId,
+    effect: s.actions.effect,
+    label: s.actions.label
+  }).from(s.actions).where(eq(s.actions.id, actionId)))[0];
   if (!row?.decisionId) return undefined;
-  const effect = row.effect as { approves?: unknown };
-  return { decisionId: row.decisionId, approves: effect.approves === true, label: row.label };
+  const effect = row.effect as {
+    approves?: unknown;
+  };
+  return {
+    decisionId: row.decisionId,
+    approves: effect.approves === true,
+    label: row.label
+  };
 }
 
 /**
@@ -490,36 +492,29 @@ export function readChoice(
  * settle time would have the transcript claim an outcome it was still waiting
  * on — which is the exact failure the approval exists to prevent.
  */
-export function noteApprovalOutcome(db: Db, decisionId: string, followed: string, now = new Date()): void {
+export async function noteApprovalOutcome(db: Db, decisionId: string, followed: string, now = new Date()): Promise<void> {
   const said = followed.trim();
   if (!said) return;
-  db.transaction((tx) => {
-    const existing = tx
-      .select({ text: s.narratives.text, ordinal: s.narratives.ordinal })
-      .from(s.narratives)
-      .where(and(eq(s.narratives.subjectId, decisionId), eq(s.narratives.slot, "outcome")))
-      .orderBy(desc(s.narratives.ordinal))
-      .limit(1)
-      .get();
-    narrate(tx, decisionId, "outcome", said, now, (existing?.ordinal ?? -1) + 1);
-    touch(tx, decisionId, now);
+  await db.transaction(async tx => {
+    const existing = (await tx.select({
+      text: s.narratives.text,
+      ordinal: s.narratives.ordinal
+    }).from(s.narratives).where(and(eq(s.narratives.subjectId, decisionId), eq(s.narratives.slot, "outcome"))).orderBy(desc(s.narratives.ordinal)).limit(1))[0];
+    await narrate(tx, decisionId, "outcome", said, now, (existing?.ordinal ?? -1) + 1);
+    await touch(tx, decisionId, now);
   });
 }
 
 /**
  * Mark that voice has been invoked for a conversation, setting its model.
  */
-export function markConversationVoiceInvoked(
+export async function markConversationVoiceInvoked(
   db: Db,
   conversationId: string,
   model = "models/gemini-3.8-live-extended-thinking",
-): void {
-  db.update(s.conversations)
-    .set({
-      voiceInvoked: true,
-      model,
-    })
-    .where(eq(s.conversations.id, conversationId))
-    .run();
+): Promise<void> {
+  await db.update(s.conversations).set({
+    voiceInvoked: true,
+    model,
+  }).where(eq(s.conversations.id, conversationId));
 }
-

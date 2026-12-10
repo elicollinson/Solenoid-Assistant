@@ -320,7 +320,7 @@ export class SessionCoordinator {
       if (pending.timer) clearTimeout(pending.timer);
       entry.blockingByInterruptId.delete(interruptId);
       try {
-        this.approvalStore.settle({
+        await this.approvalStore.settle({
           approvalId: pending.decisionId,
           outcome: "expired",
           chosenId: null,
@@ -360,7 +360,7 @@ export class SessionCoordinator {
     actionId: string,
     options?: { now?: Date },
   ): Promise<AnswerDecisionResult> {
-    const found = this.approvalStore.findByChoiceId(actionId);
+    const found = await this.approvalStore.findByChoiceId(actionId);
     if (!found) {
       throw new NoSuchDecisionError(actionId);
     }
@@ -427,7 +427,7 @@ export class SessionCoordinator {
 
     // Atomically settle in SQLite BEFORE any await so concurrent double-clicks
     // cannot both pass the open check.
-    this.approvalStore.settle({
+    await this.approvalStore.settle({
       approvalId: record.id,
       outcome,
       chosenId: choice.id,
@@ -515,8 +515,8 @@ export class SessionCoordinator {
     const rechecked = await this.broker.recheckAndAuthorize({
       choiceId: actionId,
       now,
-      resolvePermission: (toolName, _capability, latestRecord) =>
-        this.resolveLivePermission(toolName, latestRecord),
+      resolvePermission: async (toolName, _capability, latestRecord) =>
+        await this.resolveLivePermission(toolName, latestRecord),
       resolveTool: async (toolName) => {
         const tool = await this.resolveExecutableTool(toolName, conversationId);
         if (!tool) return undefined;
@@ -598,11 +598,11 @@ export class SessionCoordinator {
     }
   }
 
-  private resolveLivePermission(toolName: string, record: ApprovalRecord): PermissionMode {
+  private async resolveLivePermission(toolName: string, record: ApprovalRecord): Promise<PermissionMode> {
     const personRules: PermissionRules | undefined =
       this.providedHarness?.settings.approvals.rules ?? this.defaultHarness?.settings.approvals.rules;
 
-    const globalRows = this.db
+    const globalRows = await this.db
       .select({
         capability: s.workflowPermissions.capability,
         mode: s.workflowPermissions.mode,
@@ -613,8 +613,7 @@ export class SessionCoordinator {
           isNull(s.workflowPermissions.workflowId),
           isNull(s.workflowPermissions.retiredAt),
         ),
-      )
-      .all();
+      );
 
     const globalRules: Record<string, PermissionMode> = {};
     for (const row of globalRows) {
@@ -625,7 +624,7 @@ export class SessionCoordinator {
     const workflowId =
       typeof record.scope?.workflowId === "string" ? record.scope.workflowId : undefined;
     if (workflowId) {
-      const wfRows = this.db
+      const wfRows = await this.db
         .select({
           capability: s.workflowPermissions.capability,
           mode: s.workflowPermissions.mode,
@@ -636,8 +635,7 @@ export class SessionCoordinator {
             eq(s.workflowPermissions.workflowId, workflowId),
             isNull(s.workflowPermissions.retiredAt),
           ),
-        )
-        .all();
+        );
       workflowRules = {};
       for (const row of wfRows) {
         workflowRules[row.capability] = row.mode;
@@ -781,7 +779,7 @@ export class SessionCoordinator {
       abortOnWriteQuarantine: baseProfile.abortOnWriteQuarantine ?? true,
       onToolSettled: async (info) => {
         await baseProfile.onToolSettled?.(info);
-        this.handleToolSettled(entry, info);
+        await this.handleToolSettled(entry, info);
       },
       ...(baseProfile.subagentApproval === "defer" && !baseProfile.onSubagentDefer
         ? {
@@ -819,7 +817,7 @@ export class SessionCoordinator {
     return entry;
   }
 
-  private runSessionTurn(
+  private async runSessionTurn(
     entry: ConversationEntry,
     execute: (onEvent: (event: AGUIEvent) => void, signal: AbortSignal) => Promise<string>,
   ): Promise<void> {
@@ -829,7 +827,7 @@ export class SessionCoordinator {
     entry.inFlightCount++;
     // Chat goes first: while a turn runs here, the worker's workflow queue
     // claims nothing new. Never allowed to fail the turn it is making room for.
-    this.chatHold(entry.conversationId, true);
+    await this.chatHold(entry.conversationId, true);
 
     const bufferedTerminal: ChatEvent[] = [];
 
@@ -842,7 +840,7 @@ export class SessionCoordinator {
         aguiEvent.type === EventType.RUN_FINISHED &&
         aguiEvent.outcome?.type === "interrupt"
       ) {
-        this.prepareBlockingApprovals(entry, aguiEvent.outcome.interrupts);
+        void this.prepareBlockingApprovals(entry, aguiEvent.outcome.interrupts);
       }
 
       const rawEvents = entry.translator.push(aguiEvent);
@@ -890,10 +888,10 @@ export class SessionCoordinator {
           }
         },
       )
-      .finally(() => {
+      .finally(async () => {
         entry.activeAborts.delete(abort);
         entry.inFlightCount--;
-        if (entry.inFlightCount <= 0) this.chatHold(entry.conversationId, false);
+        if (entry.inFlightCount <= 0) await this.chatHold(entry.conversationId, false);
         if (!entry.closed && bufferedTerminal.length) {
           this.broadcast(entry.conversationId, bufferedTerminal);
         }
@@ -901,10 +899,10 @@ export class SessionCoordinator {
       });
   }
 
-  private chatHold(conversationId: string, hold: boolean): void {
+  private async chatHold(conversationId: string, hold: boolean): Promise<void> {
     try {
-      if (hold) holdForChat(this.db, conversationId);
-      else releaseForChat(this.db, conversationId);
+      if (hold) await holdForChat(this.db, conversationId);
+      else await releaseForChat(this.db, conversationId);
     } catch (error) {
       log.warn("could not mark the chat turn for the workflow queue", {
         conversationId,
@@ -959,10 +957,10 @@ export class SessionCoordinator {
     }
   }
 
-  private prepareBlockingApprovals(
+  private async prepareBlockingApprovals(
     entry: ConversationEntry,
     interrupts: readonly Interrupt[],
-  ): void {
+  ): Promise<void> {
     const snap = entry.translator.snapshot();
     const said = snap?.said.at(-1)?.trim() || snap?.streamingText.trim() || undefined;
     const pendingById = new Map(
@@ -990,7 +988,7 @@ export class SessionCoordinator {
         { id: mintOpaqueChoiceId(), label: "Not this one", stance: "quiet", approves: false },
       ];
 
-      const record = this.approvalStore.create({
+      const record = await this.approvalStore.create({
         mode: "blocking",
         tool,
         capability,
@@ -1006,7 +1004,7 @@ export class SessionCoordinator {
           interruptId: interrupt.id,
           toolCallId,
         },
-        expiresAt: new Date(Date.now() + this.approvalTimeoutMs).toISOString(),
+        expiresAt: new Date(new Date().getTime() + this.approvalTimeoutMs).toISOString(),
       });
 
       const pendingApproval: PendingBlockingApproval = {
@@ -1045,7 +1043,7 @@ export class SessionCoordinator {
     if (!pending || pending.decisionId !== decisionId) return;
 
     try {
-      this.approvalStore.settle({
+      await this.approvalStore.settle({
         approvalId: decisionId,
         outcome: "expired",
         chosenId: null,
@@ -1129,7 +1127,7 @@ export class SessionCoordinator {
     return verdict;
   }
 
-  private handleToolSettled(entry: ConversationEntry, info: ToolSettledInfo): void {
+  private async handleToolSettled(entry: ConversationEntry, info: ToolSettledInfo): Promise<void> {
     const decisionId = entry.decisionIdByToolCallId.get(info.toolCallId);
     if (!decisionId) return;
     entry.decisionIdByToolCallId.delete(info.toolCallId);
@@ -1139,7 +1137,7 @@ export class SessionCoordinator {
 
     const called = displayName(info.tool);
     if (info.responseQuarantined || info.outcome.quarantined) {
-      this.approvalStore.recordExecution(
+      await this.approvalStore.recordExecution(
         decisionId,
         { status: "response_quarantined", durationMs: info.durationMs },
         `${called} ran and finished, but its response was quarantined.`,
@@ -1148,7 +1146,7 @@ export class SessionCoordinator {
     }
 
     if (info.outcome.ok) {
-      this.approvalStore.recordExecution(
+      await this.approvalStore.recordExecution(
         decisionId,
         { status: "ok", durationMs: info.durationMs },
         `${called} ran and finished.`,
@@ -1157,7 +1155,7 @@ export class SessionCoordinator {
     }
 
     const errText = info.outcome.error ?? info.outcome.output;
-    this.approvalStore.recordExecution(
+    await this.approvalStore.recordExecution(
       decisionId,
       { status: "failed", error: errText, durationMs: info.durationMs },
       `${called} was allowed and failed: ${errText}`,

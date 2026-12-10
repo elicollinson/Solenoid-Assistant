@@ -8,6 +8,7 @@ import { hash, HistoryConflict } from "../writeHistory/history";
 import { snapshot } from "../writeHistory/files";
 import type { HistoryRuntime } from "../writeHistory/runtime";
 import { synthesisSchema, validateSynthesis } from "./dreamSynthesis";
+import { rawGet, rawRun } from "../db/raw";
 
 export interface NeighborResult { status: "ready" | "unavailable"; candidates: { id: string; sourceSha256: string; score: number }[] }
 export type DreamNeighbors = (id: string, hash: string, limit: number) => NeighborResult | Promise<NeighborResult>;
@@ -142,8 +143,8 @@ export async function selectGroups(runtime: HistoryRuntime, neighbors: DreamNeig
   const memories = await loadMemories(runtime.root);
   const eligible = [...memories].filter(([, m]) => isEligible(m)).map(([id]) => id).sort();
   const eligibleIds = new Set(eligible);
-  const db = runtime.history.db.$client;
-  const checkpoint = db.query("SELECT cursor FROM dream_checkpoints WHERE root=?").get(runtime.root) as { cursor: number } | null;
+  const db = runtime.history.db;
+  const checkpoint = await rawGet<{ cursor: number }>(db, "SELECT cursor FROM dream_checkpoints WHERE root=?", [runtime.root]);
   const offset = (checkpoint?.cursor ?? 0) % Math.max(1, eligible.length);
   const seeds = [...eligible.slice(offset), ...eligible.slice(0, offset)].slice(0, 12);
   // A memory goes to one group a run. Groups that share members become
@@ -169,7 +170,7 @@ export async function selectGroups(runtime: HistoryRuntime, neighbors: DreamNeig
     else if (prepared.status === "ready" && groupChars(prepared.group) > MAX_GROUP_CHARS) oversized++;
     else if (prepared.status === "ready") { groups.push(prepared.group); for (const member of ids) taken.add(member); }
   }
-  db.query("INSERT INTO dream_checkpoints(root,cursor) VALUES(?,?) ON CONFLICT(root) DO UPDATE SET cursor=excluded.cursor")
-    .run(runtime.root, (offset + seeds.length) % Math.max(1, eligible.length));
+  await rawRun(db, "INSERT INTO dream_checkpoints(root,cursor) VALUES(?,?) ON CONFLICT(root) DO UPDATE SET cursor=excluded.cursor",
+    [runtime.root, (offset + seeds.length) % Math.max(1, eligible.length)]);
   return { groups, seeds: seeds.length, unavailable, uncertain, unchanged, oversized };
 }

@@ -74,7 +74,7 @@ describe("tool surface", () => {
   });
 
   test("every tool produces a JSON schema the model can be shown, and says what it is for", () => {
-    for (const tool of tools.all) {
+    for (const tool of tools) {
       const params = tool.definition.function.parameters as { type?: string; properties?: object };
       expect(params.type).toBe("object");
       expect(Object.keys(params.properties ?? {}).length).toBeGreaterThan(0);

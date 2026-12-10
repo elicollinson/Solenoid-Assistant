@@ -51,14 +51,13 @@ function configuredChatModel(): string | null {
 }
 
 /** Whether an id names a chat at all — a 404 rather than an empty transcript. */
-function exists(db: Db, id: string): boolean {
-  return Boolean(
-    db
-      .select({ id: schema.conversations.id })
-      .from(schema.conversations)
-      .where(and(eq(schema.conversations.id, id), eq(schema.conversations.channel, "agent_chat")))
-      .get(),
-  );
+async function exists(db: Db, id: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: schema.conversations.id })
+    .from(schema.conversations)
+    .where(and(eq(schema.conversations.id, id), eq(schema.conversations.channel, "agent_chat")))
+    .limit(1);
+  return Boolean(row);
 }
 
 /** One SSE frame. Named so a client can switch on the name before parsing. */
@@ -93,9 +92,9 @@ export function createChatRoutes(
     )
     .post(
       "/api/chat",
-      ({ set }) => {
+      async ({ set }) => {
         set.status = 201;
-        return { conversationId: blankConversation(resolveDb()) };
+        return { conversationId: await blankConversation(resolveDb()) };
       },
       {
         detail: { summary: "Start a conversation. It names itself from the first thing you say." },
@@ -113,11 +112,11 @@ export function createChatRoutes(
     )
     .get(
       "/api/chat/:id",
-      ({ params, query, set }) => {
+      async ({ params, query, set }) => {
         const db = resolveDb();
-        const id = params.id === "latest" ? latestConversation(db) : params.id;
-        const chat = loadChat(db, id, new Date(), asked(query));
-        if (!chat.turns.length && !exists(db, id)) {
+        const id = params.id === "latest" ? await latestConversation(db) : params.id;
+        const chat = await loadChat(db, id, new Date(), asked(query));
+        if (!chat.turns.length && !await exists(db, id)) {
           set.status = 404;
           return { error: `No conversation with id ${id}` };
         }
@@ -131,10 +130,10 @@ export function createChatRoutes(
     )
     .get(
       "/api/chat/:id/stream",
-      ({ params, request, set }) => {
+      async ({ params, request, set }) => {
         const db = resolveDb();
-        const conversationId = params.id === "latest" ? latestConversation(db) : params.id;
-        if (!exists(db, conversationId)) {
+        const conversationId = params.id === "latest" ? await latestConversation(db) : params.id;
+        if (!await exists(db, conversationId)) {
           set.status = 404;
           return { error: `No conversation with id ${conversationId}` };
         }
@@ -221,8 +220,8 @@ export function createChatRoutes(
       "/api/chat/:id/messages",
       async ({ params, body, set }) => {
         const db = resolveDb();
-        const conversationId = params.id === "latest" ? latestConversation(db) : params.id;
-        if (!exists(db, conversationId)) {
+        const conversationId = params.id === "latest" ? await latestConversation(db) : params.id;
+        if (!await exists(db, conversationId)) {
           set.status = 404;
           return { error: `No conversation with id ${conversationId}` };
         }
@@ -275,8 +274,8 @@ export function createChatRoutes(
       "/api/chat/:id/cancel",
       async ({ params, set }) => {
         const db = resolveDb();
-        const conversationId = params.id === "latest" ? latestConversation(db) : params.id;
-        if (!exists(db, conversationId)) {
+        const conversationId = params.id === "latest" ? await latestConversation(db) : params.id;
+        if (!await exists(db, conversationId)) {
           set.status = 404;
           return { error: `No conversation with id ${conversationId}` };
         }
@@ -295,7 +294,7 @@ export function createChatRoutes(
           if (useCoordinator) {
             return await coordinatorFor().answerDecision(body.actionId);
           }
-          return answerApproval(resolveDb(), body.actionId);
+          return await answerApproval(resolveDb(), body.actionId);
         } catch (error) {
           if (
             error instanceof NoSuchDecisionError ||
@@ -343,8 +342,8 @@ export function createChatRoutes(
       async open(ws) {
         const db = resolveDb();
         const conversationId =
-          ws.data.params.id === "latest" ? latestConversation(db) : ws.data.params.id;
-        if (!exists(db, conversationId)) {
+          ws.data.params.id === "latest" ? await latestConversation(db) : ws.data.params.id;
+        if (!await exists(db, conversationId)) {
           ws.send(
             JSON.stringify({ type: "error", message: `No conversation with id ${conversationId}` }),
           );

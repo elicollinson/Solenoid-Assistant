@@ -32,19 +32,19 @@ export function collectionWriteTool(db: Db) {
       contentCard: contentCardSchema,
       collection: z.enum(COLLECTIONS).describe("book, movie, tv, game or music."),
     }),
-    execute: (input) => {
+    execute: async (input) => {
       const { filename, date, path, ...rest } = input;
       if (filename !== undefined && date !== undefined && path !== undefined) {
-        return saveExtractedCollectionItem(db, { ...rest, filename, date, path });
+        return await saveExtractedCollectionItem(db, { ...rest, filename, date, path });
       }
-      const row = record("photos", input.uuid, db);
+      const row = await record("photos", input.uuid, db);
       const photo = row?.payload ? photoSchema.safeParse(row.payload) : undefined;
       if (!row?.payload || !photo?.success) {
         throw new Error(
           `There is no collected screenshot with uuid ${input.uuid}. Use the uuid given with the image, exactly.`,
         );
       }
-      return saveExtractedCollectionItem(db, {
+      return await saveExtractedCollectionItem(db, {
         ...rest,
         filename: filename ?? photo.data.filename,
         date: date ?? photo.data.date,

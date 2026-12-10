@@ -1,11 +1,11 @@
 // The supertype. Every citable, linkable, narratable thing gets a row here
 // first, and each domain table's primary key is also a foreign key into it.
-import { index, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, pgTable, text } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { check } from "drizzle-orm/sqlite-core";
+import { check } from "drizzle-orm/pg-core";
 import { ENTITY_KIND, inList, ts, tsReq } from "./_shared";
 
-export const entities = sqliteTable("entities", {
+export const entities = pgTable("entities", {
   id: text().primaryKey(),
   kind: text({ enum: ENTITY_KIND }).notNull(),
   createdAt: tsReq(),

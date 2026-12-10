@@ -5,6 +5,7 @@ import {
 import { privateSourceContext } from "../core/privateSourceContext";
 import { readFile } from "node:fs/promises";
 import { getDb, type Db } from "../db";
+import { rawGet, rawRun } from "../db/raw";
 import {
   assetPath,
   finishCandidate,
@@ -54,9 +55,11 @@ const descriptionSchema = z.object({
   prominentText: z.array(z.string()),
 });
 export async function classifyCandidate(row: Candidate, db: Db) {
-  const ref = db.$client
-    .query("SELECT payload FROM source_photo_candidates WHERE hash=? LIMIT 1")
-    .get(row.hash) as { payload: string } | null;
+  const ref = await rawGet<{ payload: string }>(
+    db,
+    "SELECT payload FROM source_photo_candidates WHERE hash=? LIMIT 1",
+    [row.hash],
+  );
   if (!ref) throw new Error("Candidate metadata absent");
   const photo = photoSchema.parse(JSON.parse(ref.payload));
   const file = assetPath(row.hash, row.extension, true);
@@ -106,21 +109,22 @@ export async function consumeScreenshot(
   classify = classifyCandidate,
 ): Promise<boolean> {
   await purgeStaging(db);
-  const now = Date.now();
-  const row = db.$client.transaction(() => {
-    const next = db.$client
-      .query(
-        "SELECT * FROM source_candidates WHERE status IN ('pending','failed','processing') AND (retry_at<=? OR attempts>=?) AND lease_until<? ORDER BY created_at LIMIT 1",
-      )
-      .get(now, MAX_CLASSIFICATION_ATTEMPTS, now) as Candidate | null;
+  const now = new Date();
+  const row = await db.transaction(async (tx) => {
+    const dbx = tx as unknown as Db;
+    const next = await rawGet<Candidate>(
+      dbx,
+      "SELECT * FROM source_candidates WHERE status IN ('pending','failed','processing') AND (retry_at<=? OR attempts>=?) AND lease_until<? ORDER BY created_at LIMIT 1",
+      [now, MAX_CLASSIFICATION_ATTEMPTS, now],
+    );
     if (next)
-      db.$client
-        .query(
-          "UPDATE source_candidates SET status='processing',lease_until=?,attempts=attempts+? WHERE hash=?",
-        )
-        .run(now + 30 * 60_000, next.attempts < MAX_CLASSIFICATION_ATTEMPTS ? 1 : 0, next.hash);
+      await rawRun(
+        dbx,
+        "UPDATE source_candidates SET status='processing',lease_until=?,attempts=attempts+? WHERE hash=?",
+        [new Date(now.getTime() + 30 * 60_000), next.attempts < MAX_CLASSIFICATION_ATTEMPTS ? 1 : 0, next.hash],
+      );
     return next;
-  })();
+  });
   if (!row) return false;
   const discardExhausted = async () => {
     // Reuse terminal cleanup: delete bytes and metadata, but mark it an error
@@ -158,11 +162,11 @@ export async function consumeScreenshot(
     if (modelUnavailable(error)) {
       // Not this screenshot's failure: hand back the attempt the claim took and
       // wait for the host, so an outage cannot exhaust the queue.
-      db.$client
-        .query(
-          "UPDATE source_candidates SET status='failed',lease_until=0,retry_at=?,attempts=max(attempts-1,0) WHERE hash=?",
-        )
-        .run(Date.now() + UNAVAILABLE_RETRY_MS, row.hash);
+      await rawRun(
+        db,
+        "UPDATE source_candidates SET status='failed',lease_until=?,retry_at=?,attempts=max(attempts-1,0) WHERE hash=?",
+        [new Date(0), new Date(Date.now() + UNAVAILABLE_RETRY_MS), row.hash],
+      );
       log.warn("Screenshot classification waiting on the model host; attempt not counted", {
         component: "source-consumer",
       });
@@ -173,15 +177,11 @@ export async function consumeScreenshot(
       return true;
     }
     // No OCR, image bytes, or provider error payloads in durable queue errors.
-    db.$client
-      .query(
-        "UPDATE source_candidates SET status='failed',lease_until=0,retry_at=? WHERE hash=?",
-      )
-      .run(
-        Date.now() +
-          Math.min(3600_000, 60_000 * 2 ** Math.min(row.attempts, 6)),
-        row.hash,
-      );
+    await rawRun(
+      db,
+      "UPDATE source_candidates SET status='failed',lease_until=?,retry_at=? WHERE hash=?",
+      [new Date(0), new Date(Date.now() + Math.min(3600_000, 60_000 * 2 ** Math.min(row.attempts, 6))), row.hash],
+    );
     log.warn("Screenshot collection classification failed; retry scheduled", {
       component: "source-consumer",
     });

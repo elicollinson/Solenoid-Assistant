@@ -57,8 +57,8 @@ const MIME: Record<string, string> = {
 };
 
 /** A collected screenshot, as the source store holds it. */
-export function collectedPhoto(db: Db, uuid: string) {
-  const row = record("photos", uuid, db);
+export async function collectedPhoto(db: Db, uuid: string) {
+  const row = await record("photos", uuid, db);
   if (!row?.payload) return undefined;
   const photo = photoSchema.safeParse(row.payload);
   if (!photo.success) return undefined;
@@ -86,9 +86,9 @@ export function photoResolver(db: Db): ResolverRegistration {
     );
   return {
     media: ["image"],
-    exists: (ref) => collectedPhoto(db, ref.id) !== undefined,
+    exists: async (ref) => (await collectedPhoto(db, ref.id)) !== undefined,
     resolve: async (ref): Promise<Resolved> => {
-      const photo = collectedPhoto(db, ref.id);
+      const photo = await collectedPhoto(db, ref.id);
       if (!photo) throw missing(ref);
       let bytes: Buffer;
       try {
@@ -129,16 +129,16 @@ export function photoResolver(db: Db): ResolverRegistration {
  * makes no trace spans and what it leaves behind is marked private.
  */
 export function messageRangeResolver(read: ReadMessages = readAllTrustedMessageWindow): ResolverRegistration {
-  const find = (ref: Reference) => {
+  const find = async (ref: Reference) => {
     const range = parseRangeId(ref.id);
-    const messages = range ? rangeMessages(read, range) : [];
+    const messages = range ? await rangeMessages(read, range) : [];
     return range && messages.length ? { range, messages } : undefined;
   };
   return {
     media: ["text"],
-    exists: (ref) => find(ref) !== undefined,
+    exists: async (ref) => (await find(ref)) !== undefined,
     resolve: async (ref): Promise<Resolved> => {
-      const found = find(ref);
+      const found = await find(ref);
       if (!found) {
         throw new ReferenceResolutionError("missing", ref, `${describeReference(ref)} has no messages in the collected store any more`);
       }

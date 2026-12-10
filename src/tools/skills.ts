@@ -156,8 +156,8 @@ export function skillsGroup(context: ToolGroupContext) {
             .optional()
             .describe("Include disabled skills too (defaults to false)"),
         }),
-        execute: ({ includeDisabled }) => ({
-          skills: listSkills(context.db, { includeDisabled: Boolean(includeDisabled) }).map(
+        execute: async ({ includeDisabled }) => ({
+          skills: (await listSkills(context.db, { includeDisabled: Boolean(includeDisabled) })).map(
             (skill) => ({
               slug: skill.slug,
               title: skill.title,
@@ -182,8 +182,8 @@ export function skillsGroup(context: ToolGroupContext) {
           slug: slugSchema.describe("Slug of the skill to inspect"),
           includeDisabled: z.boolean().optional(),
         }),
-        execute: ({ slug, includeDisabled }) => {
-          const skill = getSkillBySlug(context.db, slug, {
+        execute: async ({ slug, includeDisabled }) => {
+          const skill = await getSkillBySlug(context.db, slug, {
             includeDisabled: Boolean(includeDisabled),
           });
           if (!skill) {
@@ -238,8 +238,8 @@ export function skillsGroup(context: ToolGroupContext) {
             .describe("Expose as /<slug> in the chat slash picker (defaults to true)"),
           ...unattendedFields,
         }),
-        execute: (args) => {
-          const created = createSkill(context.db, args);
+        execute: async (args) => {
+          const created = await createSkill(context.db, args);
           return {
             created: true,
             slug: created.slug,
@@ -266,8 +266,8 @@ export function skillsGroup(context: ToolGroupContext) {
           enabled: z.boolean().optional(),
           ...unattendedFields,
         }),
-        execute: ({ slug, ...patch }) => {
-          const updated = updateSkill(context.db, slug, patch);
+        execute: async ({ slug, ...patch }) => {
+          const updated = await updateSkill(context.db, slug, patch);
           return {
             updated: true,
             slug: updated.slug,

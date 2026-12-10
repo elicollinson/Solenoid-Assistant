@@ -99,17 +99,17 @@ export class NotWaitingError extends Error {
  * with nothing released reads correctly on the next page load, where the
  * reverse — a write let through and never recorded — does not.
  */
-export function answerApproval(db: Db, actionId: string, now = new Date()): {
+export async function answerApproval(db: Db, actionId: string, now = new Date()): Promise<{
   decisionId: string;
   outcome: ApprovalOutcome;
-} {
-  const choice = readChoice(db, actionId);
+}> {
+  const choice = await readChoice(db, actionId);
   if (!choice) throw new NoSuchDecisionError(actionId);
   const outcome: ApprovalOutcome = choice.approves ? "approved" : "declined";
   // The first half of the outcome line, and all of it that is certainly true
   // right now. The second half — what the call actually did — is appended by
   // `noteApprovalOutcome` once it has returned.
-  settleApproval(
+  await settleApproval(
     db,
     choice.decisionId,
     { actionId, outcome, said: `You said "${choice.label}", ${clock(now)}.` },
@@ -165,8 +165,8 @@ export async function* runChatTurn(
   // accurate and completely unanswerable.
   let said: string | undefined;
 
-  appendUserMessage(db, conversationId, text, now);
-  const history = transcript(db, conversationId, now);
+  await appendUserMessage(db, conversationId, text, now);
+  const history = await transcript(db, conversationId, now);
 
   const turn = {
     conversationId,
@@ -180,13 +180,13 @@ export async function* runChatTurn(
       emit(event);
     },
     decide: (request: ApprovalRequest) => ask(db, conversationId, request, said, emit, approvalMs),
-    settled(
+    async settled(
       decisionId: string,
       error: string | null,
       called: string,
       completion?: "response_quarantined",
     ) {
-      noteApprovalOutcome(
+      await noteApprovalOutcome(
         db,
         decisionId,
         completion === "response_quarantined"
@@ -206,7 +206,7 @@ export async function* runChatTurn(
     const body = await agent.runMessages(history);
     const toolSummary = summarize(calls);
     const note = noteFor(opened);
-    const messageId = appendAgentMessage(db, conversationId, body, { toolSummary, note }, new Date());
+    const messageId = await appendAgentMessage(db, conversationId, body, { toolSummary, note }, new Date());
     emit({ type: "message", messageId, body, note, toolSummary });
   })
     .catch((error: unknown) => {
@@ -248,7 +248,7 @@ async function ask(
 ): Promise<ApprovalDecision> {
   const title = askTitle(request, said);
   const facts = factsFor(request);
-  const opened = openApproval(db, {
+  const opened = await openApproval(db, {
     conversationId,
     title,
     // What the tool says it does, as the reason this is being asked at all. It
@@ -303,7 +303,7 @@ async function ask(
     // carried it. An expiry has nobody to write it down, so it is done here.
     if (outcome === "expired") {
       try {
-        settleApproval(db, opened.decisionId, { outcome: "expired" });
+        await settleApproval(db, opened.decisionId, { outcome: "expired" });
       } catch (error) {
         // The answer and the clock raced and the answer won. Its settlement
         // stands; ours would overwrite a real choice with "no answer".
@@ -400,8 +400,8 @@ function noteFor(opened: ReadonlySet<string>): string | null {
  * you typed is `operator`; what the agent said is `agent`; neither aborts the
  * run on a flag, and both are still looked at and recorded.
  */
-function transcript(db: Db, conversationId: string, now: Date): ChatMessage[] {
-  const chat = loadChat(db, conversationId, now);
+async function transcript(db: Db, conversationId: string, now: Date): Promise<ChatMessage[]> {
+  const chat = await loadChat(db, conversationId, now);
   return chat.turns.slice(-HISTORY_TURNS).map((row): ChatMessage => {
     if (row.by === "user") return { role: "user", content: row.body, origin: "operator" };
     // An answered approval reads back as one line, so the agent knows it asked

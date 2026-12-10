@@ -13,7 +13,7 @@
 // A screen that allowed the text writes no row. A row's run and session are
 // plain ids, not references, so the record outlives the run it was about.
 import { sql } from "drizzle-orm";
-import { check, index, integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { check, index, integer, real, pgTable, text } from "drizzle-orm/pg-core";
 import { inList, json, ts, tsReq } from "./_shared";
 
 /**
@@ -33,7 +33,7 @@ export type ScreeningOutcome = (typeof SCREENING_OUTCOME)[number];
 export const SCREENING_RESOLUTION = ["released", "skipped"] as const;
 export type ScreeningResolution = (typeof SCREENING_RESOLUTION)[number];
 
-export const screeningEvents = sqliteTable("screening_events", {
+export const screeningEvents = pgTable("screening_events", {
   id: text().primaryKey(),
   at: tsReq(),
   outcome: text({ enum: SCREENING_OUTCOME }).notNull(),

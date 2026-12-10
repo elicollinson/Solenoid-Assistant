@@ -9,15 +9,15 @@
 // Destructive, so it says what it will do and asks, unless you pass --yes.
 // Everything it removes is reproducible with `bun run db:seed`.
 import { createInterface } from "node:readline/promises";
-import { DEFAULT_DB_PATH, initDb } from "../src/db";
+import { DEFAULT_DATABASE_URL, initDb } from "../src/db";
 import { pruneUncataloguedWorkflows, uncataloguedWorkflows } from "../src/db/mutations/pruneWorkflows";
 
 const args = process.argv.slice(2);
 const assumeYes = args.includes("--yes") || args.includes("-y");
-const path = args.find((a) => !a.startsWith("-")) ?? DEFAULT_DB_PATH;
+const path = args.find((a) => !a.startsWith("-")) ?? DEFAULT_DATABASE_URL;
 
-const db = initDb(path);
-const doomed = uncataloguedWorkflows(db);
+const db = await initDb(path);
+const doomed = await uncataloguedWorkflows(db);
 
 if (doomed.length === 0) {
   console.log(`${path} — nothing to prune; every workflow on the list has code behind it.`);
@@ -44,7 +44,7 @@ if (!assumeYes) {
   }
 }
 
-const result = pruneUncataloguedWorkflows(db);
+const result = await pruneUncataloguedWorkflows(db);
 
 console.log(
   `\npruned ${path} — ${result.removed.length} workflows, ${result.runs} runs, ` +

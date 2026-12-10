@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 // Apply every pending migration to the database named by DATABASE_URL.
-import { DEFAULT_DB_PATH, createDb, runMigrations } from "../src/db";
+import { DEFAULT_DATABASE_URL, initDb, pingDb } from "../src/db";
+import { rawGet } from "../src/db/raw";
 import { ensureBuiltinSkills } from "../src/db/skills";
 import { linkCatalogSkills } from "../src/workflows/v2/link";
 import { configureLogging, flushLogs, log, shutdownLogging } from "../src/core/logger";
@@ -10,32 +11,25 @@ import { configureLogging, flushLogs, log, shutdownLogging } from "../src/core/l
 configureLogging({ service: "solenoid-migrate" });
 const migrations = log.child("migrate");
 
-const path = process.argv[2] ?? DEFAULT_DB_PATH;
-const db = createDb(path);
+const url = process.argv[2] ?? DEFAULT_DATABASE_URL;
+const db = await initDb(url);
 
-runMigrations(db);
-const seededSkills = ensureBuiltinSkills(db);
+const seededSkills = await ensureBuiltinSkills(db);
 // A catalogued workflow whose work is a skill is pointed at it, where its row
 // exists. Additive: one already linked is left alone.
-linkCatalogSkills(db);
+await linkCatalogSkills(db);
 
-const tables = db.$client
-  .query<{ n: number }, []>(
-    `SELECT COUNT(*) AS n FROM sqlite_master
-     WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-       AND name NOT LIKE '__drizzle%' AND name NOT LIKE 'search_%'`,
-  )
-  .get();
+const tables = await rawGet<{ n: number }>(db, `SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = 'public'`);
+const views = await rawGet<{ n: number }>(db, `SELECT COUNT(*) AS n FROM information_schema.views WHERE table_schema = 'public'`);
+const health = await pingDb(db);
 
-const views = db.$client
-  .query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'view'`)
-  .get();
-
-migrations.ok(`migrated ${path} - ${tables?.n ?? 0} tables, ${views?.n ?? 0} views`, {
-  database: path,
+migrations.ok(`migrated ${url} - ${tables?.n ?? 0} tables, ${views?.n ?? 0} views`, {
+  database: url,
   tables: tables?.n ?? 0,
   views: views?.n ?? 0,
   seededSkills: seededSkills.added,
+  pingOk: health.ok,
+  pingError: health.error,
 });
 db.$client.close();
 

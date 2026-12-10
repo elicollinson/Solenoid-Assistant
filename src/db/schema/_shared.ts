@@ -5,7 +5,7 @@
 // `enum` option narrows types but emits no constraint, so the pair is what
 // makes an invalid state impossible in both directions.
 import { sql, type SQL } from "drizzle-orm";
-import { integer, text } from "drizzle-orm/sqlite-core";
+import { boolean, jsonb, customType, timestamp } from "drizzle-orm/pg-core";
 
 /** The four states behind the design's Bauhaus marks, plus a quiet fifth. */
 export const STATE = ["attention", "running", "done", "failed", "idle"] as const;
@@ -67,12 +67,32 @@ export function inList(col: unknown, values: readonly string[]): SQL {
   return sql`${col} in ${sql.raw(`(${list})`)}`;
 }
 
-/** Unix milliseconds, UTC. Never a formatted string. */
-export const ts = () => integer({ mode: "timestamp_ms" });
-export const tsReq = () => integer({ mode: "timestamp_ms" }).notNull();
+/** Timestamptz. Never a formatted string. */
+export const ts = () => timestamp({ withTimezone: true, mode: "date" });
+export const tsReq = () => timestamp({ withTimezone: true, mode: "date" }).notNull();
 
-export const bool = () => integer({ mode: "boolean" }).notNull().default(false);
-export const boolTrue = () => integer({ mode: "boolean" }).notNull().default(true);
+export const bool = () => boolean().notNull().default(false);
+export const boolTrue = () => boolean().notNull().default(true);
 
-/** JSON held as TEXT. Read with json_extract() in SQL, typed in TS. */
-export const json = <T>() => text({ mode: "json" }).$type<T>();
+/** JSON held as JSONB. Read as a typed object, not a string. */
+export const json = <T>() => jsonb().$type<T>();
+
+/**
+ * Untyped pgvector column. Vector widths vary by provider/model (e.g. 768 for
+ * Gemini, 16-8192 for local models), so a single `vector` column with per-dimension
+ * partial HNSW indexes is used instead of per-dimension columns. The driver sends
+ * and receives the "[0.1,0.2,...]" text form; the database does the arithmetic.
+ */
+export const vector = () =>
+  customType<{ data: Float32Array; driverData: string; notNull: true }>({
+    dataType() {
+      return "vector";
+    },
+    toDriver(v) {
+      return `[${Array.from(v).join(",")}]`;
+    },
+    fromDriver(v) {
+      const s = typeof v === "string" ? v : String(v);
+      return Float32Array.from(s.slice(1, -1).split(",").filter(Boolean).map(Number));
+    },
+  })();

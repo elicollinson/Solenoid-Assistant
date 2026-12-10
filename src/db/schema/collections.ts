@@ -1,10 +1,10 @@
-import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { boolean, check, index, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
 import { COLLECTIONS } from "../../shared/collections";
 import type { ClassificationResult, ContentCard } from "../../prompts";
 import { inList, json, tsReq } from "./_shared";
 
 // Kept apart from recommendations, which are decisions about agent behavior.
-export const collectionItems = sqliteTable("collection_items", {
+export const collectionItems = pgTable("collection_items", {
   id: text().primaryKey(),
   collection: text({ enum: COLLECTIONS }).notNull(),
   identity: text().notNull(),
@@ -14,7 +14,7 @@ export const collectionItems = sqliteTable("collection_items", {
   url: text().notNull(),
   coverImageUrl: text().notNull(),
   notes: text().notNull().default(""),
-  archived: integer({ mode: "boolean" }).notNull().default(false),
+  archived: boolean().notNull().default(false),
   createdAt: tsReq(),
   updatedAt: tsReq(),
 }, (t) => [
@@ -26,7 +26,7 @@ export const collectionItems = sqliteTable("collection_items", {
 
 // Immutable extraction snapshots; repeats of a title keep every screenshot.
 // UUID is the durable link to source_records/photos even if its image expires.
-export const collectionSources = sqliteTable("collection_sources", {
+export const collectionSources = pgTable("collection_sources", {
   id: text().primaryKey(),
   itemId: text().notNull().references(() => collectionItems.id, { onDelete: "cascade" }),
   screenshotUuid: text().notNull(),
@@ -43,7 +43,7 @@ export const collectionSources = sqliteTable("collection_sources", {
 ]);
 
 /** Complete Notion snapshots keep properties/blocks that have no display field. */
-export const collectionImports = sqliteTable("collection_imports", {
+export const collectionImports = pgTable("collection_imports", {
   pageId: text().primaryKey(),
   itemId: text().notNull().references(() => collectionItems.id, { onDelete: "cascade" }),
   pageUrl: text().notNull(),

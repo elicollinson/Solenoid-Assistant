@@ -25,10 +25,11 @@ export interface TrustedFetchResult {
   droppedUntrusted: number; // incoming messages from unknown senders
 }
 
-export function fetchTrustedMessages(options: TrustedFetchOptions = {}): TrustedFetchResult {
+export async function fetchTrustedMessages(options: TrustedFetchOptions = {}): Promise<TrustedFetchResult> {
   const end = options.end ?? new Date();
   const start = options.start ?? new Date(end.getTime() - 24 * 3600_000);
-  const { includeOwn = true, gate = getTrustGate(), dbPath } = options;
+  const { includeOwn = true, dbPath } = options;
+  const gate = options.gate ?? await getTrustGate();
   if (start > end) {
     throw new Error(`fetchTrustedMessages: start (${start.toISOString()}) is after end (${end.toISOString()})`);
   }
@@ -40,7 +41,7 @@ export function fetchTrustedMessages(options: TrustedFetchOptions = {}): Trusted
   const until = unixSecondsToAppleNs(Math.ceil(end.getTime() / 1000));
   const all = dbPath
     ? fetchMessages(since, { dbPath, overlapSeconds: 0, untilAppleNs: until }).messages
-    : storedMessages(start, end);
+    : await storedMessages(start, end);
 
   const trusted = gate.filter(all);
   const droppedUntrusted = all.length - trusted.length;

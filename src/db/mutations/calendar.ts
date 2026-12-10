@@ -82,22 +82,18 @@ export class NoSuchParticipantError extends Error {
     this.name = "NoSuchParticipantError";
   }
 }
-
-
 type Row = typeof s.calendarItems.$inferSelect;
-
 export interface AttendeeDraft {
   /** A participants row. Names are not accepted: two people called Marta are
    *  two rows, and guessing which one is coming is not this file's job. */
   participantId: string;
-  response?: (typeof s.ATTENDEE_RESPONSE)[number];
+  response?: typeof s.ATTENDEE_RESPONSE[number];
   /** They are welcome but the thing happens without them. */
   optional?: boolean;
   /** Outside the household or the org. The surface says "no external invites
    *  changed", which it can only say because this is stored. */
   isExternal?: boolean;
 }
-
 export interface RecurrenceDraft {
   /** "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=30". The query layer reads FREQ,
    *  BYDAY, BYHOUR and BYMINUTE and nothing else. */
@@ -107,7 +103,6 @@ export interface RecurrenceDraft {
   /** Instants the series skips — the week the standup did not happen. */
   exdates?: readonly Date[];
 }
-
 export interface CalendarDraft {
   /** What it is, said the way you would say it out loud. */
   title: string;
@@ -122,7 +117,7 @@ export interface CalendarDraft {
   /** Defaults to APP_TZ, which every code path may assume today. */
   tz?: string;
   /** Who put it there. The detail pane says "Set by me" or "Set by you". */
-  setBy?: (typeof s.AUTHOR)[number];
+  setBy?: typeof s.AUTHOR[number];
   /** Whose meeting it is. A participants row, like every attendee. */
   organizerId?: string;
   attendees?: readonly AttendeeDraft[];
@@ -132,28 +127,27 @@ export interface CalendarDraft {
   /** "Why it is here", one string per paragraph, shown on the detail pane. */
   account?: readonly string[];
 }
-
-function require_(db: Db, id: string): Row {
-  const [row] = db.select().from(s.calendarItems).where(eq(s.calendarItems.id, id)).limit(1).all();
+async function require_(db: Db, id: string): Promise<Row> {
+  const [row] = await db.select().from(s.calendarItems).where(eq(s.calendarItems.id, id)).limit(1);
   if (!row) throw new NoSuchCalendarItemError(id);
   return row;
 }
 
 /** The row, if it is one this file may change at all. */
-function requireWritable(db: Db, id: string, wanted: string): Row {
-  const row = require_(db, id);
+async function requireWritable(db: Db, id: string, wanted: string): Promise<Row> {
+  const row = await require_(db, id);
   if (row.kind !== "event" && row.kind !== "hold") {
     throw new CalendarProjectionError(id, row.kind, wanted);
   }
   if (row.status === "cancelled") throw new CalendarItemCancelledError(id, wanted);
   return row;
 }
-
-function requireParticipant(t: Tx, id: string): void {
-  const [found] = t.select({ id: s.participants.id }).from(s.participants).where(eq(s.participants.id, id)).limit(1).all();
+async function requireParticipant(t: Tx, id: string): Promise<void> {
+  const [found] = await t.select({
+    id: s.participants.id
+  }).from(s.participants).where(eq(s.participants.id, id)).limit(1);
   if (!found) throw new NoSuchParticipantError(id);
 }
-
 
 /**
  * One line on the object's history trail.
@@ -163,43 +157,43 @@ function requireParticipant(t: Tx, id: string): void {
  * has been moved twice, so each move is also written here, where the second one
  * does not overwrite the first.
  */
-function note(t: Tx, subjectId: string, at: Date, eventKind: string, text: string, by: (typeof s.AUTHOR)[number]): void {
-  trail(t, subjectId, text, at, { actor: by, eventKind });
+async function note(t: Tx, subjectId: string, at: Date, eventKind: string, text: string, by: typeof s.AUTHOR[number]): Promise<void> {
+  await trail(t, subjectId, text, at, {
+    actor: by,
+    eventKind
+  });
 }
-
 function checkSpan(startsAt: Date, endsAt: Date | undefined): void {
   if (endsAt && endsAt.getTime() < startsAt.getTime()) {
     throw new Error("A calendar item cannot end before it starts");
   }
 }
-
-function writeAttendees(t: Tx, itemId: string, attendees: readonly AttendeeDraft[]): void {
+async function writeAttendees(t: Tx, itemId: string, attendees: readonly AttendeeDraft[]): Promise<void> {
   // Replaced wholesale rather than merged: "who is coming" is a list, and there
   // is no sensible way to patch the third person in it. The primary key is
   // (item, participant), so a repeat in the same call would fail the insert
   // rather than quietly winning, which is why it is cleared first.
-  t.delete(s.calendarAttendees).where(eq(s.calendarAttendees.calendarItemId, itemId)).run();
+  await t.delete(s.calendarAttendees).where(eq(s.calendarAttendees.calendarItemId, itemId));
   const seen = new Set<string>();
   for (const attendee of attendees) {
     if (seen.has(attendee.participantId)) continue;
     seen.add(attendee.participantId);
-    requireParticipant(t, attendee.participantId);
-    t.insert(s.calendarAttendees)
-      .values({
-        calendarItemId: itemId,
-        participantId: attendee.participantId,
-        response: attendee.response ?? "none",
-        optional: attendee.optional ?? false,
-        isExternal: attendee.isExternal ?? false,
-      })
-      .run();
+    await requireParticipant(t, attendee.participantId);
+    await t.insert(s.calendarAttendees).values({
+      calendarItemId: itemId,
+      participantId: attendee.participantId,
+      response: attendee.response ?? "none",
+      optional: attendee.optional ?? false,
+      isExternal: attendee.isExternal ?? false
+    });
   }
 }
-
-function writeAccount(t: Tx, subjectId: string, account: readonly string[], now: Date): void {
+async function writeAccount(t: Tx, subjectId: string, account: readonly string[], now: Date): Promise<void> {
   // Trimmed and emptied out here rather than in the shared writer: a blank
   // paragraph in the middle of an account is this surface's mistake to catch.
-  writeSlots(t, subjectId, { account: account.map((p) => p.trim()).filter(Boolean) }, now);
+  await writeSlots(t, subjectId, {
+    account: account.map(p => p.trim()).filter(Boolean)
+  }, now);
 }
 
 /* ── the writes ─────────────────────────────────────────────────────────── */
@@ -214,57 +208,53 @@ function writeAccount(t: Tx, subjectId: string, account: readonly string[], now:
  * by when the thing happens. That is how the seed mints them and how anything
  * reading a range of ids will expect them to read.
  */
-export function createCalendarItem(db: Db, draft: CalendarDraft, now: Date = new Date()): string {
+export async function createCalendarItem(db: Db, draft: CalendarDraft, now: Date = new Date()): Promise<string> {
   const title = draft.title.trim();
   if (!title) throw new Error("A calendar item needs a title: it is the thing you are being asked to be at");
   checkSpan(draft.startsAt, draft.endsAt);
-
-  return db.transaction((t) => {
-    if (draft.organizerId) requireParticipant(t, draft.organizerId);
-
+  return db.transaction(async t => {
+    if (draft.organizerId) await requireParticipant(t, draft.organizerId);
     const id = ulid(draft.startsAt.getTime());
-    t.insert(s.entities).values({ id, kind: "calendar_item", createdAt: now, updatedAt: now }).run();
-    t.insert(s.calendarItems)
-      .values({
-        id,
-        kind: "event",
-        title,
-        metaLabel: draft.metaLabel?.trim() || null,
-        location: draft.location?.trim() || null,
-        startsAt: draft.startsAt,
-        endsAt: draft.endsAt ?? null,
-        tz: draft.tz ?? s.APP_TZ,
-        allDay: draft.allDay ?? false,
-        status: "confirmed",
-        setBy: draft.setBy ?? "agent",
-        organizerId: draft.organizerId ?? null,
-        seriesId: draft.seriesId ?? null,
-      })
-      .run();
-
-    if (draft.recurrence) writeRecurrence(t, id, draft.recurrence);
-    if (draft.attendees?.length) writeAttendees(t, id, draft.attendees);
-    if (draft.account?.length) writeAccount(t, id, draft.account, now);
+    await t.insert(s.entities).values({
+      id,
+      kind: "calendar_item",
+      createdAt: now,
+      updatedAt: now
+    });
+    await t.insert(s.calendarItems).values({
+      id,
+      kind: "event",
+      title,
+      metaLabel: draft.metaLabel?.trim() || null,
+      location: draft.location?.trim() || null,
+      startsAt: draft.startsAt,
+      endsAt: draft.endsAt ?? null,
+      tz: draft.tz ?? s.APP_TZ,
+      allDay: draft.allDay ?? false,
+      status: "confirmed",
+      setBy: draft.setBy ?? "agent",
+      organizerId: draft.organizerId ?? null,
+      seriesId: draft.seriesId ?? null
+    });
+    if (draft.recurrence) await writeRecurrence(t, id, draft.recurrence);
+    if (draft.attendees?.length) await writeAttendees(t, id, draft.attendees);
+    if (draft.account?.length) await writeAccount(t, id, draft.account, now);
     return id;
   });
 }
-
-function writeRecurrence(t: Tx, itemId: string, recurrence: RecurrenceDraft): void {
+async function writeRecurrence(t: Tx, itemId: string, recurrence: RecurrenceDraft): Promise<void> {
   const rrule = recurrence.rrule.trim();
   if (!rrule) throw new Error("A repeat needs an rrule: without one there is nothing to repeat by");
-  t.insert(s.calendarRecurrences)
-    .values({
-      itemId,
-      rrule,
-      // The series repeats in the zone the product runs in, for the same reason
-      // the item is stamped with it.
-      tz: s.APP_TZ,
-      untilAt: recurrence.untilAt ?? null,
-      exdates: (recurrence.exdates ?? []).map((d) => d.getTime()),
-    })
-    .run();
+  await t.insert(s.calendarRecurrences).values({
+    itemId,
+    rrule,
+    // The series repeats in the zone the product runs in, for the same reason
+    // the item is stamped with it.
+    tz: s.APP_TZ,
+    untilAt: recurrence.untilAt ?? null,
+    exdates: (recurrence.exdates ?? []).map(d => d.getTime())
+  });
 }
-
 export interface Move {
   startsAt: Date;
   /** Absent keeps the length it had: moving something is not shortening it. */
@@ -272,7 +262,7 @@ export interface Move {
   /** Who moved it, and why, in the mover's voice: "Latham asked for the
    *  morning". The detail pane says "Moved from Aug 25" and this is the rest
    *  of that sentence. */
-  by?: (typeof s.AUTHOR)[number];
+  by?: typeof s.AUTHOR[number];
   because?: string;
 }
 
@@ -287,30 +277,25 @@ export interface Move {
  * A move with no new end keeps the length it had, because "put the review an
  * hour later" is not "make the review shorter".
  */
-export function rescheduleCalendarItem(db: Db, id: string, move: Move, now: Date = new Date()): void {
-  const row = requireWritable(db, id, "reschedule");
+export async function rescheduleCalendarItem(db: Db, id: string, move: Move, now: Date = new Date()): Promise<void> {
+  const row = await requireWritable(db, id, "reschedule");
   checkSpan(move.startsAt, move.endsAt);
-
   const shift = move.startsAt.getTime() - row.startsAt.getTime();
   const endsAt = move.endsAt ?? (row.endsAt ? new Date(row.endsAt.getTime() + shift) : null);
   if (shift === 0 && !move.endsAt) {
     throw new Error(`Cannot reschedule ${id}: it already starts then, and a move that moves nothing is not a move`);
   }
-
   const by = move.by ?? "agent";
-  db.transaction((t) => {
-    t.update(s.calendarItems)
-      .set({
-        startsAt: move.startsAt,
-        endsAt,
-        movedFromAt: row.startsAt,
-        movedBy: by,
-        movedReason: move.because?.trim() || null,
-      })
-      .where(eq(s.calendarItems.id, id))
-      .run();
-    note(t, id, now, "moved", move.because?.trim() || `Moved ${row.title}`, by);
-    touch(t, id, now);
+  await db.transaction(async t => {
+    await t.update(s.calendarItems).set({
+      startsAt: move.startsAt,
+      endsAt,
+      movedFromAt: row.startsAt,
+      movedBy: by,
+      movedReason: move.because?.trim() || null
+    }).where(eq(s.calendarItems.id, id));
+    await note(t, id, now, "moved", move.because?.trim() || `Moved ${row.title}`, by);
+    await touch(t, id, now);
   });
 }
 
@@ -325,25 +310,24 @@ export function rescheduleCalendarItem(db: Db, id: string, move: Move, now: Date
  * Cancelling a held slot releases it as a consequence: an offer nobody can take
  * up any more is released, and the holds table is where that is recorded.
  */
-export function cancelCalendarItem(
-  db: Db,
-  id: string,
-  reason: { by?: (typeof s.AUTHOR)[number]; because?: string } = {},
-  now: Date = new Date(),
-): void {
-  const row = requireWritable(db, id, "cancel");
+export async function cancelCalendarItem(db: Db, id: string, reason: {
+  by?: typeof s.AUTHOR[number];
+  because?: string;
+} = {}, now: Date = new Date()): Promise<void> {
+  const row = await requireWritable(db, id, "cancel");
   const by = reason.by ?? "agent";
-
-  db.transaction((t) => {
-    t.update(s.calendarItems).set({ status: "cancelled" }).where(eq(s.calendarItems.id, id)).run();
-
-    const [hold] = t.select().from(s.calendarHolds).where(eq(s.calendarHolds.id, id)).limit(1).all();
+  await db.transaction(async t => {
+    await t.update(s.calendarItems).set({
+      status: "cancelled"
+    }).where(eq(s.calendarItems.id, id));
+    const [hold] = await t.select().from(s.calendarHolds).where(eq(s.calendarHolds.id, id)).limit(1);
     if (hold && !hold.releasedAt) {
-      t.update(s.calendarHolds).set({ releasedAt: now }).where(eq(s.calendarHolds.id, id)).run();
+      await t.update(s.calendarHolds).set({
+        releasedAt: now
+      }).where(eq(s.calendarHolds.id, id));
     }
-
-    note(t, id, now, "cancelled", reason.because?.trim() || `Cancelled ${row.title}`, by);
-    touch(t, id, now);
+    await note(t, id, now, "cancelled", reason.because?.trim() || `Cancelled ${row.title}`, by);
+    await touch(t, id, now);
   });
 }
 
@@ -354,16 +338,11 @@ export function cancelCalendarItem(
  * who changed. Anybody left out is uninvited, which is the honest reading of a
  * list that no longer names them.
  */
-export function setCalendarAttendees(
-  db: Db,
-  id: string,
-  attendees: readonly AttendeeDraft[],
-  now: Date = new Date(),
-): void {
-  requireWritable(db, id, "set attendees on");
-  db.transaction((t) => {
-    writeAttendees(t, id, attendees);
-    touch(t, id, now);
+export async function setCalendarAttendees(db: Db, id: string, attendees: readonly AttendeeDraft[], now: Date = new Date()): Promise<void> {
+  await requireWritable(db, id, "set attendees on");
+  await db.transaction(async t => {
+    await writeAttendees(t, id, attendees);
+    await touch(t, id, now);
   });
 }
 
@@ -374,7 +353,6 @@ export interface HoldWindow {
   /** What is wrong with this one, if something is: "runs into the standup". */
   clashNote?: string;
 }
-
 export interface HoldOffer {
   /** What the time is for, said once for every window in the offer. */
   title: string;
@@ -392,7 +370,7 @@ export interface HoldOffer {
   /** An existing group, to add a window to an offer already made. Absent mints
    *  a new one. */
   holdGroupId?: string;
-  setBy?: (typeof s.AUTHOR)[number];
+  setBy?: typeof s.AUTHOR[number];
 }
 
 /**
@@ -407,56 +385,52 @@ export interface HoldOffer {
  * Answers with the group and the ids it minted, in the order the windows were
  * given.
  */
-export function offerCalendarHolds(
-  db: Db,
-  offer: HoldOffer,
-  now: Date = new Date(),
-): { holdGroupId: string; ids: string[] } {
+export async function offerCalendarHolds(db: Db, offer: HoldOffer, now: Date = new Date()): Promise<{ holdGroupId: string; ids: string[] }> {
   const title = offer.title.trim();
   if (!title) throw new Error("A hold needs a title: it is what the time would be for");
   if (!offer.windows.length) throw new Error("A hold needs at least one window: there is nothing to offer otherwise");
   for (const window of offer.windows) checkSpan(window.startsAt, window.endsAt);
-
   const offeredAt = offer.offeredAt ?? now;
   // Readable rather than opaque, because this id turns up in a clash note and
   // in the log long before anybody looks it up.
   const holdGroupId = offer.holdGroupId ?? `hold-${ulid(offeredAt.getTime())}`;
-
-  return db.transaction((t) => {
-    if (offer.offeredById) requireParticipant(t, offer.offeredById);
-
-    const ids = offer.windows.map((window) => {
+  return db.transaction(async t => {
+    if (offer.offeredById) await requireParticipant(t, offer.offeredById);
+    const ids = await Promise.all(offer.windows.map(async window => {
       const id = ulid(window.startsAt.getTime());
-      t.insert(s.entities).values({ id, kind: "calendar_item", createdAt: now, updatedAt: now }).run();
-      t.insert(s.calendarItems)
-        .values({
-          id,
-          kind: "hold",
-          title,
-          metaLabel: offer.metaLabel?.trim() || null,
-          location: offer.location?.trim() || null,
-          startsAt: window.startsAt,
-          endsAt: window.endsAt ?? null,
-          tz: s.APP_TZ,
-          // Nothing is agreed until one of them is picked, and the column says so.
-          status: "tentative",
-          setBy: offer.setBy ?? "agent",
-          holdGroupId,
-        })
-        .run();
-      t.insert(s.calendarHolds)
-        .values({
-          id,
-          holdGroupId,
-          offeredById: offer.offeredById ?? null,
-          offeredAt,
-          expiresAt: offer.expiresAt ?? null,
-          clashNote: window.clashNote?.trim() || null,
-        })
-        .run();
+      await t.insert(s.entities).values({
+        id,
+        kind: "calendar_item",
+        createdAt: now,
+        updatedAt: now
+      });
+      await t.insert(s.calendarItems).values({
+        id,
+        kind: "hold",
+        title,
+        metaLabel: offer.metaLabel?.trim() || null,
+        location: offer.location?.trim() || null,
+        startsAt: window.startsAt,
+        endsAt: window.endsAt ?? null,
+        tz: s.APP_TZ,
+        // Nothing is agreed until one of them is picked, and the column says so.
+        status: "tentative",
+        setBy: offer.setBy ?? "agent",
+        holdGroupId
+      });
+      await t.insert(s.calendarHolds).values({
+        id,
+        holdGroupId,
+        offeredById: offer.offeredById ?? null,
+        offeredAt,
+        expiresAt: offer.expiresAt ?? null,
+        clashNote: window.clashNote?.trim() || null
+      });
       return id;
-    });
-
-    return { holdGroupId, ids };
+    }));
+    return {
+      holdGroupId,
+      ids
+    };
   });
 }

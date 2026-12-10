@@ -2,7 +2,7 @@
 // shape — prose, key/value meta, a history timeline, typed edges — so it is
 // modelled once here rather than as columns on ten tables.
 import { sql } from "drizzle-orm";
-import { check, index, integer, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { boolean, check, index, integer, real, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
 import { ACTOR, AUTHOR, SCREEN, SURFACE, inList, json, ts, tsReq } from "./_shared";
 import { entities, entityRef, entityRefNull } from "./entities";
 
@@ -25,7 +25,7 @@ export const NARRATIVE_SLOT = [
  * separate copy for phone and desktop — the phone is not the desktop feed at a
  * smaller width.
  */
-export const narratives = sqliteTable("narratives", {
+export const narratives = pgTable("narratives", {
   id: text().primaryKey(),
   subjectId: entityRef(),
   slot: text({ enum: NARRATIVE_SLOT }).notNull(),
@@ -57,7 +57,7 @@ export const SURFACE_NOTE_SLOT = ["line", "restraint", "gate_title", "gate_body"
  * particular day, and null when it is about the screen — the settings gate is
  * true until the keys arrive, not until midnight.
  */
-export const surfaceNotes = sqliteTable("surface_notes", {
+export const surfaceNotes = pgTable("surface_notes", {
   id: text().primaryKey(),
   screen: text({ enum: SCREEN }).notNull(),
   surface: text({ enum: ["desktop", "phone"] as const }).notNull(),
@@ -87,7 +87,7 @@ export const ATTRIBUTE_VALUE_KIND = ["text", "count", "duration", "money", "time
  * recommendation's `effect` pairs. Values are display-ready strings the agent
  * wrote; `refId` lets a pair point at a real row.
  */
-export const attributes = sqliteTable("attributes", {
+export const attributes = pgTable("attributes", {
   id: text().primaryKey(),
   subjectId: entityRef(),
   groupSlot: text({ enum: ATTRIBUTE_GROUP }).notNull().default("meta"),
@@ -103,7 +103,7 @@ export const attributes = sqliteTable("attributes", {
 ]);
 
 /** The `history: [{t, text}]` trail under any object. */
-export const subjectEvents = sqliteTable("subject_events", {
+export const subjectEvents = pgTable("subject_events", {
   id: text().primaryKey(),
   subjectId: entityRef(),
   at: tsReq(),
@@ -123,7 +123,7 @@ export const LINK_REL = [
 ] as const;
 
 /** Typed edges between any two entities. Covers OKF backlinks, "Blocks", "Depends on". */
-export const links = sqliteTable("links", {
+export const links = pgTable("links", {
   id: text().primaryKey(),
   fromId: entityRef(),
   toId: entityRef(),
@@ -151,7 +151,7 @@ export const EVIDENCE_PIN_KIND = ["whole", "range", "region", "field"] as const;
  * paragraph index — indexes break when a page is re-fetched, and the quote lets
  * you re-anchor instead of silently highlighting the wrong sentence.
  */
-export const evidenceLinks = sqliteTable("evidence_links", {
+export const evidenceLinks = pgTable("evidence_links", {
   id: text().primaryKey(),
   subjectId: entityRef(),
   sourceId: entityRef(),
@@ -185,7 +185,7 @@ export const SCREENER = ["prompt_guard", "llm_classifier", "heuristic"] as const
 export const DISPOSITION = ["clean", "quarantined", "rejected", "overridden"] as const;
 
 /** Prompt-injection screening of anything ingested. Mirrors src/workflows. */
-export const safetyScreenings = sqliteTable("safety_screenings", {
+export const safetyScreenings = pgTable("safety_screenings", {
   id: text().primaryKey(),
   subjectId: entityRef(),
   screenedAt: tsReq(),
@@ -193,7 +193,7 @@ export const safetyScreenings = sqliteTable("safety_screenings", {
   model: text(),
   score: real(),
   threshold: real(),
-  flagged: integer({ mode: "boolean" }).notNull().default(false),
+  flagged: boolean().notNull().default(false),
   concern: text(),
   chunkCount: integer(),
   disposition: text({ enum: DISPOSITION }).notNull(),

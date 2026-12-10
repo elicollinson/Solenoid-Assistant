@@ -80,7 +80,7 @@ export interface ChatTurn {
     error: string | null,
     called: string,
     completion?: "response_quarantined",
-  ): void;
+  ): Promise<void>;
 }
 
 const storage = new AsyncLocalStorage<ChatTurn | undefined>();

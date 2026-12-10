@@ -29,12 +29,11 @@ export class NoSuchActivityItemError extends Error {
     this.name = "NoSuchActivityItemError";
   }
 }
-
 export interface ActivityNote {
   /** Who is speaking. An agent writing its own note is "agent"; a note being
    *  recorded on somebody's behalf is theirs, and saying otherwise would put
    *  words in their mouth on a record they are meant to trust. */
-  by?: (typeof s.ACTOR)[number];
+  by?: typeof s.ACTOR[number];
   /** The run this note came out of, when it came out of one. */
   runId?: string;
   /** When it was made. Defaults to now; pass one only when writing down a note
@@ -49,35 +48,26 @@ export interface ActivityNote {
  * formality, since the failure it prevents is a note about nothing becoming the
  * only evidence that a thing happened.
  */
-export function annotateActivityItem(
-  db: Db,
-  activityItemId: string,
-  text: string,
-  options: ActivityNote = {},
-): string {
+export async function annotateActivityItem(db: Db, activityItemId: string, text: string, options: ActivityNote = {}): Promise<string> {
   const note = text.trim();
   if (!note) throw new Error("An activity note needs something in it");
-
-  return db.transaction((tx) => {
-    const exists = tx
-      .select({ id: s.activityItems.id })
-      .from(s.activityItems)
-      .where(eq(s.activityItems.id, activityItemId))
-      .get();
+  return await db.transaction(async tx => {
+    const exists = (await tx.select({
+      id: s.activityItems.id
+    }).from(s.activityItems).where(eq(s.activityItems.id, activityItemId)).limit(1))[0];
     if (!exists) throw new NoSuchActivityItemError(activityItemId);
-
     const id = ulid();
-    tx.insert(s.subjectEvents)
-      .values({
-        id,
-        subjectId: activityItemId,
-        at: options.at ?? new Date(),
-        actor: options.by ?? "agent",
-        eventKind: "note",
-        text: note,
-        ...(options.runId ? { runId: options.runId } : {}),
-      })
-      .run();
+    await tx.insert(s.subjectEvents).values({
+      id,
+      subjectId: activityItemId,
+      at: options.at ?? new Date(),
+      actor: options.by ?? "agent",
+      eventKind: "note",
+      text: note,
+      ...(options.runId ? {
+        runId: options.runId
+      } : {})
+    });
     return id;
   });
 }

@@ -59,18 +59,14 @@ import { createKnowledgeRefresh } from "../db/okf/refresh";
  * back the wrong one, and "no memory with id okf:memories/x" is a dead end it
  * cannot debug. Both are unique, so accepting either costs nothing.
  */
-function resolveObjectId(db: Db, idOrUri: string): string | undefined {
-  const byId = db
-    .select({ id: s.okfObjects.id })
-    .from(s.okfObjects)
-    .where(eq(s.okfObjects.id, idOrUri))
-    .get();
+async function resolveObjectId(db: Db, idOrUri: string): Promise<string | undefined> {
+  const byId = (await db.select({
+    id: s.okfObjects.id
+  }).from(s.okfObjects).where(eq(s.okfObjects.id, idOrUri)))[0];
   if (byId) return byId.id;
-  return db
-    .select({ id: s.okfObjects.id })
-    .from(s.okfObjects)
-    .where(eq(s.okfObjects.uri, idOrUri))
-    .get()?.id;
+  return (await db.select({
+    id: s.okfObjects.id
+  }).from(s.okfObjects).where(eq(s.okfObjects.uri, idOrUri)))[0]?.id;
 }
 
 // ---------------------------------------------------------------------------
@@ -90,9 +86,11 @@ const SPINE = describeTable(s.okfObjects, {
   status: "The file's own status: 'deprecated' means the bundle keeps it for the record and it is no longer in play. Usually null, which means current.",
   rev: "How many times the bundle log has an entry for this memory. A rewrite count, not a version you can fetch.",
   state: "A mark set through the UI, not read off the file. Note the list surface does NOT use it — the mark a person sees is derived from conflicts and status against the clock, because a stored 'stale' is wrong by morning.",
-  frontmatter: null, // Everything worth reading out of it is already a column.
+  frontmatter: null,
+  // Everything worth reading out of it is already a column.
   bodyText: "The memory as written, in full markdown. knowledge_read hands it back split into headed sections instead; this is here so you know the prose is what most memories hold — only about a quarter of them state anything field-shaped.",
-  fileMtime: null, // Indexer bookkeeping: how the scanner decides to re-read.
+  fileMtime: null,
+  // Indexer bookkeeping: how the scanner decides to re-read.
   fileSize: null,
   contentSha256: null,
   generatedBy: "Who wrote the file — an agent name, or absent when a person did.",
@@ -101,13 +99,14 @@ const SPINE = describeTable(s.okfObjects, {
   staleAfter: "The date the memory said to look at it again. Past it, treat what it says as unchecked — but note going stale is something the calendar did, not a signal anybody needs you.",
   createdAt: "When the memory first entered the store.",
   updatedAt: "When it was last written. This is the sort order of knowledge_list and the 'when' a person sees.",
-  indexedAt: null, // When the projection last rebuilt this row, not about the memory.
-  indexVersion: null,
+  indexedAt: null,
+  // When the projection last rebuilt this row, not about the memory.
+  indexVersion: null
 });
-
 const FACTS = describeTable(s.okfFields, {
   id: "The fact's own id. Stable across a reindex, but only while its value is unchanged — the id hashes the value, so an edited fact is a different fact.",
-  objectId: null, // Join key; you reach fields through their memory.
+  objectId: null,
+  // Join key; you reach fields through their memory.
   ordinal: "Where it sat in the file. The order facts are meant to be read in.",
   label: "The left column: 'billing address', 'Quote', 'Primary phone'. Two live facts sharing a label on one memory is exactly what a conflict is.",
   value: "The fact itself, as written. Never normalised, never re-worded.",
@@ -119,53 +118,38 @@ const FACTS = describeTable(s.okfFields, {
   supersededById: "The later fact that replaced this one, when one did.",
   retiredAt: "When it stopped being live. The read tools return only facts where this is null; a retired fact is history, not knowledge.",
   section: "The '## Heading' it sat under in the file.",
-  bodyStart: null, // Character offsets, so a WRITE can patch in place. Not for you.
-  bodyEnd: null,
+  bodyStart: null,
+  // Character offsets, so a WRITE can patch in place. Not for you.
+  bodyEnd: null
 });
-
 const CONFLICTS = describeTable(s.okfConflicts, {
   id: "The conflict's own id.",
-  objectId: null, // Join key; knowledge_conflicts reports the memory alongside.
+  objectId: null,
+  // Join key; knowledge_conflicts reports the memory alongside.
   groupId: "What the disagreeing facts have in common. Join it to okf_fields.conflictGroupId to see the competing values.",
   label: "The question being answered twice, in the file's own words.",
   decisionId: "The decision opened to settle it, when one was. Null means nobody has been asked.",
   openedAt: "When the index first noticed the disagreement.",
   resolvedAt: "When it was settled. Null means it is still open, which is what knowledge_conflicts returns by default.",
-  resolution: "How it was settled. 'kept_both' is a real answer, not a failure to answer — two billing addresses can both be true.",
+  resolution: "How it was settled. 'kept_both' is a real answer, not a failure to answer — two billing addresses can both be true."
 });
-
-const DERIVED: DerivedField[] = [
-  {
-    name: "facts",
-    type: "number",
-    note:
-      "How many live facts the memory holds. Counted on read, and often zero — most memories state what " +
-      "they know in prose, and this counts only what is field-shaped.",
-  },
-  {
-    name: "stale",
-    type: "boolean",
-    note:
-      "Past its own `staleAfter`, compared by calendar day. Derived against the clock on every read, " +
-      "because a stored one would be wrong by morning.",
-  },
-  {
-    name: "sections",
-    type: "{ heading, paragraphs[] }[]",
-    note:
-      "The memory's prose, split at its own '## ' headings. This is the record itself, and for most " +
-      "memories it is the whole of what they know; knowledge_read returns it in place of the raw body.",
-  },
-  {
-    name: "account",
-    type: "string[]",
-    note:
-      "'How I came to know this' — who wrote the file, what it cites, how many times it was rewritten, " +
-      "whether its review date has passed. Every sentence is a true statement about the file rather than " +
-      "a recollection, so it is safe to repeat and worth repeating.",
-  },
-];
-
+const DERIVED: DerivedField[] = [{
+  name: "facts",
+  type: "number",
+  note: "How many live facts the memory holds. Counted on read, and often zero — most memories state what " + "they know in prose, and this counts only what is field-shaped."
+}, {
+  name: "stale",
+  type: "boolean",
+  note: "Past its own `staleAfter`, compared by calendar day. Derived against the clock on every read, " + "because a stored one would be wrong by morning."
+}, {
+  name: "sections",
+  type: "{ heading, paragraphs[] }[]",
+  note: "The memory's prose, split at its own '## ' headings. This is the record itself, and for most " + "memories it is the whole of what they know; knowledge_read returns it in place of the raw body."
+}, {
+  name: "account",
+  type: "string[]",
+  note: "'How I came to know this' — who wrote the file, what it cites, how many times it was rewritten, " + "whether its review date has passed. Every sentence is a true statement about the file rather than " + "a recollection, so it is safe to repeat and worth repeating."
+}];
 const PURPOSE = `
 This is the store of what is known about the user — who the people in their life
 are, what was decided, what they told you and what you worked out for yourself.
@@ -182,7 +166,6 @@ mentioned it. To change what is known, open the \`okf\` group and write the
 file — the change then survives the rebuild, because the rebuild reads it. Do
 not go looking for knowledge_create, and do not improvise around its absence.
 `;
-
 const GUIDANCE = `
 A memory holds two things and they are not the same. The prose is the record,
 written as the user or the agent put it, and it is what most memories are. The
@@ -216,204 +199,161 @@ tools: what you get back is what is live.
  * a non-empty tuple; GROUPS is built from SHELVES plus a fallback, so it can
  * never be empty.
  */
-const shelfSchema = z
-  .enum(GROUPS as [string, ...string[]])
-  .describe(
-    "Return only memories filed under this heading. The shelf comes from the file's tags rather than from " +
-      "its subject, so a memory can sit somewhere you would not have guessed — use knowledge_search when " +
-      "you care about what a memory is about rather than where it is filed.",
-  );
-
-const limitSchema = limit({ keeps: "the ones nearest the top of the list" });
-
+const shelfSchema = z.enum(GROUPS as [string, ...string[]]).describe("Return only memories filed under this heading. The shelf comes from the file's tags rather than from " + "its subject, so a memory can sit somewhere you would not have guessed — use knowledge_search when " + "you care about what a memory is about rather than where it is filed.");
+const limitSchema = limit({
+  keeps: "the ones nearest the top of the list"
+});
 export function knowledgeGroup(context: ToolGroupContext): ToolGroup {
-  const { db } = context;
+  const {
+    db
+  } = context;
   const index = knowledgeIndex(context.okf?.root, () => db);
   const refresh = createKnowledgeRefresh(index.root);
-
   const list = defineTool({
     name: "knowledge_list",
     kind: "read",
-    description:
-      "List what is in the store, most recently written first: each memory's id, uri, title, one-line blurb, " +
-      "which shelf it is on, how many discrete facts came out of it and when it was last written. " +
-      "This is the cheap first step before answering anything about the user from memory — it is a few hundred " +
-      "rows of one line each, so read it rather than guessing what you might know. " +
-      "It does NOT return the memories themselves; the blurb is a summary and quoting it as if it were the " +
-      "record is how you end up asserting something the file does not say. Follow with knowledge_read. " +
-      "Use knowledge_search instead when you are looking for a subject rather than browsing a shelf.",
+    description: "List what is in the store, most recently written first: each memory's id, uri, title, one-line blurb, " + "which shelf it is on, how many discrete facts came out of it and when it was last written. " + "This is the cheap first step before answering anything about the user from memory — it is a few hundred " + "rows of one line each, so read it rather than guessing what you might know. " + "It does NOT return the memories themselves; the blurb is a summary and quoting it as if it were the " + "record is how you end up asserting something the file does not say. Follow with knowledge_read. " + "Use knowledge_search instead when you are looking for a subject rather than browsing a shelf.",
     schema: z.object({
       group: shelfSchema.optional(),
-      kind: z
-        .enum(["person", "health", "work", "travel", "home", "plan", "interest", "note"])
-        .optional()
-        .describe("Narrower than `group` and derived from the same tags. Use one or the other, not both."),
-      conflictedOnly: z
-        .boolean()
-        .default(false)
-        .describe("Only memories that state something twice with different answers. knowledge_conflicts says WHAT disagrees; this only narrows the list."),
-      staleOnly: z
-        .boolean()
-        .default(false)
-        .describe("Only memories past the date they themselves said to check again. Being stale does not make a memory wrong — it makes it unchecked."),
-      limit: limitSchema,
+      kind: z.enum(["person", "health", "work", "travel", "home", "plan", "interest", "note"]).optional().describe("Narrower than `group` and derived from the same tags. Use one or the other, not both."),
+      conflictedOnly: z.boolean().default(false).describe("Only memories that state something twice with different answers. knowledge_conflicts says WHAT disagrees; this only narrows the list."),
+      staleOnly: z.boolean().default(false).describe("Only memories past the date they themselves said to check again. Being stale does not make a memory wrong — it makes it unchecked."),
+      limit: limitSchema
     }),
-    execute: ({ group, kind, conflictedOnly, staleOnly, limit }) => {
-      const payload = loadKnowledge(db);
-      const rows = payload.rows
-        .filter((row) => (group ? row.group === group : true))
-        .filter((row) => (kind ? row.kind === kind : true))
-        .filter((row) => (conflictedOnly ? row.state === "attention" : true))
-        .filter((row) => (staleOnly ? row.stale : true))
-        .slice(0, limit);
-      return { lede: payload.lede, groups: payload.groups, count: rows.length, rows };
-    },
+    execute: async ({
+      group,
+      kind,
+      conflictedOnly,
+      staleOnly,
+      limit
+    }) => {
+      const payload = await loadKnowledge(db);
+      const rows = payload.rows.filter(row => group ? row.group === group : true).filter(row => kind ? row.kind === kind : true).filter(row => conflictedOnly ? row.state === "attention" : true).filter(row => staleOnly ? row.stale : true).slice(0, limit);
+      return {
+        lede: payload.lede,
+        groups: payload.groups,
+        count: rows.length,
+        rows
+      };
+    }
   });
-
   const read = defineTool({
     name: "knowledge_read",
     kind: "read",
-    description:
-      "Read one memory in full: its prose as written, split into its headed sections; every live fact it " +
-      "states, each with where it came from and whose claim it is; what it cites as its sources; the other " +
-      "memories that point at it; and the bundle log's trail of when it was written and rewritten. " +
-      "Read the memory before you assert anything from it. The list's blurb is a summary and the facts carry " +
-      "provenance that the summary drops — 'you told me' and 'I inferred it' are different claims, and " +
-      "reporting the second as the first is the specific mistake this tool exists to prevent. " +
-      "A memory holding an unresolved conflict comes back with both answers and a note saying so; do not " +
-      "pick one silently.",
+    description: "Read one memory in full: its prose as written, split into its headed sections; every live fact it " + "states, each with where it came from and whose claim it is; what it cites as its sources; the other " + "memories that point at it; and the bundle log's trail of when it was written and rewritten. " + "Read the memory before you assert anything from it. The list's blurb is a summary and the facts carry " + "provenance that the summary drops — 'you told me' and 'I inferred it' are different claims, and " + "reporting the second as the first is the specific mistake this tool exists to prevent. " + "A memory holding an unresolved conflict comes back with both answers and a note saying so; do not " + "pick one silently.",
     schema: z.object({
-      id: z
-        .string()
-        .min(1)
-        .describe("The memory's id from knowledge_list or knowledge_search. Its 'okf:...' uri works too, so you need not check which one you kept."),
+      id: z.string().min(1).describe("The memory's id from knowledge_list or knowledge_search. Its 'okf:...' uri works too, so you need not check which one you kept.")
     }),
-    execute: async ({ id }) => {
+    execute: async ({
+      id
+    }) => {
       await refresh(db);
       index.reconcile();
-      const objectId = resolveObjectId(db, id);
-      const memory = objectId && index.containsObject(objectId) ? loadKnowledgeObject(db, objectId) : null;
-      return memory ?? { error: `No memory with id or uri ${id}` };
-    },
+      const objectId = await resolveObjectId(db, id);
+      const memory = objectId && await index.containsObject(objectId) ? await loadKnowledgeObject(db, objectId) : null;
+      return memory ?? {
+        error: `No memory with id or uri ${id}`
+      };
+    }
   });
-
   const search = defineTool({
     name: "knowledge_search",
     kind: "read",
-    description:
-      "Find memories using local keyword and semantic retrieval. Semantic search is available only when " +
-      "embeddings are enabled and ready; mode, reason and indexing coverage explain any fallback. " +
-      "Returns source excerpts and provenance. Similarity is relevance, not proof: read a memory before asserting its facts.",
+    description: "Find memories using local keyword and semantic retrieval. Semantic search is available only when " + "embeddings are enabled and ready; mode, reason and indexing coverage explain any fallback. " + "Returns source excerpts and provenance. Similarity is relevance, not proof: read a memory before asserting its facts.",
     schema: z.object({
-      query: z
-        .string()
-        .min(2)
-        .describe("The word or phrase to look for. Two characters minimum; a one-letter search matches everything and tells you nothing."),
+      query: z.string().min(2).describe("The word or phrase to look for. Two characters minimum; a one-letter search matches everything and tells you nothing."),
       group: shelfSchema.optional(),
-      includeBody: z
-        .boolean()
-        .default(true)
-        .describe("Search the memories' prose as well as their titles, blurbs and facts. Turn this off to find only memories that are ABOUT the term rather than ones that mention it in passing."),
-      limit: limitSchema,
+      includeBody: z.boolean().default(true).describe("Search the memories' prose as well as their titles, blurbs and facts. Turn this off to find only memories that are ABOUT the term rather than ones that mention it in passing."),
+      limit: limitSchema
     }),
-    execute: async ({ query, group, includeBody, limit }) => {
-      const found = await index.search({ query, group, includeBody, limit });
-      return { ...found, count: found.results.length, rows: found.results };
-    },
+    execute: async ({
+      query,
+      group,
+      includeBody,
+      limit
+    }) => {
+      const found = await index.search({
+        query,
+        group,
+        includeBody,
+        limit
+      });
+      return {
+        ...found,
+        count: found.results.length,
+        rows: found.results
+      };
+    }
   });
-
   const conflicts = defineTool({
     name: "knowledge_conflicts",
     kind: "read",
-    description:
-      "List the places a memory answers the same question twice with different answers, and what the competing " +
-      "answers actually are — the memory, the label being answered twice, and every live fact under it with " +
-      "its source and its provenance. " +
-      "Both answers were kept on purpose: overwriting the older one would have hidden the change, so nothing " +
-      "here is a bug to be tidied away. Read this before reporting any fact whose label appears in it, and say " +
-      "both answers rather than picking the newer one — newer is not the same as current, which is the whole " +
-      "reason these rows exist. " +
-      "You cannot settle a conflict from this group. Resolving one means editing the file it came from, which " +
-      "is the okf group's tools; a person deciding is what the `decisionId` here is for.",
+    description: "List the places a memory answers the same question twice with different answers, and what the competing " + "answers actually are — the memory, the label being answered twice, and every live fact under it with " + "its source and its provenance. " + "Both answers were kept on purpose: overwriting the older one would have hidden the change, so nothing " + "here is a bug to be tidied away. Read this before reporting any fact whose label appears in it, and say " + "both answers rather than picking the newer one — newer is not the same as current, which is the whole " + "reason these rows exist. " + "You cannot settle a conflict from this group. Resolving one means editing the file it came from, which " + "is the okf group's tools; a person deciding is what the `decisionId` here is for.",
     schema: z.object({
-      includeResolved: z
-        .boolean()
-        .default(false)
-        .describe("Include the ones already settled, with how they were settled. Off by default: an open conflict is a thing to say out loud, a settled one is history."),
-      limit: limitSchema,
+      includeResolved: z.boolean().default(false).describe("Include the ones already settled, with how they were settled. Off by default: an open conflict is a thing to say out loud, a settled one is history."),
+      limit: limitSchema
     }),
-    execute: ({ includeResolved, limit }) => {
+    execute: async ({
+      includeResolved,
+      limit
+    }) => {
       const open = isNull(s.okfConflicts.resolvedAt);
-      const rows = db
-        .select({
-          id: s.okfConflicts.id,
-          objectId: s.okfConflicts.objectId,
-          groupId: s.okfConflicts.groupId,
-          label: s.okfConflicts.label,
-          decisionId: s.okfConflicts.decisionId,
-          openedAt: s.okfConflicts.openedAt,
-          resolvedAt: s.okfConflicts.resolvedAt,
-          resolution: s.okfConflicts.resolution,
-          memory: s.okfObjects.title,
-          uri: s.okfObjects.uri,
-        })
-        .from(s.okfConflicts)
-        .innerJoin(s.okfObjects, eq(s.okfObjects.id, s.okfConflicts.objectId))
-        .where(includeResolved ? undefined : open)
-        .orderBy(desc(s.okfConflicts.openedAt))
-        .limit(limit)
-        .all();
-
+      const rows = await db.select({
+        id: s.okfConflicts.id,
+        objectId: s.okfConflicts.objectId,
+        groupId: s.okfConflicts.groupId,
+        label: s.okfConflicts.label,
+        decisionId: s.okfConflicts.decisionId,
+        openedAt: s.okfConflicts.openedAt,
+        resolvedAt: s.okfConflicts.resolvedAt,
+        resolution: s.okfConflicts.resolution,
+        memory: s.okfObjects.title,
+        uri: s.okfObjects.uri
+      }).from(s.okfConflicts).innerJoin(s.okfObjects, eq(s.okfObjects.id, s.okfConflicts.objectId)).where(includeResolved ? undefined : open).orderBy(desc(s.okfConflicts.openedAt)).limit(limit);
       const objectIds = [...new Set(rows.map((row) => row.objectId))];
-      const competing = objectIds.length
-        ? db
-            .select()
-            .from(s.okfFields)
-            .where(and(inArray(s.okfFields.objectId, objectIds), isNull(s.okfFields.retiredAt)))
-            .orderBy(s.okfFields.ordinal)
-            .all()
-        : [];
-
+      const competing = objectIds.length ? await db.select().from(s.okfFields).where(and(inArray(s.okfFields.objectId, objectIds), isNull(s.okfFields.retiredAt))).orderBy(s.okfFields.ordinal) : [];
       return {
         count: rows.length,
-        rows: rows.map((row) => ({
+        rows: rows.map(row => ({
           id: row.id,
-          memory: { id: row.objectId, uri: row.uri, name: row.memory },
+          memory: {
+            id: row.objectId,
+            uri: row.uri,
+            name: row.memory
+          },
           label: row.label,
           openedAt: row.openedAt,
           resolvedAt: row.resolvedAt,
           resolution: row.resolution,
           decisionId: row.decisionId,
-          answers: competing
-            .filter((field) => field.objectId === row.objectId && field.conflictGroupId === row.groupId)
-            .map((field) => ({
-              id: field.id,
-              value: field.value,
-              assertedAt: field.assertedAt,
-              source: field.sourceLabel,
-              provenance: field.provenance,
-            })),
-        })),
+          answers: competing.filter(field => field.objectId === row.objectId && field.conflictGroupId === row.groupId).map(field => ({
+            id: field.id,
+            value: field.value,
+            assertedAt: field.assertedAt,
+            source: field.sourceLabel,
+            provenance: field.provenance
+          }))
+        }))
       };
-    },
+    }
   });
-
   return defineToolGroup({
     name: "knowledge",
-    summary:
-      "What I have written down about the user and their life: a few hundred memories, the discrete facts " +
-      "pulled out of them, and the places two of those facts disagree.",
+    summary: "What I have written down about the user and their life: a few hundred memories, the discrete facts " + "pulled out of them, and the places two of those facts disagree.",
     purpose: PURPOSE,
     guidance: GUIDANCE,
     shape: {
       singular: "memory",
       spine: SPINE,
-      related: [
-        { label: "The facts pulled out of it — one row per field-shaped assertion, in the order the file states them", fields: FACTS },
-        { label: "Where it answers the same question twice — one row per unsettled disagreement", fields: CONFLICTS },
-      ],
-      derived: DERIVED,
+      related: [{
+        label: "The facts pulled out of it — one row per field-shaped assertion, in the order the file states them",
+        fields: FACTS
+      }, {
+        label: "Where it answers the same question twice — one row per unsettled disagreement",
+        fields: CONFLICTS
+      }],
+      derived: DERIVED
     },
-    tools: [list, read, search, conflicts],
+    tools: [list, read, search, conflicts]
   });
 }

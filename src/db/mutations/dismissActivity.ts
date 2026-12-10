@@ -14,13 +14,13 @@ import { repeatRows } from "../queries/activity";
  * that arrived in between saying something else is left alone. Answers with
  * how many were dismissed.
  */
-export function dismissActivityRepeat(db: Db, from: string, through: string, now: Date = new Date()): number {
-  const range = repeatRows(db, from, through);
+export async function dismissActivityRepeat(db: Db, from: string, through: string, now: Date = new Date()): Promise<number> {
+  const range = await repeatRows(db, from, through);
   if (!range) return 0;
-  return db
-    .update(s.activityItems)
-    .set({ dismissedAt: now })
-    .where(range.where)
-    .returning({ id: s.activityItems.id })
-    .all().length;
+  const rows = await db.update(s.activityItems).set({
+    dismissedAt: now
+  }).where(range.where).returning({
+    id: s.activityItems.id
+  });
+  return rows.length;
 }

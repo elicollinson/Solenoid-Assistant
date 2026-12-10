@@ -5,13 +5,13 @@
 // write is an upsert keyed on derived ids, so nothing that cited a fact loses
 // its citation. Dropping the okf_* tables and running this again rebuilds the
 // projection exactly.
-import { DEFAULT_DB_PATH, initDb } from "../src/db";
+import { DEFAULT_DATABASE_URL, initDb } from "../src/db";
 import { reindexOkf } from "../src/db/okf/reindex";
 
 const root = process.argv[2] ?? "okf";
-const path = process.argv[3] ?? DEFAULT_DB_PATH;
+const path = process.argv[3] ?? DEFAULT_DATABASE_URL;
 
-const db = initDb(path);
+const db = await initDb(path);
 const result = await reindexOkf(db, { root });
 
 console.log(

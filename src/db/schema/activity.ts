@@ -6,7 +6,7 @@
 // yourself last year", where the workflow's own summary says something else
 // about the same event. That is authored text, so it is stored.
 import { sql } from "drizzle-orm";
-import { check, index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { boolean, check, index, integer, pgTable, text } from "drizzle-orm/pg-core";
 import { STATE, inList, ts, tsReq } from "./_shared";
 import { entityId, entityRefNull } from "./entities";
 import { decisions } from "./decisions";
@@ -14,7 +14,7 @@ import { workflowRuns, workflows } from "./workflows";
 
 export const PROMINENCE = ["prominent", "quiet"] as const;
 
-export const activityItems = sqliteTable("activity_items", {
+export const activityItems = pgTable("activity_items", {
   id: entityId(),
   occurredAt: tsReq(),
   state: text({ enum: STATE }).notNull(),
@@ -25,7 +25,7 @@ export const activityItems = sqliteTable("activity_items", {
    *  to a title and a mono time. An editorial call, not a derivable rank. */
   prominence: text({ enum: PROMINENCE }).notNull().default("quiet"),
   /** Desktop: tinted card vs bare row in the flow. */
-  framed: integer({ mode: "boolean" }).notNull().default(false),
+  framed: boolean().notNull().default(false),
   sourceId: entityRefNull(),
   workflowId: text().references(() => workflows.id, { onDelete: "set null" }),
   runId: text().references(() => workflowRuns.id, { onDelete: "set null" }),

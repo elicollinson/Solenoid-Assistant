@@ -19,7 +19,7 @@ export const MESSAGE_RANGE_KIND = "message_range";
 export const MAX_MESSAGES_PER_RANGE = 50;
 
 /** Reads the trusted messages in a window. A test's stand-in for the collected store. */
-export type ReadMessages = (window: ReadWindow) => TrustedMessageWindowResult;
+export type ReadMessages = (window: ReadWindow) => Promise<TrustedMessageWindowResult>;
 
 export interface MessageRange {
   conversationId: string;
@@ -43,8 +43,9 @@ export function parseRangeId(id: string): MessageRange | undefined {
 }
 
 /** The messages a range names, as the store has them now. The fetch tool and the resolver both read through here. */
-export function rangeMessages(read: ReadMessages, range: MessageRange): TrustedMessageView[] {
-  return read({ start: new Date(range.from), end: new Date(range.to) }).messages.filter(
+export async function rangeMessages(read: ReadMessages, range: MessageRange): Promise<TrustedMessageView[]> {
+  const window = await read({ start: new Date(range.from), end: new Date(range.to) });
+  return window.messages.filter(
     (message) => message.conversationId === range.conversationId && message.timestamp >= range.from && message.timestamp <= range.to,
   );
 }
@@ -98,10 +99,10 @@ export function conversationsGroup(context: ToolGroupContext) {
           }
           if (windowStart > windowEnd) throw new Error("start is after end");
           if (!context.messages) {
-            assertCollected("messages", context.db);
-            assertCollected("contacts", context.db);
+            await assertCollected("messages", context.db);
+            await assertCollected("contacts", context.db);
           }
-          const window = read({ start: windowStart, end: windowEnd });
+          const window = await read({ start: windowStart, end: windowEnd });
           // Oldest first, whatever order the store answers in: ranges are cut along this order.
           window.messages.sort((x, y) => x.timestamp.localeCompare(y.timestamp));
           const byConversation = new Map<string, TrustedMessageView[]>();
@@ -127,7 +128,7 @@ export function conversationsGroup(context: ToolGroupContext) {
               offset += size;
               const range = { conversationId, from: chunk[0]!.timestamp, to: chunk.at(-1)!.timestamp };
               // Hashed the way the resolver will read it.
-              const version = rangeHash(rangeMessages(read, range));
+              const version = rangeHash(await rangeMessages(read, range));
               items.push({ key: `${conversationId}@${range.from}`, ref: { kind: MESSAGE_RANGE_KIND, id: rangeId(range), version } });
             }
           }

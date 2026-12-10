@@ -20,6 +20,7 @@ import {
   candidateStatus,
   stagePhoto,
 } from "../../sources/assets";
+import { rawAll, rawRun } from "../../db/raw";
 
 function authorized(request: Request, kind: "INGEST" | "READ") {
   return bearerAuthorized(request, process.env[`SOURCE_${kind}_TOKEN`]);
@@ -47,7 +48,7 @@ export function createSourceRoutes(resolveDb: () => Db = getDb) {
       "/api/sources/batch",
       run("INGEST", async (request, db) => {
         const body = batchSchema.parse(await request.json());
-        return { received: importBatch(body.kind, body.records, db) };
+        return { received: await importBatch(body.kind, body.records, db) };
       }),
       { parse: "none" },
     )
@@ -55,7 +56,7 @@ export function createSourceRoutes(resolveDb: () => Db = getDb) {
       "/api/sources/inventory",
       run("INGEST", async (request, db) => {
         const body = inventorySchema.parse(await request.json());
-        completeInventory(body.kind, body.ids, body.from, body.to, db);
+        await completeInventory(body.kind, body.ids, body.from, body.to, db);
         return { ok: true };
       }),
       { parse: "none" },
@@ -66,8 +67,9 @@ export function createSourceRoutes(resolveDb: () => Db = getDb) {
         const photo = photoSchema.parse(await request.json());
         const status = await candidateStatus(photo.hash, db);
         if (status.status === "accepted") {
-          const row = candidate(photo.hash, db)!;
-          putRecord(
+          const row = await candidate(photo.hash, db);
+          if (!row) return status;
+          await putRecord(
             "photos",
             photo.uuid,
             {
@@ -81,11 +83,9 @@ export function createSourceRoutes(resolveDb: () => Db = getDb) {
         } else if (
           ["pending", "processing", "failed"].includes(status.status)
         ) {
-          db.$client
-            .query(
-              "INSERT OR REPLACE INTO source_photo_candidates(id,hash,payload) VALUES(?,?,?)",
-            )
-            .run(photo.uuid, photo.hash, JSON.stringify(photo));
+          await rawRun(db,
+            "INSERT INTO source_photo_candidates(id,hash,payload) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET hash=excluded.hash, payload=excluded.payload",
+            [photo.uuid, photo.hash, JSON.stringify(photo)]);
         }
         return status;
       }),
@@ -99,26 +99,26 @@ export function createSourceRoutes(resolveDb: () => Db = getDb) {
         const file = form.get("image");
         if (!(file instanceof Blob) || file.size > 20 * 1024 * 1024)
           throw new Error("Invalid image");
-        return stagePhoto(photo, new Uint8Array(await file.arrayBuffer()), db);
+        return await stagePhoto(photo, new Uint8Array(await file.arrayBuffer()), db);
       }),
       { parse: "none" },
     )
     .get(
       "/api/sources/changes",
-      run("READ", (request, db) => {
+      run("READ", async (request, db) => {
         const cursor = Number(
           new URL(request.url).searchParams.get("cursor") ?? 0,
         );
         if (!Number.isSafeInteger(cursor) || cursor < 0)
           throw new Error("Invalid cursor");
-        return changesSince(cursor, db);
+        return await changesSince(cursor, db);
       }),
     )
     .get(
       "/api/sources/assets/:hash",
-      run("READ", (request, db) => {
+      run("READ", async (request, db) => {
         const hash = new URL(request.url).pathname.split("/").at(-1)!;
-        const record = records("photos", db).find(
+        const record = (await records("photos", db)).find(
           (r) => r.payload?.hash === hash,
         );
         if (!record) return new Response("Not found", { status: 404 });
@@ -128,12 +128,12 @@ export function createSourceRoutes(resolveDb: () => Db = getDb) {
         );
       }),
     )
-    .get("/api/source-status", () => ({
-      sources: sourceStatus(resolveDb()),
-      queue: resolveDb()
-        .$client.query(
-          "SELECT status,count(*) AS count FROM source_candidates GROUP BY status",
-        )
-        .all(),
-    }));
+    .get("/api/source-status", async () => {
+      const db = resolveDb();
+      return {
+        sources: await sourceStatus(db),
+        queue: await rawAll(db,
+          "SELECT status,count(*) AS count FROM source_candidates GROUP BY status"),
+      };
+    });
 }

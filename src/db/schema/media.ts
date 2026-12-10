@@ -1,13 +1,13 @@
 // Screenshots and web documents — the other two evidence kinds.
 import { sql } from "drizzle-orm";
-import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { boolean, check, index, integer, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
 import { SAFETY_STATE, inList, json, ts, tsReq } from "./_shared";
 import { entityId } from "./entities";
 
 export const SCREENSHOT_ORIGIN = ["photos_library", "agent_capture", "attachment", "manual"] as const;
 export const INGEST_STATE = ["pending", "ingested", "quarantined", "rejected", "failed", "skipped"] as const;
 
-export const screenshots = sqliteTable("screenshots", {
+export const screenshots = pgTable("screenshots", {
   id: entityId(),
   /** osxphotos uuid. Null for agent captures that never touched Photos. */
   photosUuid: text(),
@@ -28,8 +28,8 @@ export const screenshots = sqliteTable("screenshots", {
   capturedBy: text({ enum: ["user", "agent"] as const }).notNull().default("user"),
   /** "run 14 · step 6" */
   capturedInRunId: text(),
-  isMissing: integer({ mode: "boolean" }).notNull().default(false),
-  inTrash: integer({ mode: "boolean" }).notNull().default(false),
+  isMissing: boolean().notNull().default(false),
+  inTrash: boolean().notNull().default(false),
   appleLabels: json<string[]>().notNull().default(sql`'[]'`),
   persons: json<string[]>().notNull().default(sql`'[]'`),
   albums: json<string[]>().notNull().default(sql`'[]'`),
@@ -51,11 +51,11 @@ export const screenshots = sqliteTable("screenshots", {
  * agent actually saw when it stopped run 14. The audit trail is the point of
  * the Evidence viewer.
  */
-export const screenshotAnalyses = sqliteTable("screenshot_analyses", {
+export const screenshotAnalyses = pgTable("screenshot_analyses", {
   id: text().primaryKey(),
   screenshotId: text().notNull().references(() => screenshots.id, { onDelete: "cascade" }),
   version: integer().notNull(),
-  isCurrent: integer({ mode: "boolean" }).notNull().default(true),
+  isCurrent: boolean().notNull().default(true),
   /** What is in it, in prose. */
   summary: text(),
   /** The design's shot.text. */
@@ -68,11 +68,11 @@ export const screenshotAnalyses = sqliteTable("screenshot_analyses", {
   createdAt: tsReq(),
 }, (t) => [
   uniqueIndex("screenshot_analyses_version").on(t.screenshotId, t.version),
-  uniqueIndex("screenshot_analyses_current").on(t.screenshotId).where(sql`${t.isCurrent} = 1`),
+  uniqueIndex("screenshot_analyses_current").on(t.screenshotId).where(sql`${t.isCurrent} = true`),
 ]);
 
 /** "Row 14 — Invoice 2291 · $2,140.00 · no matching ledger line." */
-export const screenshotRegions = sqliteTable("screenshot_regions", {
+export const screenshotRegions = pgTable("screenshot_regions", {
   id: text().primaryKey(),
   analysisId: text().notNull().references(() => screenshotAnalyses.id, { onDelete: "cascade" }),
   ordinal: integer().notNull(),
@@ -84,7 +84,7 @@ export const screenshotRegions = sqliteTable("screenshot_regions", {
 }, (t) => [uniqueIndex("screenshot_regions_ordinal").on(t.analysisId, t.ordinal)]);
 
 /** The `article` evidence kind. A re-fetch is a new row, never an overwrite. */
-export const webDocuments = sqliteTable("web_documents", {
+export const webDocuments = pgTable("web_documents", {
   id: entityId(),
   url: text().notNull(),
   canonicalUrl: text(),

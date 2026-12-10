@@ -61,16 +61,16 @@ export function normalize(values: readonly number[], dim: number): number[] {
   if (!Number.isFinite(norm) || norm === 0) throw new EmbeddingError("invalid_vector");
   return values.map(v => v / norm);
 }
-export function encode(values: readonly number[]): Uint8Array {
-  const bytes = new Uint8Array(values.length * 4);
-  const view = new DataView(bytes.buffer);
-  values.forEach((v, i) => view.setFloat32(i * 4, v, true));
-  return bytes;
+/** pgvector's text representation; the SQL driver sends it as a vector literal. */
+export function encode(values: readonly number[]): string {
+  return `[${values.join(",")}]`;
 }
-export function decode(bytes: Uint8Array, dim: number): number[] {
-  if (bytes.byteLength !== dim * 4) throw new EmbeddingError("invalid_vector");
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return normalize(Array.from({ length: dim }, (_, i) => view.getFloat32(i * 4, true)), dim);
+/** Parse the vector literal back into numbers; the SQL driver returns the raw text. */
+export function decode(text: string, dim: number): number[] {
+  const body = text.trim().replace(/^\[|\]$/g, "");
+  const values = body ? body.split(",").map(Number) : [];
+  if (values.length !== dim || values.some(v => !Number.isFinite(v))) throw new EmbeddingError("invalid_vector");
+  return normalize(values, dim);
 }
 type EmbedCall = (request: EmbedContentParameters) => Promise<EmbedContentResponse>;
 type EmbeddingClient = { models: { embedContent: EmbedCall } };

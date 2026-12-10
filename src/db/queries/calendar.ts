@@ -95,25 +95,25 @@ function markOfRun(state: (typeof s.RUN_STATE)[number]): CalendarMark | null {
   return state === "queued" || state === "cancelled" ? null : state;
 }
 
-export function loadCalendar(db: Db, now: Date = new Date(), surface: Surface = "desktop"): CalendarPayload {
+export async function loadCalendar(db: Db, now: Date = new Date(), surface: Surface = "desktop"): Promise<CalendarPayload> {
   const days = windowDays(now);
   const keys = days.map(dayKey);
   const column = new Map(keys.map((key, i) => [key, `d${i}`]));
 
   const items = [
-    ...ownedItems(db, column),
-    ...runItems(db, column, days, now),
-    ...scheduledItems(db, column, days, now),
-    ...reminderItems(db, column),
+    ...(await ownedItems(db, column)),
+    ...(await runItems(db, column, days, now)),
+    ...(await scheduledItems(db, column, days, now)),
+    ...(await reminderItems(db, column)),
   ]
     .filter(inWindow)
     .sort((a, b) => a.day.localeCompare(b.day) || a.start.localeCompare(b.start));
 
-  const held = surfaceDayNotes(db, "calendar", "restraint", surface);
+  const held = await surfaceDayNotes(db, "calendar", "restraint", surface);
   // The phone draws one day at a time, so it wants a line per day where the
   // desktop wants one about the week. Nothing is written for the desktop, so
   // every `lede` below is null there and the week's line does the work.
-  const dayLines = surfaceDayNotes(db, "calendar", "line", surface);
+  const dayLines = await surfaceDayNotes(db, "calendar", "line", surface);
 
   const shown: CalendarDay[] = days.map((d, i) => ({
     key: `d${i}`,
@@ -134,7 +134,7 @@ export function loadCalendar(db: Db, now: Date = new Date(), surface: Surface = 
     lede: ledeFor(items),
     // What I held back from across the whole week, as opposed to on one day of
     // it. The phone keeps this under the agenda whichever day is showing.
-    restraint: surfaceNote(db, "calendar", "restraint", surface) || null,
+    restraint: (await surfaceNote(db, "calendar", "restraint", surface)) || null,
     now: minutesOf(now),
     startHour: START_HOUR,
     endHour: END_HOUR,
@@ -157,13 +157,13 @@ function inWindow(item: CalendarItem): boolean {
 
 // ── events and holds, which own themselves ──────────────────────────────
 
-function ownedItems(db: Db, column: Map<string, string>): CalendarItem[] {
-  return db
+async function ownedItems(db: Db, column: Map<string, string>): Promise<CalendarItem[]> {
+  return (await db
     .select()
     .from(s.calendarItems)
     .where(ne(s.calendarItems.status, "cancelled"))
     .orderBy(asc(s.calendarItems.startsAt))
-    .all()
+    )
     .flatMap((row) => {
       const day = column.get(dayKey(row.startsAt));
       if (!day) return [];
@@ -187,13 +187,13 @@ function ownedItems(db: Db, column: Map<string, string>): CalendarItem[] {
 
 /** The middle of what this workflow's finished runs took. Two of the three
  *  places a run's height comes from read this, so it is counted once. */
-function medians(db: Db): Map<string, number> {
+async function medians(db: Db): Promise<Map<string, number>> {
   const byWorkflow = new Map<string, number[]>();
-  for (const run of db
+  for (const run of await db
     .select({ workflowId: s.workflowRuns.workflowId, durationMs: s.workflowRuns.durationMs })
     .from(s.workflowRuns)
     .where(isNotNull(s.workflowRuns.durationMs))
-    .all()) {
+    ) {
     if (run.durationMs == null) continue;
     const list = byWorkflow.get(run.workflowId) ?? [];
     list.push(run.durationMs);
@@ -218,13 +218,13 @@ function runMeta(run: typeof s.workflowRuns.$inferSelect): string {
   return [n, duration(run.durationMs)].filter(Boolean).join(" · ");
 }
 
-function runItems(db: Db, column: Map<string, string>, days: Date[], now: Date): CalendarItem[] {
+async function runItems(db: Db, column: Map<string, string>, days: Date[], now: Date): Promise<CalendarItem[]> {
   const first = days[0];
   const last = days[days.length - 1];
   if (!first || !last) return [];
 
-  const median = medians(db);
-  return db
+  const median = await medians(db);
+  return (await db
     .select({ run: s.workflowRuns, slug: s.workflows.slug })
     .from(s.workflowRuns)
     .innerJoin(s.workflows, eq(s.workflows.id, s.workflowRuns.workflowId))
@@ -234,7 +234,7 @@ function runItems(db: Db, column: Map<string, string>, days: Date[], now: Date):
         lte(s.workflowRuns.startedAt, new Date(last.getTime() + 43_200_000)),
       ),
     )
-    .all()
+    )
     .flatMap(({ run, slug }) => {
       // A queued run has no clock yet, so there is nowhere to draw it.
       const startedAt = run.startedAt;
@@ -292,16 +292,16 @@ function parseRule(rrule: string): Rule | null {
 
 const RRULE_DAY = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
 
-function scheduledItems(db: Db, column: Map<string, string>, days: Date[], now: Date): CalendarItem[] {
-  const median = medians(db);
+async function scheduledItems(db: Db, column: Map<string, string>, days: Date[], now: Date): Promise<CalendarItem[]> {
+  const median = await medians(db);
   const out: CalendarItem[] = [];
 
-  for (const row of db
+  for (const row of await db
     .select({ schedule: s.workflowSchedules, slug: s.workflows.slug, workflowId: s.workflows.id })
     .from(s.workflowSchedules)
     .innerJoin(s.workflows, eq(s.workflows.id, s.workflowSchedules.workflowId))
     .where(eq(s.workflowSchedules.enabled, true))
-    .all()) {
+    ) {
     const rule = parseRule(row.schedule.rrule);
     // An hourly check is not a commitment. Sixteen of them a day would bury
     // everything you actually have to be somewhere for, and the run that
@@ -345,12 +345,12 @@ function cadenceMeta(label: string | null, start: string): string {
 
 // ── reminders, which belong to Reminders ────────────────────────────────
 
-function reminderItems(db: Db, column: Map<string, string>): CalendarItem[] {
-  return db
+async function reminderItems(db: Db, column: Map<string, string>): Promise<CalendarItem[]> {
+  return (await db
     .select()
     .from(s.reminders)
     .where(and(isNotNull(s.reminders.dueAt), ne(s.reminders.state, "cancelled"), ne(s.reminders.state, "done")))
-    .all()
+    )
     .flatMap((r) => {
       if (!r.dueAt) return [];
       const day = column.get(dayKey(r.dueAt));
@@ -434,23 +434,23 @@ function spanName(start: Date, end: Date | null, now: Date, running: boolean): s
   return end ? `${day}, ${clock(start)} – ${clock(end)}` : `${day}, ${clock(start)}`;
 }
 
-function narrative(db: Db, subjectId: string, slot: "account" | "summary"): string[] {
-  return db
+async function narrative(db: Db, subjectId: string, slot: "account" | "summary"): Promise<string[]> {
+  return (await db
     .select({ text: s.narratives.text })
     .from(s.narratives)
     .where(and(eq(s.narratives.subjectId, subjectId), eq(s.narratives.slot, slot)))
     .orderBy(asc(s.narratives.ordinal))
-    .all()
+    )
     .map((n) => n.text);
 }
 
-function actionsFor(db: Db, subjectId: string): HomeAction[] {
-  return db
+async function actionsFor(db: Db, subjectId: string): Promise<HomeAction[]> {
+  return (await db
     .select()
     .from(s.actions)
     .where(eq(s.actions.subjectId, subjectId))
     .orderBy(asc(s.actions.ordinal))
-    .all()
+    )
     .map((a) => ({ id: a.id, label: a.label, stance: a.stance, effectKind: a.effectKind, effect: a.effect }));
 }
 
@@ -460,13 +460,13 @@ function wayThrough(label: string, view: string, id: string): HomeAction {
   return { id: `link:${view}:${id}`, label, stance: "bare", effectKind: "navigate", effect: { view, id } };
 }
 
-export function loadCalendarItem(db: Db, id: string, now: Date = new Date()): CalendarDetailPayload | null {
-  if (id.startsWith("schedule:")) return scheduledDetail(db, id, now);
-  return ownedDetail(db, id, now) ?? runDetail(db, id, now) ?? reminderDetail(db, id, now);
+export async function loadCalendarItem(db: Db, id: string, now: Date = new Date()): Promise<CalendarDetailPayload | null> {
+  if (id.startsWith("schedule:")) return await scheduledDetail(db, id, now);
+  return (await ownedDetail(db, id, now)) ?? (await runDetail(db, id, now)) ?? (await reminderDetail(db, id, now));
 }
 
-function ownedDetail(db: Db, id: string, now: Date): CalendarDetailPayload | null {
-  const [row] = db.select().from(s.calendarItems).where(eq(s.calendarItems.id, id)).limit(1).all();
+async function ownedDetail(db: Db, id: string, now: Date): Promise<CalendarDetailPayload | null> {
+  const [row] = await db.select().from(s.calendarItems).where(eq(s.calendarItems.id, id)).limit(1);
   if (!row) return null;
   const column = new Map(windowDays(now).map((d, i) => [dayKey(d), `d${i}`]));
   const end = row.endsAt ?? null;
@@ -475,19 +475,19 @@ function ownedDetail(db: Db, id: string, now: Date): CalendarDetailPayload | nul
   if (row.location) pairs.push({ label: "Where", value: row.location });
   pairs.push({ label: "Set by", value: row.setBy === "agent" ? "me" : "you" });
 
-  const [repeat] = db.select().from(s.calendarRecurrences).where(eq(s.calendarRecurrences.itemId, id)).limit(1).all();
+  const [repeat] = await db.select().from(s.calendarRecurrences).where(eq(s.calendarRecurrences.itemId, id)).limit(1);
   if (repeat) {
     const rule = parseRule(repeat.rrule);
     if (rule) pairs.push({ label: "Repeats", value: rule.freq.toLowerCase() === "weekly" ? "weekly" : rule.freq.toLowerCase() });
   }
   if (row.movedFromAt) pairs.push({ label: "Moved", value: `from ${shortDay(row.movedFromAt)}` });
 
-  for (const pair of db
+  for (const pair of await db
     .select()
     .from(s.attributes)
     .where(and(eq(s.attributes.subjectId, id), eq(s.attributes.groupSlot, "meta")))
     .orderBy(asc(s.attributes.ordinal))
-    .all()) {
+    ) {
     pairs.push({ label: pair.label, value: pair.value });
   }
 
@@ -501,21 +501,21 @@ function ownedDetail(db: Db, id: string, now: Date): CalendarDetailPayload | nul
     title: row.title,
     meta: row.metaLabel,
     when: spanName(row.startsAt, end, now, false),
-    account: narrative(db, id, "account"),
+    account: await narrative(db, id, "account"),
     pairs,
-    actions: actionsFor(db, id),
+    actions: await actionsFor(db, id),
     link: null,
   };
 }
 
-function runDetail(db: Db, id: string, now: Date): CalendarDetailPayload | null {
-  const [found] = db
+async function runDetail(db: Db, id: string, now: Date): Promise<CalendarDetailPayload | null> {
+  const [found] = await db
     .select({ run: s.workflowRuns, slug: s.workflows.slug, name: s.workflows.name })
     .from(s.workflowRuns)
     .innerJoin(s.workflows, eq(s.workflows.id, s.workflowRuns.workflowId))
     .where(eq(s.workflowRuns.id, id))
     .limit(1)
-    .all();
+    ;
   if (!found) return null;
   const { run, slug, name } = found;
   // A queued run has no clock yet, so there is nothing on the canvas to open.
@@ -523,7 +523,7 @@ function runDetail(db: Db, id: string, now: Date): CalendarDetailPayload | null 
   if (!startedAt) return null;
 
   const column = new Map(windowDays(now).map((d, i) => [dayKey(d), `d${i}`]));
-  const median = medians(db).get(run.workflowId);
+  const median = (await medians(db)).get(run.workflowId);
   const end = run.endedAt ?? (run.state === "running" ? now : new Date(startedAt.getTime() + (median ?? ASSUMED_RUN_MS)));
 
   const pairs: CalendarPair[] = [
@@ -546,30 +546,30 @@ function runDetail(db: Db, id: string, now: Date): CalendarDetailPayload | null 
     when: spanName(startedAt, run.endedAt, now, run.state === "running"),
     // A run's account is the one it wrote about itself, not a second one
     // written for this screen.
-    account: narrative(db, run.id, "summary"),
+    account: await narrative(db, run.id, "summary"),
     pairs,
     actions: [],
     link: wayThrough(`Workflow · ${name}`, "Workflows", slug),
   };
 }
 
-function scheduledDetail(db: Db, id: string, now: Date): CalendarDetailPayload | null {
+async function scheduledDetail(db: Db, id: string, now: Date): Promise<CalendarDetailPayload | null> {
   const slug = id.slice("schedule:".length, id.lastIndexOf(":"));
   const at = new Date(Number(id.slice(id.lastIndexOf(":") + 1)));
   if (!slug || Number.isNaN(at.getTime())) return null;
 
-  const [found] = db
+  const [found] = await db
     .select({ workflow: s.workflows, schedule: s.workflowSchedules })
     .from(s.workflows)
     .innerJoin(s.workflowSchedules, eq(s.workflowSchedules.workflowId, s.workflows.id))
     .where(eq(s.workflows.slug, slug))
     .limit(1)
-    .all();
+    ;
   if (!found) return null;
   const { workflow, schedule } = found;
 
   const column = new Map(windowDays(now).map((d, i) => [dayKey(d), `d${i}`]));
-  const median = medians(db).get(workflow.id) ?? ASSUMED_RUN_MS;
+  const median = (await medians(db)).get(workflow.id) ?? ASSUMED_RUN_MS;
   const end = new Date(at.getTime() + median);
 
   return {
@@ -584,7 +584,7 @@ function scheduledDetail(db: Db, id: string, now: Date): CalendarDetailPayload |
     when: spanName(at, null, now, false),
     // Nothing has run yet, so what it says about itself is what it says about
     // every time it runs.
-    account: narrative(db, workflow.id, "summary"),
+    account: await narrative(db, workflow.id, "summary"),
     pairs: [
       { label: "Kind", value: "scheduled run" },
       { label: "Trigger", value: "schedule" },
@@ -596,8 +596,8 @@ function scheduledDetail(db: Db, id: string, now: Date): CalendarDetailPayload |
   };
 }
 
-function reminderDetail(db: Db, id: string, now: Date): CalendarDetailPayload | null {
-  const [r] = db.select().from(s.reminders).where(eq(s.reminders.id, id)).limit(1).all();
+async function reminderDetail(db: Db, id: string, now: Date): Promise<CalendarDetailPayload | null> {
+  const [r] = await db.select().from(s.reminders).where(eq(s.reminders.id, id)).limit(1);
   if (!r?.dueAt) return null;
 
   const column = new Map(windowDays(now).map((d, i) => [dayKey(d), `d${i}`]));
@@ -617,9 +617,9 @@ function reminderDetail(db: Db, id: string, now: Date): CalendarDetailPayload | 
     title: r.title,
     meta: clock(r.dueAt),
     when: spanName(r.dueAt, null, now, false),
-    account: narrative(db, r.id, "account"),
+    account: await narrative(db, r.id, "account"),
     pairs,
-    actions: actionsFor(db, r.id),
+    actions: await actionsFor(db, r.id),
     link: wayThrough(`Reminder · ${r.title}`, "Reminders", r.id),
   };
 }

@@ -29,9 +29,11 @@ test("snapshot preview opens no database and application is explicit and repeata
   expect(applied.exit).toBe(0); expect(JSON.parse(applied.stdout)).toEqual({ records: 1, imported: 1, skipped: 0, verified: 1 });
   const repeated = await run(["--snapshot", snapshot, "--apply", "--database", dbPath]);
   expect(JSON.parse(repeated.stdout)).toEqual({ records: 1, imported: 0, skipped: 1, verified: 1 });
-  const db = initDb(dbPath);
-  try { expect(db.$client.query("SELECT name FROM collection_items").get()).toEqual({ name: "Saved book" }); }
-  finally { db.$client.close(); }
+  const db = await initDb(dbPath);
+  try {
+    const { rawGet } = await import("../src/db/raw");
+    expect(await rawGet(db, "SELECT name FROM collection_items")).toEqual({ name: "Saved book" });
+  } finally { db.$client.close(); }
 }, 30000);
 test("the retired live-fetch flag is rejected", async () => {
   const result = await run(["--fetch", "--snapshot", snapshot]);

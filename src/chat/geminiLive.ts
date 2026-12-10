@@ -369,7 +369,7 @@ export class GeminiLiveSession {
     const datedPrompt = `${chatSystemPrompt()}\n\n${today()}`;
 
     // Mark conversation as voice-invoked in the DB
-    markConversationVoiceInvoked(this.db, this.conversationId, model);
+    await markConversationVoiceInvoked(this.db, this.conversationId, model);
 
     const liveConfig: LiveConnectConfig = {
       responseModalities: [Modality.AUDIO],
@@ -402,7 +402,7 @@ export class GeminiLiveSession {
     };
 
     // A replacement model receives the recent transcript before the mic resumes.
-    const history = loadChat(this.db, this.conversationId).turns.slice(-24).map((turn) => ({
+    const history = (await loadChat(this.db, this.conversationId)).turns.slice(-24).map((turn) => ({
       role: turn.by === "user" ? "user" : "model",
       parts: [{ text: [turn.body, turn.toolSummary].filter(Boolean).join("\n").slice(-4000) }],
     }));

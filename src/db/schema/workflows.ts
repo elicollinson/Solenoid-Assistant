@@ -1,6 +1,6 @@
 // Workflows, their config, and every run.
 import { sql } from "drizzle-orm";
-import { check, index, integer, sqliteTable, text, uniqueIndex, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
+import { boolean, bigserial, check, index, integer, pgTable, text, uniqueIndex, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { APP_TZ, ACTOR, AUTHOR, LOG_LEVEL, RUN_STATE, STEP_STATE, inList, json, ts, tsReq } from "./_shared";
 import { entityId, entityRefNull } from "./entities";
 import { conversations } from "./conversations";
@@ -8,12 +8,12 @@ import { skills } from "./skills";
 
 export const TRIGGER_KIND = ["schedule", "on_demand", "event"] as const;
 
-export const workflows = sqliteTable("workflows", {
+export const workflows = pgTable("workflows", {
   id: entityId(),
   slug: text().notNull(),
   name: text().notNull(),
   triggerKind: text({ enum: TRIGGER_KIND }).notNull(),
-  enabled: integer({ mode: "boolean" }).notNull().default(true),
+  enabled: boolean().notNull().default(true),
   pausedAt: ts(),
   pausedBy: text({ enum: ACTOR }),
   pauseReason: text(),
@@ -46,7 +46,7 @@ export const workflows = sqliteTable("workflows", {
  * reads today is normalised around this column, so when the editor exists the
  * step shape lifts out of the JSON without touching another table.
  */
-export const workflowVersions = sqliteTable("workflow_versions", {
+export const workflowVersions = pgTable("workflow_versions", {
   id: text().primaryKey(),
   workflowId: text().notNull().references(() => workflows.id, { onDelete: "cascade" }),
   version: integer().notNull(),
@@ -58,12 +58,12 @@ export const workflowVersions = sqliteTable("workflow_versions", {
 }, (t) => [uniqueIndex("workflow_versions_number").on(t.workflowId, t.version)]);
 
 /** RRULE, not a prose cadence. "Weekdays, 06:00" is rendered from this. */
-export const workflowSchedules = sqliteTable("workflow_schedules", {
+export const workflowSchedules = pgTable("workflow_schedules", {
   id: text().primaryKey(),
   workflowId: text().notNull().references(() => workflows.id, { onDelete: "cascade" }),
   rrule: text().notNull(),
   tz: text().notNull().default(APP_TZ),
-  enabled: integer({ mode: "boolean" }).notNull().default(true),
+  enabled: boolean().notNull().default(true),
   jitterSecs: integer().notNull().default(0),
   /**
    * What to run it WITH.
@@ -83,7 +83,7 @@ export const workflowSchedules = sqliteTable("workflow_schedules", {
   lastRunAt: ts(),
   label: text(),
 }, (t) => [
-  index("workflow_schedules_due").on(t.nextRunAt).where(sql`${t.enabled} = 1`),
+  index("workflow_schedules_due").on(t.nextRunAt).where(sql`${t.enabled} = true`),
 ]);
 
 /**
@@ -97,7 +97,7 @@ export const workflowSchedules = sqliteTable("workflow_schedules", {
  * the run it started. One whose time passed while the worker was down, or
  * while another run of the workflow was going, starts at the next chance.
  */
-export const workflowOneOffRuns = sqliteTable("workflow_one_off_runs", {
+export const workflowOneOffRuns = pgTable("workflow_one_off_runs", {
   id: text().primaryKey(),
   workflowId: text().notNull().references(() => workflows.id, { onDelete: "cascade" }),
   runAt: tsReq(),
@@ -119,7 +119,7 @@ export const workflowOneOffRuns = sqliteTable("workflow_one_off_runs", {
  * changed once, $25 to $50, and the design shows both the current rule and the
  * correction that produced it.
  */
-export const workflowInstructions = sqliteTable("workflow_instructions", {
+export const workflowInstructions = pgTable("workflow_instructions", {
   id: text().primaryKey(),
   workflowId: text().references(() => workflows.id, { onDelete: "cascade" }),
   text: text().notNull(),
@@ -130,7 +130,7 @@ export const workflowInstructions = sqliteTable("workflow_instructions", {
   version: integer().notNull().default(1),
   effectiveFrom: tsReq(),
   retiredAt: ts(),
-  supersedesId: text().references((): AnySQLiteColumn => workflowInstructions.id, { onDelete: "set null" }),
+  supersedesId: text().references((): AnyPgColumn => workflowInstructions.id, { onDelete: "set null" }),
 }, (t) => [
   index("workflow_instructions_active").on(t.workflowId).where(sql`${t.retiredAt} is null`),
 ]);
@@ -138,7 +138,7 @@ export const workflowInstructions = sqliteTable("workflow_instructions", {
 export const PERMISSION_MODE = ["allow", "ask", "deny"] as const;
 
 /** "Anything that commits money waits for me" — the machine-readable half. */
-export const workflowPermissions = sqliteTable("workflow_permissions", {
+export const workflowPermissions = pgTable("workflow_permissions", {
   id: text().primaryKey(),
   /** Null means global rather than per-workflow. */
   workflowId: text().references(() => workflows.id, { onDelete: "cascade" }),
@@ -161,7 +161,7 @@ export const workflowPermissions = sqliteTable("workflow_permissions", {
 
 export const RUN_TRIGGER = ["schedule", "manual", "event", "retry"] as const;
 
-export const workflowRuns = sqliteTable("workflow_runs", {
+export const workflowRuns = pgTable("workflow_runs", {
   id: entityId(),
   workflowId: text().notNull().references(() => workflows.id, { onDelete: "cascade" }),
   versionId: text().references(() => workflowVersions.id, { onDelete: "set null" }),
@@ -169,7 +169,7 @@ export const workflowRuns = sqliteTable("workflow_runs", {
   ordinal: integer().notNull(),
   trigger: text({ enum: RUN_TRIGGER }).notNull(),
   triggeredBy: text({ enum: ACTOR }),
-  parentRunId: text().references((): AnySQLiteColumn => workflowRuns.id, { onDelete: "set null" }),
+  parentRunId: text().references((): AnyPgColumn => workflowRuns.id, { onDelete: "set null" }),
   state: text({ enum: RUN_STATE }).notNull(),
   stepIndex: integer(),
   stepTotal: integer(),
@@ -201,10 +201,10 @@ export const workflowRuns = sqliteTable("workflow_runs", {
  * depths: TraceTree renders the tree, ToolCalls renders the leaves where
  * isTool = 1. Two tables would mean writing every gmail.draft twice.
  */
-export const runSteps = sqliteTable("run_steps", {
+export const runSteps = pgTable("run_steps", {
   id: entityId(),
   runId: text().notNull().references(() => workflowRuns.id, { onDelete: "cascade" }),
-  parentId: text().references((): AnySQLiteColumn => runSteps.id, { onDelete: "cascade" }),
+  parentId: text().references((): AnyPgColumn => runSteps.id, { onDelete: "cascade" }),
   ordinal: integer().notNull(),
   depth: integer().notNull().default(0),
   /** Literal, machine-side: "reconcile.match_invoices". */
@@ -213,7 +213,7 @@ export const runSteps = sqliteTable("run_steps", {
   /** Short amber aside: "Ferris — held per instruction". */
   note: text(),
   state: text({ enum: STEP_STATE }).notNull().default("ok"),
-  isTool: integer({ mode: "boolean" }).notNull().default(false),
+  isTool: boolean().notNull().default(false),
   toolName: text(),
   toolArgs: json<Record<string, unknown>>(),
   /** Entity id, when the result is a row rather than a blob. */
@@ -223,16 +223,16 @@ export const runSteps = sqliteTable("run_steps", {
   endedAt: ts(),
   durationMs: integer(),
   spanId: text(),
-  retryOfId: text().references((): AnySQLiteColumn => runSteps.id, { onDelete: "set null" }),
+  retryOfId: text().references((): AnyPgColumn => runSteps.id, { onDelete: "set null" }),
 }, (t) => [
   check("run_steps_state_check", inList(t.state, STEP_STATE)),
   uniqueIndex("run_steps_ordinal").on(t.runId, t.parentId, t.ordinal),
   index("run_steps_tree").on(t.runId, t.parentId, t.ordinal),
-  index("run_steps_tools").on(t.runId).where(sql`${t.isTool} = 1`),
+  index("run_steps_tools").on(t.runId).where(sql`${t.isTool} = true`),
 ]);
 
-export const runLogs = sqliteTable("run_logs", {
-  id: integer().primaryKey({ autoIncrement: true }),
+export const runLogs = pgTable("run_logs", {
+  id: bigserial({ mode: "number" }).primaryKey(),
   runId: text().notNull().references(() => workflowRuns.id, { onDelete: "cascade" }),
   at: tsReq(),
   /** The design prints 06:12:04.221 — sub-millisecond lives here. */
@@ -254,14 +254,14 @@ export const EFFECT_KIND = ["created", "updated", "sent", "filed", "held", "move
  * The `changed: [...]` list. A table rather than a text array so "2 events
  * moved" points at the actual calendar items, and so an effect can be reverted.
  */
-export const runEffects = sqliteTable("run_effects", {
+export const runEffects = pgTable("run_effects", {
   id: text().primaryKey(),
   runId: text().notNull().references(() => workflowRuns.id, { onDelete: "cascade" }),
   ordinal: integer().notNull(),
   text: text().notNull(),
   effectKind: text({ enum: EFFECT_KIND }).notNull().default("note"),
   targetId: entityRefNull(),
-  reversible: integer({ mode: "boolean" }).notNull().default(false),
+  reversible: boolean().notNull().default(false),
   revertedAt: ts(),
 }, (t) => [
   check("run_effects_kind_check", inList(t.effectKind, EFFECT_KIND)),
@@ -273,7 +273,7 @@ export const runEffects = sqliteTable("run_effects", {
  * waited out an inference hold. A run now waits as a queued `agent_runs` row,
  * which carries its own parameters, so nothing reads or writes this table.
  */
-export const runQueue = sqliteTable("run_queue", {
+export const runQueue = pgTable("run_queue", {
   runId: text().primaryKey().references(() => workflowRuns.id, { onDelete: "cascade" }),
   args: json<Record<string, unknown>>().notNull().default(sql`'{}'`),
   /** A person's guidance for this run (from chat), kept until it starts. */
@@ -290,7 +290,7 @@ export const runQueue = sqliteTable("run_queue", {
  * not release each other. Every hold expires, so a script that crashes before
  * releasing pauses the assistant for hours, not forever.
  */
-export const inferenceHolds = sqliteTable("inference_holds", {
+export const inferenceHolds = pgTable("inference_holds", {
   id: text().primaryKey(),
   /** Caller-chosen name, e.g. "evals:gemma-sweep". Release is by name. */
   holder: text().notNull(),

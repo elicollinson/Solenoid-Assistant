@@ -1,1 +1,0 @@
-ALTER TABLE `workflow_schedules` ADD `args` text DEFAULT '{}' NOT NULL;

@@ -155,7 +155,7 @@ export class VictoriaLogsSink {
    * loop with a queue in it.
    */
   private complain(error: unknown): void {
-    const now = Date.now();
+    const now = new Date().getTime();
     if (now - this.lastComplaintAt < COMPLAINT_INTERVAL_MS) return;
     this.lastComplaintAt = now;
     const why = error instanceof Error ? error.message : String(error);

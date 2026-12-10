@@ -10,7 +10,7 @@
 // A workflow's parent and child sessions are kept here too, a child under its
 // parent's id.
 import type { ListDelta, PendingCheckpointState } from "@elicollinson/solenoid-engine";
-import { check, index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { boolean, check, index, integer, primaryKey, pgTable, text } from "drizzle-orm/pg-core";
 import { inList, json } from "./_shared";
 
 export const CHAT_SESSION_STATUS = [
@@ -29,7 +29,7 @@ export const CHAT_CHECKPOINT_KIND = [
   "turn_end",
 ] as const;
 
-export const chatSessions = sqliteTable("chat_sessions", {
+export const chatSessions = pgTable("chat_sessions", {
   id: text().primaryKey(),
   parentId: text(),
   title: text().notNull(),
@@ -49,13 +49,13 @@ export const chatSessions = sqliteTable("chat_sessions", {
   index("chat_sessions_status").on(t.status),
 ]);
 
-export const chatCheckpoints = sqliteTable("chat_checkpoints", {
+export const chatCheckpoints = pgTable("chat_checkpoints", {
   sessionId: text().notNull().references(() => chatSessions.id, { onDelete: "cascade" }),
   seq: integer().notNull(),
   kind: text({ enum: CHAT_CHECKPOINT_KIND }).notNull(),
   deviceId: text().notNull(),
   deviceName: text().notNull(),
-  committed: integer({ mode: "boolean" }).notNull().default(false),
+  committed: boolean().notNull().default(false),
   turnStartSeq: integer().notNull(),
   /** How the model's transcript changed: `{ keep, add }`. */
   transcript: json<ListDelta>().notNull(),

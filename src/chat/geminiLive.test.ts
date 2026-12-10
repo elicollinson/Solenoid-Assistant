@@ -291,10 +291,36 @@ for (const stop of ["cancel", "close"] as const) {
       resolveTool({ answer: "obsolete" });
       await Promise.resolve();
       expect(responses).toHaveLength(0);
-      expect(events.filter((event) => event.type === "tool")).toHaveLength(0);
+      // A cancelled call still ran, so it stays on the record; Gemini just
+      // never hears the answer. A closed session has nobody left to tell.
+      expect(events.filter((event) => event.type === "tool")).toHaveLength(stop === "cancel" ? 1 : 0);
     });
   });
 }
+
+test("a write is refused, not run, when there is no screen to approve it on", async () => {
+  await withLiveHarness(async ({ session, receive, responses }) => {
+    let ran = false;
+    const tools = (session as unknown as { toolsByName: Map<string, unknown> }).toolsByName;
+    tools.set("test_change", { name: "test_change", kind: "write", description: "Change a thing.",
+      execute: async () => { ran = true; return { ok: true }; } });
+    await receive({ toolCall: { functionCalls: [{ id: "w-1", name: "test_change" }] } });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ran).toBe(false);
+    expect(JSON.stringify(responses[0])).toContain("Nothing was written");
+  });
+});
+
+test("offers no built-in Google search: web search must be a visible tool call", async () => {
+  await withLiveHarness(async ({ connection }) => {
+    const tools = (connection.config?.tools ?? []) as Array<Record<string, unknown>>;
+    expect(tools.some((tool) => "googleSearch" in tool)).toBe(false);
+    const names = tools.flatMap((tool) =>
+      ((tool.functionDeclarations ?? []) as Array<{ name?: string }>).map((d) => d.name));
+    expect(names).toContain("tavily_search");
+  });
+});
 
 test("turning thinking off omits thinking config and retains blocking tool behavior", async () => {
   await withLiveHarness(async ({ session, receive, connections }) => {

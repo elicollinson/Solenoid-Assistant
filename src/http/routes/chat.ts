@@ -28,6 +28,22 @@ import { NotWaitingError, answerApproval, runChatTurn } from "../../chat/session
 import { getDefaultCoordinator, type SessionCoordinator } from "../../chat/coordinator";
 import type { ChatEvent } from "../../chat/turn";
 import { GeminiLiveSession } from "../../chat/geminiLive";
+import { TOOL_GROUP_CATALOG, buildToolGroups } from "../../tools/groups";
+
+/** Read or write, by wire name, for every tool in the catalog. Built once. */
+let kindByTool: Map<string, "read" | "write"> | undefined;
+function toolKinds(db: Db): (toolName: string) => "read" | "write" {
+  if (!kindByTool) {
+    kindByTool = new Map();
+    for (const group of buildToolGroups({ db }, Object.keys(TOOL_GROUP_CATALOG), { trust: "full" })) {
+      for (const tool of group.tools) {
+        kindByTool.set(tool.definition.function.name, tool.kind === "write" ? "write" : "read");
+      }
+    }
+  }
+  const kinds = kindByTool;
+  return (toolName) => kinds.get(toolName) ?? "read";
+}
 
 /**
  * Legacy agent, built lazily only when a caller explicitly uses the legacy path.
@@ -116,7 +132,7 @@ export function createChatRoutes(
       ({ params, query, set }) => {
         const db = resolveDb();
         const id = params.id === "latest" ? latestConversation(db) : params.id;
-        const chat = loadChat(db, id, new Date(), asked(query));
+        const chat = loadChat(db, id, new Date(), asked(query), toolKinds(db));
         if (!chat.turns.length && !exists(db, id)) {
           set.status = 404;
           return { error: `No conversation with id ${id}` };

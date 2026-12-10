@@ -25,6 +25,7 @@
 // exists before the actions that name it.
 import { and, desc, eq, gte, isNull, notExists, sql } from "drizzle-orm";
 import type { ApprovalOutcome } from "../../shared/chat";
+import { DEFAULT_LIVE_MODEL } from "../../core/config";
 import { ulid, type Db } from "../index";
 import * as s from "../schema";
 import { clearSlot, narrate, touch, writePairs, type Pair, type Tx } from "./_shared";
@@ -512,7 +513,7 @@ export function noteApprovalOutcome(db: Db, decisionId: string, followed: string
 export function markConversationVoiceInvoked(
   db: Db,
   conversationId: string,
-  model = "models/gemini-4-live",
+  model = DEFAULT_LIVE_MODEL,
 ): void {
   db.update(s.conversations)
     .set({

@@ -17,6 +17,8 @@ export interface VoiceModeState {
   isWorking: boolean;
   extendedThinking: boolean;
   toggleExtendedThinking: () => void;
+  thinkingLevel: "low" | "medium" | "high";
+  setThinkingLevel: (level: "low" | "medium" | "high") => void;
   isMuted: boolean;
   error: string | null;
   analyserNode: AnalyserNode | null;
@@ -31,6 +33,7 @@ export function useVoiceMode({ conversationId, onTurnComplete, ensureConversatio
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isWorking, setIsWorking] = useState(false);
   const [extendedThinking, setExtendedThinking] = useState(true);
+  const [thinkingLevel, setThinkingLevelState] = useState<"low" | "medium" | "high">("high");
   const readyRef = useRef(false);
   const [isMuted, setIsMuted] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -234,11 +237,13 @@ export function useVoiceMode({ conversationId, onTurnComplete, ensureConversatio
             reason?: string;
             working?: boolean;
             thinking?: boolean;
+            thinkingLevel?: "low" | "medium" | "high";
           };
 
           if (msg.type === "ready") {
             readyRef.current = true;
             if (typeof msg.thinking === "boolean") setExtendedThinking(msg.thinking);
+            if (msg.thinkingLevel) setThinkingLevelState(msg.thinkingLevel);
             setStatus("open");
             setActive(true);
           } else if (msg.type === "reconnecting") {
@@ -369,6 +374,14 @@ export function useVoiceMode({ conversationId, onTurnComplete, ensureConversatio
     wsRef.current.send(JSON.stringify({ type: "set_extended_thinking", enabled: !extendedThinking }));
   }, [extendedThinking, isWorking, isSpeaking]);
 
+  const setThinkingLevel = useCallback((level: "low" | "medium" | "high") => {
+    if (!readyRef.current || isWorking || isSpeaking || wsRef.current?.readyState !== WebSocket.OPEN) return;
+    readyRef.current = false;
+    setError(null);
+    setStatus("connecting");
+    wsRef.current.send(JSON.stringify({ type: "set_thinking_level", level }));
+  }, [isWorking, isSpeaking]);
+
   const stopVoice = useCallback(() => {
     cleanup();
   }, [cleanup]);
@@ -392,6 +405,8 @@ export function useVoiceMode({ conversationId, onTurnComplete, ensureConversatio
     isWorking,
     extendedThinking,
     toggleExtendedThinking,
+    thinkingLevel,
+    setThinkingLevel,
     isMuted,
     error,
     analyserNode,

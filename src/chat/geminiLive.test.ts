@@ -310,6 +310,42 @@ test("turning thinking off omits thinking config and retains blocking tool behav
   });
 });
 
+test("a legacy standard-3.8 override keeps thinking off with blocking tool behavior", async () => {
+  await withLiveHarness(async ({ connection, receive }) => {
+    expect(connection.model).toBe("models/gemini-3.8-live");
+    expect(connection.config).not.toHaveProperty("thinkingConfig");
+    const tools = connection.config?.tools as Array<{ functionDeclarations?: Array<{ behavior?: Behavior }> }>;
+    expect(tools.flatMap((tool) => tool.functionDeclarations ?? []).every((tool) => tool.behavior === Behavior.BLOCKING)).toBe(true);
+    await receive({ serverContent: { outputTranscription: { text: "Hello." }, turnComplete: true } });
+    expect(loadChat(db, conversationId).turns[0]!.body).toBe("Hello.");
+  }, { GEMINI_LIVE_MODEL: "models/gemini-3.8-live" });
+});
+
+test("selecting a thinking level reconnects at that level and turns thinking on", async () => {
+  await withLiveHarness(async ({ session, receive, connections, events }) => {
+    await session.setExtendedThinking(false);
+    await receive({ setupComplete: {} });
+    await session.setThinkingLevel("low");
+    expect(events).toContainEqual({ type: "reconnecting" });
+    const thinking = connections[2]!;
+    expect(thinking.model).toBe("models/gemini-4-live");
+    expect(thinking.config?.thinkingConfig).toEqual({ thinkingLevel: ThinkingLevel.LOW });
+    const tools = thinking.config?.tools as Array<{ functionDeclarations?: Array<{ behavior?: Behavior }> }>;
+    expect(tools.flatMap((tool) => tool.functionDeclarations ?? []).every((tool) => tool.behavior === Behavior.NON_BLOCKING)).toBe(true);
+    await receive({ setupComplete: {} });
+    // The ready event reports the active level to the client.
+    expect(events.filter((event) => event.type === "ready").at(-1)).toMatchObject({ thinking: true, thinkingLevel: "low" });
+  });
+});
+
+test("setting the already-active thinking level does not reconnect", async () => {
+  await withLiveHarness(async ({ session, connections, events }) => {
+    await session.setThinkingLevel("high");
+    expect(connections).toHaveLength(1);
+    expect(events.filter((event) => event.type === "ready").at(-1)).toMatchObject({ thinking: true, thinkingLevel: "high" });
+  });
+});
+
 describe("WAV & MIME helpers", () => {
   test("parseMimeType parses standard Gemini Live audio formats", () => {
     const parsed16k = parseMimeType("audio/pcm;rate=16000");

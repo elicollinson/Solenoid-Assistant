@@ -177,6 +177,29 @@ for (const width of [1240, 390]) {
     expect(contexts).toHaveLength(1);
   });
 
+  test(`thinking level select reconnects voice at the chosen level at ${width}px`, async () => {
+    await mount(width);
+    await click("Voice");
+    const socket = sockets[0]!;
+    await act(async () => socket.receive({ type: "ready", model: "models/gemini-4-live", thinking: true, thinkingLevel: "high" }));
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="Thinking level"]')!;
+    expect(select.value).toBe("high");
+    await act(async () => {
+      select.value = "low";
+      select.dispatchEvent(new browser.Event("change", { bubbles: true }) as unknown as Event);
+    });
+    expect(JSON.parse(socket.sent.at(-1)!)).toEqual({ type: "set_thinking_level", level: "low" });
+    await act(async () => socket.receive({ type: "reconnecting" }));
+    expect(select.disabled).toBe(true);
+    await act(async () => socket.receive({ type: "ready", model: "models/gemini-4-live", thinking: true, thinkingLevel: "low" }));
+    expect(select.value).toBe("low");
+    expect(select.disabled).toBe(false);
+    await act(async () => socket.receive({ type: "interaction_status", working: true }));
+    expect(select.disabled).toBe(true);
+    await act(async () => socket.receive({ type: "interaction_status", working: false }));
+    expect(select.disabled).toBe(false);
+  });
+
   test(`fresh chat and uninterrupted voice through navigation at ${width}px`, async () => {
     await mount(width);
     // Loading opens a draft and writes nothing, StrictMode replay included.

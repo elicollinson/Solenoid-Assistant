@@ -30,7 +30,7 @@ describe("migrations", () => {
   test("every table and view exists", async () => {
     const tables = await rawAll<{ name: string }>(db,
         `SELECT tablename AS name FROM pg_tables WHERE schemaname = current_schema()
-         AND tablename NOT LIKE 'search_%'`,
+         AND tablename NOT LIKE 'search_%' AND tablename <> '__drizzle_migrations'`,
       );
     const views = await rawAll<{ name: string }>(db,
         `SELECT viewname AS name FROM pg_views WHERE schemaname = current_schema()`,

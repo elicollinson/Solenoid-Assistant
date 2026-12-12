@@ -167,6 +167,18 @@ describe("what comes back", () => {
     expect(capped.transactions.map((t) => t.id)).toEqual(["TRN-3", "TRN-2"]);
   });
 
+  test("a date-only until includes that whole day", async () => {
+    await snapshot();
+    await account("ACT-1", { name: "Savor (9787)" });
+    await txn("ACT-1", "TRN-1", new Date("2026-05-30T10:00:00Z"), -5);
+    await txn("ACT-1", "TRN-2", new Date("2026-05-31T23:30:00Z"), -6);
+    await txn("ACT-1", "TRN-3", new Date("2026-06-01T00:30:00Z"), -7);
+
+    const result = await call("finance_transactions", { until: "2026-05-31" }) as { transactions: { id: string }[] };
+    // "until 2026-05-31" is the whole day, not the midnight that starts it.
+    expect(result.transactions.map((t) => t.id)).toEqual(["TRN-2", "TRN-1"]);
+  });
+
   test("a date that is not a date is refused by name", async () => {
     await snapshot();
     await account("ACT-1");

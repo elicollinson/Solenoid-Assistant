@@ -15,7 +15,7 @@
 // token does (see ../core/config.ts). Both tools are reads: nothing here
 // writes to the bank, and nothing here can — the route is a GET.
 import { z } from "zod";
-import { and, desc, eq, gte, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, lte, lt, sql } from "drizzle-orm";
 import type { Db } from "../db";
 import { defineTool } from "../core/tools";
 import { defineToolGroup, type ToolGroup } from "../core/toolGroups";
@@ -145,10 +145,20 @@ export function financeGroup(context: ToolGroupContext): ToolGroup {
           const untilMs = until ? Date.parse(until) : Number.NaN;
           if (since && Number.isNaN(sinceMs)) throw new Error(`since is not a date: ${since.slice(0, 40)}`);
           if (until && Number.isNaN(untilMs)) throw new Error(`until is not a date: ${until.slice(0, 40)}`);
+          // A date-only `until` means the whole day: parsed as-is it is
+          // midnight UTC at the start of the day, which would drop everything
+          // posted after 00:00, so bound at the next midnight instead.
+          const untilInclusiveDay = !!until && /^\d{4}-\d{2}-\d{2}$/.test(until);
+          const untilCondition =
+            Number.isNaN(untilMs)
+              ? undefined
+              : untilInclusiveDay
+                ? lt(WHEN, new Date(untilMs + 86_400_000))
+                : lte(WHEN, new Date(untilMs));
           const conditions = [
             accountId ? eq(s.financeTransactions.accountId, accountId) : undefined,
             Number.isNaN(sinceMs) ? undefined : gte(WHEN, new Date(sinceMs)),
-            Number.isNaN(untilMs) ? undefined : lte(WHEN, new Date(untilMs)),
+            untilCondition,
           ].filter((c): c is NonNullable<typeof c> => c !== undefined);
           const rows = await db
             .select({

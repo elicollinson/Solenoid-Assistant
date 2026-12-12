@@ -14,7 +14,7 @@
 // as it was and records why, sanitized, in the sync state row.
 import type { Db } from "../db";
 import * as s from "../db/schema";
-import { fetchSimpleFinAccountSet } from "./simplefin";
+import { fetchSimpleFinAccountSet, type SimpleFinAccountSet } from "./simplefin";
 
 /** The one sync-state row's id. */
 export const FINANCE_SYNC_ID = "simplefin";
@@ -32,7 +32,7 @@ export interface FinanceSyncResult {
 
 export async function syncFinance(db: Db, options: { signal?: AbortSignal; now?: Date } = {}): Promise<FinanceSyncResult> {
   const now = options.now ?? new Date();
-  let set;
+  let set: SimpleFinAccountSet;
   try {
     set = await fetchSimpleFinAccountSet({ signal: options.signal, now });
   } catch (error) {

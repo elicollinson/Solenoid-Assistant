@@ -1072,8 +1072,16 @@ own; `clientLog()` in `web/src/log.ts` is how anything else does.
 
 ```bash
 bun run typecheck
-bun test
+bun run test
 ```
+
+The suite runs against a real Postgres. On the Mini that is the production
+server on the Studio, through dbproxy (`SOLENOID_DBPROXY_TOKEN`); tests use
+their own `test_pool_*` schemas, which are kept and emptied between tests.
+Every query is a network round trip of about 5 ms, so `bun run test` allows
+each test 60 seconds instead of Bun's 5, and a full run takes around 20
+minutes. Against a local server (`TEST_DATABASE_URL`, as CI does) it takes
+about four.
 
 Live macOS and integration checks are intentionally separate from the unit suite:
 

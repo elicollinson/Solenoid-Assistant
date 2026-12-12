@@ -4,16 +4,22 @@ import { actOnScreening, useScreening, useScreeningEvent } from "./api";
 import {
   SCREENING_OUTCOMES,
   SCREENING_OUTCOME_LABELS,
+  SCREENING_SOURCE_FILTERS,
+  SCREENING_SOURCE_LABELS,
+  SCREENING_WINDOWS,
+  SCREENING_WINDOW_LABELS,
+  type IngestionOverviewView,
   type ScreeningDetail,
   type ScreeningEvent,
   type ScreeningOutcomeName,
+  type ScreeningSourceFilter,
+  type ScreeningWindow,
 } from "../../../src/shared/screening";
 
 /* What prompt-injection screening withheld, stopped a run on, or could not
-   judge. The page exists so a person can look at what the screener caught and
-   decide whether it was right, and then say so: release a text they have read,
-   take that back, or move a stuck log scan on. The text shown here was kept
-   from a model and is drawn as plain text, never as markup or links. */
+   judge — plus the background ingestion queue's live gate status and attack
+   positive rates across input types. The text shown here was kept from a model
+   and is drawn as plain text, never as markup or links. */
 
 const PAGE = 30;
 
@@ -40,13 +46,52 @@ const screened: CSSProperties = {
   overflow: "auto",
 };
 
+const panel: CSSProperties = {
+  padding: "var(--sp-5)",
+  background: "var(--surface-panel)",
+  border: "var(--border)",
+  borderRadius: "var(--radius-control)",
+  display: "flex",
+  flexDirection: "column",
+  gap: "var(--sp-4)",
+};
+
+const thCell: CSSProperties = {
+  textAlign: "left",
+  padding: "var(--sp-2) var(--sp-3)",
+  borderBottom: "var(--border)",
+  font: "var(--text-mono-control)",
+  color: "var(--text-3)",
+  fontWeight: 500,
+};
+
+const tdCell: CSSProperties = {
+  padding: "var(--sp-2) var(--sp-3)",
+  borderBottom: "var(--border)",
+  font: "var(--text-body-sm)",
+  color: "var(--text-2)",
+  verticalAlign: "top",
+};
+
 const when = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+const pct = (value: number | null): string =>
+  value === null ? "—" : `${(value * 100).toFixed(value > 0 && value < 0.01 ? 2 : 1)}%`;
 
 /** Where it happened, in a few words. */
 function whereOf(event: ScreeningEvent): string {
+  if (event.sourceKind) return `ingestion · ${SCREENING_SOURCE_LABELS[event.sourceKind]}`;
   if (event.workflow) return `workflow ${event.workflow}`;
   if (event.sessionId) return "chat";
   return event.service ?? "unknown";
+}
+
+/** Heading for one screening event row. */
+function headingOf(event: ScreeningEvent): string {
+  if (event.sourceSummary) return event.sourceSummary;
+  if (event.tool) return `Output of ${event.tool}`;
+  if (event.boundary) return `Text at the ${event.boundary.replace(/_/g, " ")} boundary`;
+  return "Screened text";
 }
 
 /** Why, in the screener's own terms. */
@@ -61,15 +106,127 @@ function whyOf(event: ScreeningEvent): string {
   return parts.length ? parts.join(" · ") : "The screener gave no detail.";
 }
 
+function gateLabel(overview: IngestionOverviewView): string {
+  if (!overview.gate.paused) return "Scanning active";
+  switch (overview.gate.reason) {
+    case "chat_active":
+      return "Paused · chat active";
+    case "chat_cooldown":
+      return "Paused · chat idle cooldown";
+    case "workflow_running":
+      return "Paused · workflow running";
+    case "inference_hold":
+      return "Paused · inference hold";
+    case "screener_disabled":
+      return "Paused · screening disabled";
+    default:
+      return "Paused";
+  }
+}
+
+export function IngestionQueuePanel({
+  ingestion,
+  window,
+  onWindowChange,
+}: {
+  ingestion: IngestionOverviewView;
+  window: ScreeningWindow;
+  onWindowChange: (next: ScreeningWindow) => void;
+}) {
+  const backlog = ingestion.totals.pending + ingestion.totals.scanning;
+
+  return (
+    <section aria-label="Ingestion scanning queue" style={panel}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "var(--sp-4)" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--sp-3)" }}>
+          <MonoLabel>Ingestion scanning queue</MonoLabel>
+          <Badge>{gateLabel(ingestion)}</Badge>
+          {backlog > 0 ? <MonoLabel>{backlog} queued</MonoLabel> : <MonoLabel>Queue empty</MonoLabel>}
+          {ingestion.totals.scanned > 0 ? (
+            <MonoLabel>
+              Overall positive rate: {pct(ingestion.totals.positiveRate)} ({ingestion.totals.flaggedEvents}/{ingestion.totals.scanned})
+            </MonoLabel>
+          ) : null}
+        </div>
+        <label style={{ display: "flex", alignItems: "center", gap: "var(--sp-2)" }}>
+          <MonoLabel>Window</MonoLabel>
+          <select
+            style={field}
+            value={window}
+            onChange={(e) => onWindowChange(e.target.value as ScreeningWindow)}
+          >
+            {SCREENING_WINDOWS.map((w) => (
+              <option key={w} value={w}>
+                {SCREENING_WINDOW_LABELS[w]}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      {ingestion.gate.paused && ingestion.gate.detail ? (
+        <p style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--text-3)" }}>
+          {ingestion.gate.detail}
+        </p>
+      ) : null}
+
+      <div style={{ overflowX: "auto" }}>
+        <table style={{ width: "100%", borderCollapse: "collapse" }}>
+          <thead>
+            <tr>
+              <th style={thCell}>Input type</th>
+              <th style={thCell}>Scanned</th>
+              <th style={thCell}>Flagged</th>
+              <th style={thCell}>Positive rate</th>
+              <th style={thCell}>Released (FP)</th>
+              <th style={thCell}>Confirmed rate</th>
+              <th style={thCell}>Queued</th>
+            </tr>
+          </thead>
+          <tbody>
+            {ingestion.bySource.map((row) => {
+              const queued = row.queue.pending + row.queue.scanning;
+              return (
+                <tr key={row.sourceKind} style={row.mode === "stub" ? { opacity: 0.65 } : undefined}>
+                  <td style={{ ...tdCell, color: "var(--text-1)" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "var(--sp-2)" }}>
+                      <span>{row.label}</span>
+                      {row.mode === "stub" ? <Badge>TODO</Badge> : null}
+                    </div>
+                  </td>
+                  <td style={tdCell}>{row.mode === "stub" ? "—" : row.window.scanned.toLocaleString()}</td>
+                  <td style={tdCell}>{row.mode === "stub" ? "—" : row.window.flagged.toLocaleString()}</td>
+                  <td style={tdCell}>{row.mode === "stub" ? "—" : pct(row.window.positiveRate)}</td>
+                  <td style={tdCell}>{row.mode === "stub" ? "—" : row.window.released.toLocaleString()}</td>
+                  <td style={tdCell}>{row.mode === "stub" ? "—" : pct(row.window.confirmedPositiveRate)}</td>
+                  <td style={tdCell}>
+                    {row.mode === "stub"
+                      ? "—"
+                      : `${queued.toLocaleString()}${row.queue.failed > 0 ? ` (${row.queue.failed} failed)` : ""}`}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
 export function ScreeningView({ run, onAll }: { run: string | null; onAll: () => void }) {
   const [outcome, setOutcome] = useState<"" | ScreeningOutcomeName>("");
+  const [source, setSource] = useState<"" | ScreeningSourceFilter>("");
+  const [window, setWindow] = useState<ScreeningWindow>("30d");
   const [offset, setOffset] = useState(0);
   const [nonce, setNonce] = useState(0);
   const [open, setOpen] = useState<string | null>(null);
   const query = new URLSearchParams({
     limit: String(PAGE),
     offset: String(offset),
+    window,
     ...(outcome ? { outcome } : {}),
+    ...(source ? { source } : {}),
     ...(run ? { run } : {}),
   });
   const result = useScreening(query.toString(), nonce);
@@ -91,7 +248,7 @@ export function ScreeningView({ run, onAll }: { run: string | null; onAll: () =>
             Screening
           </h1>
           <p style={{ margin: 0, font: "var(--text-body)", color: "var(--text-3)", maxWidth: "var(--measure)", textWrap: "pretty" }}>
-            What prompt-injection screening kept from a model, stopped a run on, or could not judge. Nothing here was shown to an agent.
+            What prompt-injection screening kept from a model, withheld from ingestion, stopped a run on, or could not judge. Nothing here was shown to an agent.
             Open an event to read the text, and release it if it is safe.
           </p>
         </div>
@@ -108,6 +265,14 @@ export function ScreeningView({ run, onAll }: { run: string | null; onAll: () =>
           gap: "var(--sp-5)",
         }}
       >
+        {result.status === "ready" ? (
+          <IngestionQueuePanel
+            ingestion={result.data.ingestion}
+            window={window}
+            onWindowChange={(next) => { setWindow(next); setOffset(0); }}
+          />
+        ) : null}
+
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-end", gap: "var(--sp-5)" }}>
           <label style={{ display: "flex", flexDirection: "column", gap: "var(--sp-2)" }}>
             <MonoLabel>Show</MonoLabel>
@@ -120,6 +285,21 @@ export function ScreeningView({ run, onAll }: { run: string | null; onAll: () =>
               {SCREENING_OUTCOMES.map((name) => (
                 <option key={name} value={name}>
                   {SCREENING_OUTCOME_LABELS[name]}{result.status === "ready" ? ` (${result.data.counts[name]})` : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: "var(--sp-2)" }}>
+            <MonoLabel>Source</MonoLabel>
+            <select
+              style={field}
+              value={source}
+              onChange={(e) => { setSource(e.target.value as "" | ScreeningSourceFilter); setOffset(0); setOpen(null); }}
+            >
+              <option value="">All sources</option>
+              {SCREENING_SOURCE_FILTERS.map((name) => (
+                <option key={name} value={name}>
+                  {SCREENING_SOURCE_LABELS[name]}
                 </option>
               ))}
             </select>
@@ -139,7 +319,7 @@ export function ScreeningView({ run, onAll }: { run: string | null; onAll: () =>
             <MonoLabel>{result.data.total} {result.data.total === 1 ? "event" : "events"}</MonoLabel>
             {!result.data.events.length ? (
               <p style={{ margin: 0, color: "var(--text-3)", maxWidth: "var(--measure)", textWrap: "pretty" }}>
-                {outcome || run
+                {outcome || source || run
                   ? "Nothing matches."
                   : "Nothing has been withheld or stopped since this record began. Text that screening allowed is not listed."}
               </p>
@@ -173,7 +353,7 @@ export function ScreeningRow({
   event: ScreeningEvent;
   open: boolean;
   onOpen: () => void;
-  /** Something was released, taken back or skipped: the list should be read again. */
+  /** Something was released, taken back, retried or skipped: the list should be read again. */
   onChanged?: () => void;
 }) {
   return (
@@ -182,11 +362,12 @@ export function ScreeningRow({
         <MonoLabel>
           {SCREENING_OUTCOME_LABELS[event.outcome]} · {when(event.at)} · {whereOf(event)}
         </MonoLabel>
+        {event.sourceKind ? <Badge>{SCREENING_SOURCE_LABELS[event.sourceKind]}</Badge> : null}
         {event.textReleased ? <Badge>released</Badge> : null}
         {event.resolution === "skipped" ? <Badge>skipped</Badge> : null}
       </div>
       <h2 style={{ margin: 0, font: "var(--text-body)", color: "var(--text-1)" }}>
-        {event.tool ? `Output of ${event.tool}` : event.boundary ? `Text at the ${event.boundary.replace(/_/g, " ")} boundary` : "Screened text"}
+        {headingOf(event)}
       </h2>
       <p style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--text-2)" }}>{whyOf(event)}</p>
       {event.repeats ? (
@@ -233,7 +414,7 @@ function ScreenedText({ event, onChanged }: { event: ScreeningEvent; onChanged?:
   );
 }
 
-type ScreeningAction = "release" | "unrelease" | "skip";
+type ScreeningAction = "release" | "unrelease" | "retry" | "skip";
 
 const NOTE: CSSProperties = { margin: 0, font: "var(--text-body-sm)", color: "var(--text-3)", maxWidth: "var(--measure)", textWrap: "pretty" };
 const ACTION: CSSProperties = { display: "flex", flexDirection: "column", gap: "var(--sp-2)" };
@@ -243,10 +424,11 @@ const BUTTONS: CSSProperties = { display: "flex", flexWrap: "wrap", alignItems: 
  * What a person can do about one event, each said in a line before it is done.
  *
  * Release and skip both take a second press: one lets a text through from then
- * on, the other leaves logs unread, and neither should follow from a slip. The
- * second press is drawn here in place of the first, never in a browser dialog.
- * What the server answers replaces the event on screen, and its refusals are
- * shown as it wrote them.
+ * on (and ingests it if it was held in the ingestion queue), the other leaves
+ * logs unread, and neither should follow from a slip. The second press is drawn
+ * here in place of the first, never in a browser dialog. What the server
+ * answers replaces the event on screen, and its refusals are shown as it wrote
+ * them.
  */
 export function ScreeningActions({
   event,
@@ -284,8 +466,11 @@ export function ScreeningActions({
   };
 
   const releasable = !now.textReleased && now.outcome !== "observed";
+  const retryable = Boolean(now.ingestionItemId) && now.outcome === "error" && !now.textReleased;
   const skippable = now.workflow === "log-monitoring" && (now.outcome === "blocked" || now.outcome === "error") && now.resolution !== "skipped";
-  if (!releasable && !skippable && !now.textReleased && !now.resolutionNote && !refused) return null;
+  if (!releasable && !retryable && !skippable && !now.textReleased && !now.resolutionNote && !refused) return null;
+
+  const sourceLabel = now.sourceKind ? SCREENING_SOURCE_LABELS[now.sourceKind] : null;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-5)", paddingTop: "var(--sp-2)" }}>
@@ -325,7 +510,22 @@ export function ScreeningActions({
             </div>
           )}
           <p style={NOTE}>
-            Only if you have read it and it is safe. This exact text will be let through from now on, in any run, without being screened again.
+            {now.ingestionItemId && sourceLabel
+              ? `Only if you have read it and it is safe. This item will be ingested into ${sourceLabel}, and this exact text will be let through without being screened again.`
+              : "Only if you have read it and it is safe. This exact text will be let through from now on, in any run, without being screened again."}
+          </p>
+        </div>
+      ) : null}
+
+      {retryable ? (
+        <div style={ACTION}>
+          <div style={BUTTONS}>
+            <Button size="sm" variant="quiet" disabled={busy} onClick={() => send("retry")}>
+              {busy ? "Re-queuing…" : "Retry scan"}
+            </Button>
+          </div>
+          <p style={NOTE}>
+            Put this item back into the ingestion scanning queue so the screener tries it again.
           </p>
         </div>
       ) : null}

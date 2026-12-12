@@ -6,8 +6,8 @@ import { Window } from "happy-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { ScreeningDetail, ScreeningEvent } from "../../../src/shared/screening";
-import { ScreeningActions, ScreeningRow } from "./ScreeningView";
+import type { IngestionOverviewView, ScreeningDetail, ScreeningEvent } from "../../../src/shared/screening";
+import { IngestionQueuePanel, ScreeningActions, ScreeningRow } from "./ScreeningView";
 
 const EVENT: ScreeningEvent = {
   id: "event-1",
@@ -26,6 +26,9 @@ const EVENT: ScreeningEvent = {
   runId: "run-1",
   workflow: "screenshot-ingestion",
   sessionId: null,
+  sourceKind: null,
+  ingestionItemId: null,
+  sourceSummary: null,
   contentChars: 42,
   repeats: 0,
   resolution: null,
@@ -92,6 +95,91 @@ describe("the row in the list", () => {
     expect(row(EVENT)).not.toMatch(/>released<|>skipped</);
     expect(row({ ...EVENT, textReleased: true })).toContain(">released<");
     expect(row({ ...STUCK, resolution: "skipped" })).toContain(">skipped<");
+  });
+
+  test("renders source badge and summary for ingestion queue items", () => {
+    const html = row({
+      ...EVENT,
+      workflow: null,
+      tool: null,
+      boundary: "ingestion",
+      sourceKind: "imessage",
+      ingestionItemId: "ing-1",
+      sourceSummary: "iMessage from Alice (+15551234567)",
+    });
+    expect(html).toContain(">iMessage<");
+    expect(html).toContain("iMessage from Alice (+15551234567)");
+    expect(html).toContain("ingestion · iMessage");
+  });
+});
+
+describe("ingestion queue panel and actions", () => {
+  const OVERVIEW: IngestionOverviewView = {
+    window: "30d",
+    gate: {
+      paused: true,
+      reason: "chat_cooldown",
+      resumeAt: "2026-12-05T10:05:00.000Z",
+      detail: "Paused after recent chat activity; resumes in ~4m.",
+    },
+    totals: {
+      pending: 3,
+      scanning: 0,
+      flagged: 1,
+      failed: 0,
+      scanned: 20,
+      flaggedEvents: 2,
+      released: 1,
+      errors: 0,
+      positiveRate: 0.1,
+      confirmedPositiveRate: 0.05,
+    },
+    bySource: [
+      {
+        sourceKind: "imessage",
+        label: "iMessage",
+        mode: "active",
+        notes: "Active",
+        queue: { pending: 3, scanning: 0, flagged: 1, failed: 0, clean: 18, released: 1, exempt: 5 },
+        window: { scanned: 20, clean: 18, flagged: 2, released: 1, errors: 0, positiveRate: 0.1, confirmedPositiveRate: 0.05 },
+      },
+      {
+        sourceKind: "screenshot",
+        label: "Screenshots",
+        mode: "stub",
+        notes: "TODO",
+        queue: { pending: 0, scanning: 0, flagged: 0, failed: 0, clean: 0, released: 0, exempt: 0 },
+        window: { scanned: 0, clean: 0, flagged: 0, released: 0, errors: 0, positiveRate: null, confirmedPositiveRate: null },
+      },
+    ],
+  };
+
+  test("shows pause gate reason, positive rates, and TODO stubs", () => {
+    const html = renderToStaticMarkup(
+      <IngestionQueuePanel ingestion={OVERVIEW} window="30d" onWindowChange={noop} />,
+    );
+    expect(html).toContain("Paused · chat idle cooldown");
+    expect(html).toContain("3 queued");
+    expect(html).toContain("10.0%");
+    expect(html).toContain("5.0%");
+    expect(html).toContain(">TODO<");
+  });
+
+  test("failed ingestion event offers Retry scan and ingestion-specific release copy", () => {
+    const failedIngestion: ScreeningEvent = {
+      ...EVENT,
+      outcome: "error",
+      workflow: null,
+      tool: null,
+      sourceKind: "imessage",
+      ingestionItemId: "ing-fail-1",
+      sourceSummary: "iMessage from +15550001111",
+    };
+    const html = renderToStaticMarkup(
+      <ScreeningActions event={failedIngestion} act={async () => detailOf(failedIngestion)} />,
+    );
+    expect(html).toMatch(/<button[^>]*>Retry scan<\/button>/);
+    expect(html).toContain("This item will be ingested into iMessage");
   });
 });
 

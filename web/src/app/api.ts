@@ -427,10 +427,11 @@ export function useScreeningEvent(id: string | null) {
 }
 
 /**
- * Release a screened text, take a release back, or move a stuck log scan past
- * its window. Answers with the event as it now stands; a refusal is thrown
- * carrying the server's own sentence.
+ * Release a screened text (and ingest if queued), take a release back, retry a
+ * failed ingestion scan, or move a stuck log scan past its window. Answers with
+ * the event as it now stands; a refusal is thrown carrying the server's own
+ * sentence.
  */
-export function actOnScreening(id: string, action: "release" | "unrelease" | "skip") {
+export function actOnScreening(id: string, action: "release" | "unrelease" | "retry" | "skip") {
   return send<import("../../../src/shared/screening").ScreeningDetail>(`/api/screening/${encodeURIComponent(id)}/${action}`, "POST");
 }

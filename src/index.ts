@@ -1,5 +1,6 @@
 import { createKnowledgeRefresh } from "./db/okf/refresh";
 import { createSourceRoutes } from "./http/routes/sources";
+import { createIngestionRoutes } from "./http/routes/ingestion";
 import { Elysia, t } from "elysia";
 import { openapi } from "@elysiajs/openapi";
 import { agentRoutes } from "./http/routes/agents";
@@ -41,6 +42,7 @@ export const app = new Elysia({
     response: t.Object({ status: t.Literal("ok") }),
   })
   .use(createSourceRoutes())
+  .use(createIngestionRoutes())
   .use(screenshotRoutes)
   .use(agentRoutes)
   .use(messageRoutes)

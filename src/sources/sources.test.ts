@@ -26,6 +26,26 @@ import { createSourceRoutes } from "../http/routes/sources";
 import { consumeScreenshot, modelUnavailable } from "./consumer";
 import { WORKFLOW_CATALOG } from "../workflows/catalog";
 import { syncWorkflowCatalog } from "../workflows/sync";
+import { processOneIngestionItem } from "../ingestion";
+import type { Screener } from "@elicollinson/solenoid-engine";
+
+const allowAllScreener: Screener = async (input) => ({
+  decision: "allow",
+  boundary: input.boundary ?? "input",
+  origin: input.origin ?? "external",
+  authoredCharsRedacted: 0,
+  assessment: { flagged: false, blocked: false, label: "BENIGN", score: 0, provider: "test" },
+});
+
+async function drainIngestionQueue(database: Db) {
+  while (true) {
+    const step = await processOneIngestionItem(database, {
+      screener: allowAllScreener,
+      bypassGate: true,
+    });
+    if (step.outcome === "idle" || step.outcome === "paused") break;
+  }
+}
 
 let root: string, db: Db, replica: Db;
 let teardown: () => Promise<void>;
@@ -85,11 +105,16 @@ describe("source replication", () => {
   test("retries deduplicate, updates and tombstones catch up without touching local workflow state", async () => {
     await syncWorkflowCatalog(replica, new Date(), { registerOnly: true });
     await importBatch("messages", [message], db);
+    // Inbound messages stay out of source_records until scanned clean.
+    expect(await records("messages", db)).toHaveLength(0);
+    await drainIngestionQueue(db);
     await importBatch("messages", [message], db);
+    await drainIngestionQueue(db);
     expect((await changesSince(0, db)).changes).toHaveLength(1);
     await applyReplica(await changesSince(0, db), replica);
     const cursor = (await changesSince(0, db)).cursor;
     await importBatch("messages", [{ ...message, body: "edited" }], db);
+    await drainIngestionQueue(db);
     await applyReplica(await changesSince(cursor, db), replica);
     expect((await records("messages", replica))[0]!.payload!.body).toBe("edited");
     await completeInventory("messages", [], from, to, db);
@@ -118,6 +143,7 @@ describe("source replication", () => {
       [message, { ...message, sourceId: "stranger", sender: "+15559876543" }],
       db,
     );
+    await drainIngestionQueue(db);
     await completeInventory("messages", ["message-1", "stranger"], from, to, db);
     const trusted = (await storedContacts(db)).filter(
       await storedMessages(new Date(from), new Date(to), db),

@@ -3,6 +3,8 @@ import { consumeScreenshot } from "./sources/consumer";
 import { deliverDueReminder, REMINDER_POLL_MS } from "./pushover/delivery";
 import { syncFinance } from "./finance/sync";
 import { loadRuntimeConfig } from "./core/config";
+import { startIngestionWorker } from "./ingestion";
+import { createRawSecurityScreener } from "./safety/modelArmor";
 import { knowledgeIndex, startEmbeddingWorker } from "./knowledgeSearch/runtime";
 // The cron worker: runs what the DATABASE says to run, when it says to.
 //
@@ -287,6 +289,7 @@ const poll = setInterval(() => {
 installShutdownHandler(async () => {
   // First: turns in flight save where they got to, and the next worker carries them on.
   await workflows?.close();
+  await ingestionWorker.stop();
   clearInterval(retentionTimer);
   await stopEmbeddings();
   clearInterval(poll);
@@ -319,6 +322,15 @@ async function sweep(): Promise<void> {
 void sweep();
 const retentionTimer = setInterval(sweep, 24 * 3600_000);
 retentionTimer.unref();
+
+// Background ingestion & prompt-injection scanning queue.
+//
+// Screens staged incoming items (iMessage, Email, and future sources) while
+// chat, workflows, and external inference holds are idle, promoting clean items
+// to internal stores and routing flagged items to the Screening page.
+const ingestionWorker = startIngestionWorker(db, {
+  screener: createRawSecurityScreener(loadRuntimeConfig()),
+});
 
 // Source classification is independent of user workflow schedules.
 let sourceBusy = false;

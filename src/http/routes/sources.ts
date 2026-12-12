@@ -20,7 +20,9 @@ import {
   candidateStatus,
   stagePhoto,
 } from "../../sources/assets";
+import { loadRuntimeConfig } from "../../core/config";
 import { rawAll, rawRun } from "../../db/raw";
+import { loadIngestionOverview } from "../../ingestion";
 
 function authorized(request: Request, kind: "INGEST" | "READ") {
   return bearerAuthorized(request, process.env[`SOURCE_${kind}_TOKEN`]);
@@ -130,10 +132,26 @@ export function createSourceRoutes(resolveDb: () => Db = getDb) {
     )
     .get("/api/source-status", async () => {
       const db = resolveDb();
+      let screenerAvailable = true;
+      try {
+        screenerAvailable = loadRuntimeConfig().modelArmor.enabled;
+      } catch {
+        screenerAvailable = true;
+      }
+      const ingestion = await loadIngestionOverview(db, {
+        window: "30d",
+        screenerAvailable,
+      });
       return {
         sources: await sourceStatus(db),
         queue: await rawAll(db,
           "SELECT status,count(*) AS count FROM source_candidates GROUP BY status"),
+        ingestion: {
+          pending: ingestion.totals.pending + ingestion.totals.scanning,
+          flagged: ingestion.totals.flagged,
+          failed: ingestion.totals.failed,
+          gate: ingestion.gate,
+        },
       };
     });
 }

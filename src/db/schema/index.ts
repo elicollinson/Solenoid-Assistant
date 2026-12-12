@@ -27,3 +27,4 @@ export * from "./skills";
 export * from "./agentRuns";
 export * from "./screening";
 export * from "./finance";
+export * from "./ingestion";

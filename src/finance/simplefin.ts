@@ -20,10 +20,11 @@ import { loadRuntimeConfig } from "../core/config";
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
-// The bridge allows 90 days per request but recommends 45 and warns that the
-// cap may tighten (errlist gen.api, seen 2026-12-11). Sync inside the
-// recommendation; the DB accumulates history across syncs, so nothing is lost.
-const MAX_WINDOW_DAYS = 45;
+// The bridge allows 90 days per request but recommends 45 — and its span check
+// counts a 45-day window as exceeding 45, tripping the "exceeds recommended
+// range of 45 days" advisory on every sync (gen.api, seen 2026-12-12). Stay
+// one under. The DB accumulates history across syncs, so nothing is lost.
+const MAX_WINDOW_DAYS = 44;
 
 export interface SimpleFinTransaction {
   id: string;

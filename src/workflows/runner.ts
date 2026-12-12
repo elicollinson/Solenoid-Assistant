@@ -61,8 +61,8 @@ export interface RequestedRun {
   ordinal: number;
 }
 
-function bySlug(db: Db, slug: string) {
-  const [workflow] = db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
+async function bySlug(db: Db, slug: string) {
+  const [workflow] = await db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1);
   return workflow;
 }
 
@@ -74,12 +74,12 @@ function bySlug(db: Db, slug: string) {
  * before any row is written, so a rejected request leaves no trace of an
  * execution that never happened.
  */
-export function requestWorkflowRun(db: Db, slug: string, rawArgs: unknown, options: SkillRunRequest = {}): RequestedRun {
-  const workflow = bySlug(db, slug);
+export async function requestWorkflowRun(db: Db, slug: string, rawArgs: unknown, options: SkillRunRequest = {}): Promise<RequestedRun> {
+  const workflow = await bySlug(db, slug);
   if (!workflow) throw new UnknownWorkflowError(slug);
-  if (!isSkillWorkflow(db, workflow)) throw new NotRunnableError(slug, "there is no skill behind it");
+  if (!(await isSkillWorkflow(db, workflow))) throw new NotRunnableError(slug, "there is no skill behind it");
   try {
-    return requestSkillRun(db, workflow, rawArgs, options);
+    return await requestSkillRun(db, workflow, rawArgs, options);
   } catch (error) {
     if (error instanceof SkillRunRefused) throw new NotRunnableError(slug, error.message.replace(/^.*can't be run: /, ""));
     if (error instanceof SkillRunArgsError) throw new WorkflowArgsError(slug, error.message.replace(/^.*?": /, ""));
@@ -93,9 +93,9 @@ export function requestWorkflowRun(db: Db, slug: string, rawArgs: unknown, optio
  * it; one without is a design fixture, or a workflow this build has retired,
  * with runs on the record and nothing to run.
  */
-export function isRunnable(db: Db, slug: string): boolean {
-  const workflow = bySlug(db, slug);
-  return Boolean(workflow && isSkillWorkflow(db, workflow));
+export async function isRunnable(db: Db, slug: string): Promise<boolean> {
+  const workflow = await bySlug(db, slug);
+  return Boolean(workflow && await isSkillWorkflow(db, workflow));
 }
 
 /**
@@ -108,10 +108,10 @@ export function isRunnable(db: Db, slug: string): boolean {
  * finished, and the question a paused write was asking.
  */
 export async function stopWorkflow(db: Db, slug: string): Promise<string> {
-  const workflow = bySlug(db, slug);
+  const workflow = await bySlug(db, slug);
   if (!workflow) throw new UnknownWorkflowError(slug);
   // Nothing without a skill can have a run the queue knows about.
-  const stopped = isSkillWorkflow(db, workflow)
+  const stopped = await isSkillWorkflow(db, workflow)
     ? await cancelActiveRun(await workflowCommands(db), db, workflow)
     : undefined;
   if (!stopped) throw new NotRunningError(`Workflow "${slug}" has no run going`);
@@ -120,7 +120,7 @@ export async function stopWorkflow(db: Db, slug: string): Promise<string> {
 
 /** Continue a workflow's stopped run: held subagents are released and the parent gets a fresh budget. */
 export async function continueWorkflow(db: Db, slug: string): Promise<string> {
-  const workflow = bySlug(db, slug);
+  const workflow = await bySlug(db, slug);
   if (!workflow) throw new UnknownWorkflowError(slug);
   try {
     return await continueStoppedRun(await workflowCommands(db), db, workflow);

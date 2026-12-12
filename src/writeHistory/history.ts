@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Db } from "../db";
 import { canonicalBundleRoot } from "../okf/bundle";
+import { rawGet, rawRun } from "../db/raw";
 
 export const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 export class HistoryConflict extends Error {}
@@ -17,48 +18,51 @@ export function isAlive(pid: number): boolean {
  */
 export class WriteHistory {
   constructor(readonly db: Db, readonly now = () => Date.now()) {}
-  begin(tool: string, actor: string, inverseOf?: string): string {
+  async begin(tool: string, actor: string, inverseOf?: string): Promise<string> {
     const id = randomUUID();
-    this.db.$client.query("INSERT INTO okf_writes(id,tool,actor,execution,created_at,expires_at,inverse_of) VALUES(?,?,?,'preparing',?,?,?)")
-      .run(id, tool, actor, this.now(), this.now() + 30 * 86400_000, inverseOf ?? null);
+    const created = new Date(this.now());
+    const expires = new Date(this.now() + 30 * 86400_000);
+    await rawRun(this.db, "INSERT INTO okf_writes(id,tool,actor,execution,created_at,expires_at,inverse_of) VALUES(?,?,?,'preparing',?,?,?)",
+      [id, tool, actor, created, expires, inverseOf ?? null]);
     return id;
   }
-  get(id: string): HistoryRow | null {
-    return this.db.$client.query("SELECT id,tool,actor,execution,inverse_of AS inverseOf FROM okf_writes WHERE id=?").get(id) as HistoryRow | null;
+  async get(id: string): Promise<HistoryRow | null> {
+    return rawGet<HistoryRow>(this.db, 'SELECT id,tool,actor,execution,inverse_of AS "inverseOf" FROM okf_writes WHERE id=?', [id]);
   }
-  outcome(id: string, state: string): void { this.db.$client.query("UPDATE okf_writes SET execution=? WHERE id=?").run(state, id); }
-  capture(id: string, value: unknown): void {
+  async outcome(id: string, state: string): Promise<void> { await rawRun(this.db, "UPDATE okf_writes SET execution=? WHERE id=?", [state, id]); }
+  async capture(id: string, value: unknown): Promise<void> {
     const data = JSON.stringify(value);
     if (Buffer.byteLength(data) > 2 * 1024 * 1024) throw new HistoryUnavailable("Change exceeds the 2 MiB capture budget");
-    this.db.$client.query("UPDATE okf_writes SET payload=?,digest=?,version=1 WHERE id=?").run(data, hash(data), id);
+    await rawRun(this.db, "UPDATE okf_writes SET payload=?,digest=?,version=1 WHERE id=?", [data, hash(data), id]);
   }
-  payload<T>(id: string, recovery = false): T {
-    const row = this.db.$client.query("SELECT payload,digest,version,expires_at FROM okf_writes WHERE id=?").get(id) as { payload: string | null; digest: string; version: number; expires_at: number } | null;
-    if (!row?.payload || (!recovery && row.expires_at <= this.now())) throw new HistoryUnavailable("Undo data is unavailable or expired");
+  async payload<T>(id: string, recovery = false): Promise<T> {
+    const row = await rawGet<{ payload: string | null; digest: string; version: number; expires_at: Date }>(this.db,
+      "SELECT payload,digest,version,expires_at FROM okf_writes WHERE id=?", [id]);
+    if (!row?.payload || (!recovery && new Date(row.expires_at).getTime() <= this.now())) throw new HistoryUnavailable("Undo data is unavailable or expired");
     if (row.version !== 1 || hash(row.payload) !== row.digest) throw new HistoryUnavailable("Saved change failed its version or integrity check");
     return JSON.parse(row.payload) as T;
   }
   /** Cross-process writers cannot steal a live owner's lock. A dead owner's lock
    * is taken only by explicit recovery (`recovering`). */
-  lock(resource: string, owner: string, recovering = false): void {
-    const db = this.db.$client;
-    db.transaction(() => {
-      const held = db.query("SELECT owner,pid FROM okf_write_locks WHERE resource=?").get(resource) as { owner: string; pid: number } | null;
+  async lock(resource: string, owner: string, recovering = false): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const held = await rawGet<{ owner: string; pid: number }>(tx, "SELECT owner,pid FROM okf_write_locks WHERE resource=?", [resource]);
       if (held) {
         if (!recovering || isAlive(held.pid)) throw new HistoryConflict("Bundle is locked; wait for its writer or recover after it stops");
-        db.query("DELETE FROM okf_write_locks WHERE resource=?").run(resource);
+        await rawRun(tx, "DELETE FROM okf_write_locks WHERE resource=?", [resource]);
       }
-      db.query("INSERT INTO okf_write_locks(resource,owner,pid,acquired_at) VALUES(?,?,?,?)").run(resource, owner, process.pid, this.now());
-    }).immediate();
+      await rawRun(tx, "INSERT INTO okf_write_locks(resource,owner,pid,acquired_at) VALUES(?,?,?,?)",
+        [resource, owner, process.pid, new Date(this.now())]);
+    });
   }
-  unlock(resource: string, owner: string): void {
-    this.db.$client.query("DELETE FROM okf_write_locks WHERE resource=? AND owner=?").run(resource, owner);
+  async unlock(resource: string, owner: string): Promise<void> {
+    await rawRun(this.db, "DELETE FROM okf_write_locks WHERE resource=? AND owner=?", [resource, owner]);
   }
-  prune(): void {
-    this.db.$client.query("DELETE FROM okf_writes WHERE expires_at<? AND execution IN ('committed','no_effect') AND refresh_pending=0").run(this.now());
+  async prune(): Promise<void> {
+    await rawRun(this.db, "DELETE FROM okf_writes WHERE expires_at<? AND execution IN ('committed','no_effect') AND refresh_pending=false", [new Date(this.now())]);
   }
 }
-export function hasPendingFileWrite(db: Db, root: string): boolean {
-  return !!db.$client.query(`SELECT 1 FROM okf_write_locks l JOIN okf_writes o ON o.id=l.owner
-    WHERE l.resource=? AND o.execution!='committed' LIMIT 1`).get(canonicalBundleRoot(root));
+export async function hasPendingFileWrite(db: Db, root: string): Promise<boolean> {
+  return !!(await rawGet(db, `SELECT 1 FROM okf_write_locks l JOIN okf_writes o ON o.id=l.owner
+    WHERE l.resource=? AND o.execution!='committed' LIMIT 1`, [canonicalBundleRoot(root)]));
 }

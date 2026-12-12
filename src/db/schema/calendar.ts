@@ -9,7 +9,7 @@
 // time for the visible window and backfill sourceId once a run actually starts;
 // writing rows for them is a cron job that quietly forks from the schedule.
 import { sql } from "drizzle-orm";
-import { check, index, integer, primaryKey, sqliteTable, text, uniqueIndex, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
+import { boolean, check, index, primaryKey, pgTable, text, uniqueIndex, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { APP_TZ, AUTHOR, inList, json, ts, tsReq } from "./_shared";
 import { entityId, entityRefOwned } from "./entities";
 import { decisions } from "./decisions";
@@ -22,7 +22,7 @@ export const CALENDAR_STATE = ["attention", "running", "done", "failed"] as cons
 export const CALENDAR_STATUS = ["confirmed", "tentative", "cancelled"] as const;
 export const CALENDAR_PROVIDER = ["google", "ical", "exchange", "local", "agent"] as const;
 
-export const calendarItems = sqliteTable("calendar_items", {
+export const calendarItems = pgTable("calendar_items", {
   id: entityId(),
   kind: text({ enum: CALENDAR_KIND }).notNull(),
   state: text({ enum: CALENDAR_STATE }),
@@ -35,7 +35,7 @@ export const calendarItems = sqliteTable("calendar_items", {
   /** The app is single-timezone today; the column keeps a second zone a data
    *  change rather than a migration. */
   tz: text().notNull().default(APP_TZ),
-  allDay: integer({ mode: "boolean" }).notNull().default(false),
+  allDay: boolean().notNull().default(false),
   status: text({ enum: CALENDAR_STATUS }).notNull().default("confirmed"),
   /** Projection link: the run or reminder this row displays. Cascades: a
    *  projection of a deleted run is not a calendar entry, it is a ghost. */
@@ -56,7 +56,7 @@ export const calendarItems = sqliteTable("calendar_items", {
    *  a single write and releasing the other is a consequence. */
   holdGroupId: text(),
   decisionId: text().references(() => decisions.id, { onDelete: "set null" }),
-  seriesId: text().references((): AnySQLiteColumn => calendarItems.id, { onDelete: "cascade" }),
+  seriesId: text().references((): AnyPgColumn => calendarItems.id, { onDelete: "cascade" }),
 }, (t) => [
   check("calendar_items_kind_check", inList(t.kind, CALENDAR_KIND)),
   check("calendar_items_state_check", sql`${t.state} is null or ${inList(t.state, CALENDAR_STATE)}`),
@@ -67,7 +67,7 @@ export const calendarItems = sqliteTable("calendar_items", {
 ]);
 
 /** "Standup, weekly" is otherwise unrepresentable. */
-export const calendarRecurrences = sqliteTable("calendar_recurrences", {
+export const calendarRecurrences = pgTable("calendar_recurrences", {
   itemId: text().primaryKey().references(() => calendarItems.id, { onDelete: "cascade" }),
   rrule: text().notNull(),
   tz: text().notNull().default(APP_TZ),
@@ -77,19 +77,19 @@ export const calendarRecurrences = sqliteTable("calendar_recurrences", {
 
 export const ATTENDEE_RESPONSE = ["accepted", "declined", "tentative", "none"] as const;
 
-export const calendarAttendees = sqliteTable("calendar_attendees", {
+export const calendarAttendees = pgTable("calendar_attendees", {
   calendarItemId: text().notNull().references(() => calendarItems.id, { onDelete: "cascade" }),
   participantId: text().notNull().references(() => participants.id, { onDelete: "cascade" }),
   response: text({ enum: ATTENDEE_RESPONSE }).notNull().default("none"),
-  optional: integer({ mode: "boolean" }).notNull().default(false),
+  optional: boolean().notNull().default(false),
   /** "No external invites changed." */
-  isExternal: integer({ mode: "boolean" }).notNull().default(false),
+  isExternal: boolean().notNull().default(false),
 }, (t) => [
   check("calendar_attendees_response_check", inList(t.response, ATTENDEE_RESPONSE)),
   primaryKey({ columns: [t.calendarItemId, t.participantId] }),
 ]);
 
-export const calendarHolds = sqliteTable("calendar_holds", {
+export const calendarHolds = pgTable("calendar_holds", {
   id: text().primaryKey().references(() => calendarItems.id, { onDelete: "cascade" }),
   holdGroupId: text().notNull(),
   offeredById: text().references(() => participants.id, { onDelete: "set null" }),

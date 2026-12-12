@@ -11,17 +11,15 @@
 // half of this group is the trust state on a stored participant rather than the
 // address book.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { ToolBelt, loaderName, readOnly, renderBriefing } from "../core/toolGroups";
 import type { AgentTool } from "../core/tools";
-import { createDb, runMigrations, ulid, type Db } from "../db";
+import { ulid, type Db } from "../db";
+import { createTestDb } from "../db/test";
 import * as s from "../db/schema";
 import { contactsGroup, createContactTools, lookupContactTool, type ContactTools } from "./contacts";
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 let tools: ContactTools;
 
 /** Exercise a tool the way Agent.invokeTool does: validate at the boundary,
@@ -32,34 +30,32 @@ async function call(tool: AgentTool, args: unknown): Promise<unknown> {
 
 /** A participant needs its entity row first — the supertype is a real foreign
  *  key and PRAGMA foreign_keys is on. */
-function participant(
+async function participant(
   displayName: string,
   trustState: (typeof s.TRUST_STATE)[number],
   handles: readonly { kind: (typeof s.HANDLE_KIND)[number]; value: string }[] = [],
   kind: (typeof s.PARTICIPANT_KIND)[number] = "person",
-): string {
+): Promise<string> {
   const id = ulid();
   const now = new Date("2026-08-01T00:00:00.000Z");
-  db.insert(s.entities).values({ id, kind: "participant", createdAt: now, updatedAt: now }).run();
-  db.insert(s.participants).values({ id, kind, displayName, trustState, createdAt: now }).run();
+  await db.insert(s.entities).values({ id, kind: "participant", createdAt: now, updatedAt: now });
+  await db.insert(s.participants).values({ id, kind, displayName, trustState, createdAt: now });
   for (const handle of handles) {
-    db.insert(s.participantHandles)
-      .values({ id: ulid(), participantId: id, kind: handle.kind, value: handle.value, isPrimary: true })
-      .run();
+    await db.insert(s.participantHandles)
+      .values({ id: ulid(), participantId: id, kind: handle.kind, value: handle.value, isPrimary: true });
   }
   return id;
 }
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "contact-tools-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+beforeEach(async () => {
+  const t = await createTestDb("contact-tools");
+  db = t.db;
+  teardown = t.teardown;
   tools = createContactTools(db);
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
 });
 
 describe("the group", () => {
@@ -118,9 +114,9 @@ describe("the group", () => {
     expect(briefing).not.toContain("Writing —");
   });
 
-  test("the briefing is a function of the code, not of the rows", () => {
+  test("the briefing is a function of the code, not of the rows", async () => {
     const before = renderBriefing(contactsGroup({ db }));
-    participant("Marta Reyes", "trusted", [{ kind: "phone", value: "+19375551234" }]);
+    await participant("Marta Reyes", "trusted", [{ kind: "phone", value: "+19375551234" }]);
     expect(renderBriefing(contactsGroup({ db }))).toBe(before);
   });
 
@@ -163,8 +159,8 @@ describe("lookup_contact", () => {
 
 describe("contacts_list", () => {
   test("lists the people this app knows, with their trust state and handles", async () => {
-    participant("Marta Reyes", "trusted", [{ kind: "phone", value: "+19375551234" }]);
-    participant("Unknown Caller", "unknown", [{ kind: "phone", value: "+19375559999" }]);
+    await participant("Marta Reyes", "trusted", [{ kind: "phone", value: "+19375551234" }]);
+    await participant("Unknown Caller", "unknown", [{ kind: "phone", value: "+19375559999" }]);
 
     const listed = (await call(tools.list, {})) as {
       count: number;
@@ -178,9 +174,9 @@ describe("contacts_list", () => {
   });
 
   test("filters by trust state, which is the question worth asking", async () => {
-    participant("Marta Reyes", "trusted");
-    participant("Unknown Caller", "unknown");
-    participant("A Blocked Number", "blocked");
+    await participant("Marta Reyes", "trusted");
+    await participant("Unknown Caller", "unknown");
+    await participant("A Blocked Number", "blocked");
 
     const unknown = (await call(tools.list, { trust: "unknown" })) as { count: number };
     const blocked = (await call(tools.list, { trust: "blocked" })) as {
@@ -192,14 +188,14 @@ describe("contacts_list", () => {
   });
 
   test("filters by kind, so the user and the agent can be left out", async () => {
-    participant("You", "trusted", [], "self");
-    participant("Marta Reyes", "known");
+    await participant("You", "trusted", [], "self");
+    await participant("Marta Reyes", "known");
     const people = (await call(tools.list, { kind: "person" })) as { rows: { displayName: string }[] };
     expect(people.rows.map((r) => r.displayName)).toEqual(["Marta Reyes"]);
   });
 
   test("is capped, and says when it truncated rather than lying by omission", async () => {
-    for (let i = 0; i < 3; i++) participant(`Person ${i}`, "known");
+    for (let i = 0; i < 3; i++) await participant(`Person ${i}`, "known");
     expect(tools.list.schema.parse({})).toMatchObject({ limit: 50 });
     expect(() => tools.list.schema.parse({ limit: 500 })).toThrow();
 
@@ -217,7 +213,7 @@ describe("contacts_read", () => {
   });
 
   test("reads one participant with every handle and its trust state", async () => {
-    const id = participant("Marta Reyes", "trusted", [
+    const id = await participant("Marta Reyes", "trusted", [
       { kind: "phone", value: "+19375551234" },
       { kind: "email", value: "marta@example.com" },
     ]);
@@ -232,7 +228,7 @@ describe("contacts_read", () => {
   });
 
   test("normalises a handle before matching, so any format finds its person", async () => {
-    participant("Marta Reyes", "trusted", [{ kind: "phone", value: "+19375551234" }]);
+    await participant("Marta Reyes", "trusted", [{ kind: "phone", value: "+19375551234" }]);
     for (const written of ["+19375551234", "(937) 555-1234", "937-555-1234"]) {
       expect(await call(tools.read, { handle: written })).toMatchObject({
         found: true,
@@ -243,7 +239,7 @@ describe("contacts_read", () => {
   });
 
   test("falls back to the last ten digits when the country code disagrees", async () => {
-    participant("Marta Reyes", "trusted", [{ kind: "phone", value: "+449375551234" }]);
+    await participant("Marta Reyes", "trusted", [{ kind: "phone", value: "+449375551234" }]);
     expect(await call(tools.read, { handle: "+19375551234" })).toMatchObject({
       found: true,
       matchedOn: "last_ten_digits",
@@ -252,7 +248,7 @@ describe("contacts_read", () => {
   });
 
   test("lowercases an email the way the column stores it", async () => {
-    participant("Marta Reyes", "known", [{ kind: "email", value: "marta@example.com" }]);
+    await participant("Marta Reyes", "known", [{ kind: "email", value: "marta@example.com" }]);
     expect(await call(tools.read, { handle: "Marta@Example.COM" })).toMatchObject({
       found: true,
       trustState: "known",
@@ -269,7 +265,7 @@ describe("contacts_read", () => {
     expect(miss.trustState).toBe("unknown");
     expect(miss.tried).toContain("+19375550000");
     // Nothing was written on the way past — the miss is the whole answer.
-    expect(db.select().from(s.participants).all()).toEqual([]);
+    expect(await db.select().from(s.participants)).toEqual([]);
   });
 
   test("an id that names nothing says so rather than throwing at the model", async () => {
@@ -280,7 +276,7 @@ describe("contacts_read", () => {
   });
 
   test("a short code cannot borrow somebody else's identity", async () => {
-    participant("Marta Reyes", "trusted", [{ kind: "phone", value: "+19375551234" }]);
+    await participant("Marta Reyes", "trusted", [{ kind: "phone", value: "+19375551234" }]);
     // Too few digits for a last-ten key, so there is no loose match to make.
     expect(await call(tools.read, { handle: "51234" })).toMatchObject({ found: false, trustState: "unknown" });
   });

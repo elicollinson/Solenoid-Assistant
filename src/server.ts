@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { installHistoryRuntime } from "./writeHistory/runtime";
 import { loadRuntimeConfig } from "./core/config";
-import { getDb } from "./db";
+import { getDb, runMigrations } from "./db";
 import { configureLogging, flushLogs, log, shutdownLogging } from "./core/logger";
 import { initTracing, shutdownTracing } from "./core/tracing";
 import { installShutdownHandler } from "./core/shutdown";
@@ -26,8 +26,10 @@ initTracing(config);
 //
 // What is left is a report, and both halves of it are failures that are
 // otherwise invisible from the screen.
-installHistoryRuntime();
-const drift = describeDrift(getDb(), (slug) => isRunnable(getDb(), slug));
+// Schema first: every pending migration is applied before anything reads.
+await runMigrations(getDb());
+await installHistoryRuntime();
+const drift = await describeDrift(getDb(), async (slug) => await isRunnable(getDb(), slug));
 if (drift.unseeded.length) {
   log.warn(
     `${drift.unseeded.length} workflow(s) in the catalog have no row yet — they will not appear or run. ` +

@@ -48,13 +48,19 @@ export interface UnusableSchedule {
   slug: string;
   reason: string;
 }
-
 export interface ScheduleReading {
   due: DueSchedule[];
   unusable: UnusableSchedule[];
 }
-
-const DAYS: Record<string, number> = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
+const DAYS: Record<string, number> = {
+  SU: 0,
+  MO: 1,
+  TU: 2,
+  WE: 3,
+  TH: 4,
+  FR: 5,
+  SA: 6
+};
 
 /**
  * `FREQ=DAILY;BYHOUR=3;BYMINUTE=0` → `0 3 * * *`.
@@ -71,7 +77,6 @@ export function rruleToCron(rrule: string): string | null {
     const [key, value] = piece.split("=");
     if (key && value) parts.set(key.trim().toUpperCase(), value.trim().toUpperCase());
   }
-
   const freq = parts.get("FREQ");
   if (!freq) return null;
   // An interval other than 1 does not survive translation: cron's `*/n` counts
@@ -81,10 +86,8 @@ export function rruleToCron(rrule: string): string | null {
   // COUNT and UNTIL bound a rule; cron has no way to say "and then stop", so a
   // job built from one would keep firing forever after it should have ceased.
   if (parts.has("COUNT") || parts.has("UNTIL")) return null;
-
   const minute = numberIn(parts.get("BYMINUTE"), 0, 59);
   const hour = numberIn(parts.get("BYHOUR"), 0, 23);
-
   switch (freq) {
     case "MINUTELY":
       return "* * * * *";
@@ -93,21 +96,23 @@ export function rruleToCron(rrule: string): string | null {
     case "DAILY":
       if (hour === null) return null;
       return `${minute ?? 0} ${hour} * * *`;
-    case "WEEKLY": {
-      if (hour === null) return null;
-      const byDay = parts.get("BYDAY");
-      if (!byDay) return null;
-      const days = byDay.split(",").map((day) => DAYS[day.trim()]);
-      if (!days.length || days.some((day) => day === undefined)) return null;
-      return `${minute ?? 0} ${hour} * * ${days.join(",")}`;
-    }
-    case "MONTHLY": {
-      if (hour === null) return null;
-      const raw = parts.get("BYMONTHDAY");
-      const day = raw === "-1" ? "L" : numberIn(raw, 1, 28);
-      if (day === null) return null;
-      return `${minute ?? 0} ${hour} ${day} * *`;
-    }
+    case "WEEKLY":
+      {
+        if (hour === null) return null;
+        const byDay = parts.get("BYDAY");
+        if (!byDay) return null;
+        const days = byDay.split(",").map(day => DAYS[day.trim()]);
+        if (!days.length || days.some(day => day === undefined)) return null;
+        return `${minute ?? 0} ${hour} * * ${days.join(",")}`;
+      }
+    case "MONTHLY":
+      {
+        if (hour === null) return null;
+        const raw = parts.get("BYMONTHDAY");
+        const day = raw === "-1" ? "L" : numberIn(raw, 1, 28);
+        if (day === null) return null;
+        return `${minute ?? 0} ${hour} ${day} * *`;
+      }
     default:
       return null;
   }
@@ -132,28 +137,25 @@ function numberIn(raw: string | undefined, low: number, high: number): number | 
  * is the failure this whole file exists to correct, so nothing here is allowed
  * to fail silently.
  */
-export function readSchedules(db: Db): ScheduleReading {
-  const rows = db
-    .select({
-      scheduleId: s.workflowSchedules.id,
-      rrule: s.workflowSchedules.rrule,
-      tz: s.workflowSchedules.tz,
-      jitterSecs: s.workflowSchedules.jitterSecs,
-      args: s.workflowSchedules.args,
-      slug: s.workflows.slug,
-      name: s.workflows.name,
-    })
-    .from(s.workflowSchedules)
-    .innerJoin(s.workflows, eq(s.workflows.id, s.workflowSchedules.workflowId))
-    .where(and(eq(s.workflowSchedules.enabled, true), isNull(s.workflows.pausedAt)))
-    .all();
-
+export async function readSchedules(db: Db): Promise<ScheduleReading> {
+  const rows = await db.select({
+    scheduleId: s.workflowSchedules.id,
+    rrule: s.workflowSchedules.rrule,
+    tz: s.workflowSchedules.tz,
+    jitterSecs: s.workflowSchedules.jitterSecs,
+    args: s.workflowSchedules.args,
+    slug: s.workflows.slug,
+    name: s.workflows.name
+  }).from(s.workflowSchedules).innerJoin(s.workflows, eq(s.workflows.id, s.workflowSchedules.workflowId)).where(and(eq(s.workflowSchedules.enabled, true), isNull(s.workflows.pausedAt)));
   const due: DueSchedule[] = [];
   const unusable: UnusableSchedule[] = [];
-
   for (const row of rows) {
-    if (!isRunnable(db, row.slug)) {
-      unusable.push({ scheduleId: row.scheduleId, slug: row.slug, reason: "there is no skill behind it" });
+    if (!(await isRunnable(db, row.slug))) {
+      unusable.push({
+        scheduleId: row.scheduleId,
+        slug: row.slug,
+        reason: "there is no skill behind it"
+      });
       continue;
     }
     const cron = rruleToCron(row.rrule);
@@ -161,7 +163,7 @@ export function readSchedules(db: Db): ScheduleReading {
       unusable.push({
         scheduleId: row.scheduleId,
         slug: row.slug,
-        reason: `this rule does not translate to cron: ${row.rrule}`,
+        reason: `this rule does not translate to cron: ${row.rrule}`
       });
       continue;
     }
@@ -172,11 +174,13 @@ export function readSchedules(db: Db): ScheduleReading {
       cron,
       tz: row.tz,
       jitterSecs: row.jitterSecs,
-      args: row.args ?? {},
+      args: row.args ?? {}
     });
   }
-
-  return { due, unusable };
+  return {
+    due,
+    unusable
+  };
 }
 
 /**
@@ -188,18 +192,15 @@ export function readSchedules(db: Db): ScheduleReading {
  * found nothing new.
  */
 export function scheduleFingerprint(reading: ScheduleReading): string {
-  return reading.due
-    .map((entry) => `${entry.scheduleId}:${entry.cron}:${entry.tz}:${JSON.stringify(entry.args)}`)
-    .sort()
-    .join("|");
+  return reading.due.map(entry => `${entry.scheduleId}:${entry.cron}:${entry.tz}:${JSON.stringify(entry.args)}`).sort().join("|");
 }
 
 /** Record that a schedule fired, and when it is next due. */
-export function noteFiring(db: Db, scheduleId: string, at: Date, next: Date | null): void {
-  db.update(s.workflowSchedules)
-    .set({ lastRunAt: at, nextRunAt: next })
-    .where(eq(s.workflowSchedules.id, scheduleId))
-    .run();
+export async function noteFiring(db: Db, scheduleId: string, at: Date, next: Date | null): Promise<void> {
+  await db.update(s.workflowSchedules).set({
+    lastRunAt: at,
+    nextRunAt: next
+  }).where(eq(s.workflowSchedules.id, scheduleId));
 }
 
 /**
@@ -209,12 +210,11 @@ export function noteFiring(db: Db, scheduleId: string, at: Date, next: Date | nu
  * because the home screen's "NEXT UP" reads it — it was null for every row
  * until now, so that list has been drawing whatever the seed happened to say.
  */
-export function noteNextRuns(db: Db, next: ReadonlyMap<string, Date | null>): void {
+export async function noteNextRuns(db: Db, next: ReadonlyMap<string, Date | null>): Promise<void> {
   for (const [scheduleId, at] of next) {
-    db.update(s.workflowSchedules)
-      .set({ nextRunAt: at })
-      .where(eq(s.workflowSchedules.id, scheduleId))
-      .run();
+    await db.update(s.workflowSchedules).set({
+      nextRunAt: at
+    }).where(eq(s.workflowSchedules.id, scheduleId));
   }
 }
 
@@ -231,23 +231,22 @@ export interface DueOneOff {
  * first. One for a paused workflow is left where it is and starts when the
  * workflow is resumed.
  */
-export function dueOneOffRuns(db: Db, now: Date): DueOneOff[] {
-  return db
-    .select({ id: s.workflowOneOffRuns.id, slug: s.workflows.slug, runAt: s.workflowOneOffRuns.runAt, args: s.workflowOneOffRuns.args })
-    .from(s.workflowOneOffRuns)
-    .innerJoin(s.workflows, eq(s.workflows.id, s.workflowOneOffRuns.workflowId))
-    .where(and(
-      isNull(s.workflowOneOffRuns.firedAt),
-      isNull(s.workflowOneOffRuns.cancelledAt),
-      lte(s.workflowOneOffRuns.runAt, now),
-      isNull(s.workflows.pausedAt),
-    ))
-    .orderBy(asc(s.workflowOneOffRuns.runAt))
-    .all()
-    .map((row) => ({ ...row, args: row.args ?? {} }));
+export async function dueOneOffRuns(db: Db, now: Date): Promise<DueOneOff[]> {
+  return (await db.select({
+    id: s.workflowOneOffRuns.id,
+    slug: s.workflows.slug,
+    runAt: s.workflowOneOffRuns.runAt,
+    args: s.workflowOneOffRuns.args
+  }).from(s.workflowOneOffRuns).innerJoin(s.workflows, eq(s.workflows.id, s.workflowOneOffRuns.workflowId)).where(and(isNull(s.workflowOneOffRuns.firedAt), isNull(s.workflowOneOffRuns.cancelledAt), lte(s.workflowOneOffRuns.runAt, now), isNull(s.workflows.pausedAt))).orderBy(asc(s.workflowOneOffRuns.runAt))).map(row => ({
+    ...row,
+    args: row.args ?? {}
+  }));
 }
 
 /** Record that a one-off run started, and which run it was. It does not start twice. */
-export function noteOneOffFired(db: Db, id: string, runId: string, at: Date): void {
-  db.update(s.workflowOneOffRuns).set({ firedAt: at, runId }).where(eq(s.workflowOneOffRuns.id, id)).run();
+export async function noteOneOffFired(db: Db, id: string, runId: string, at: Date): Promise<void> {
+  await db.update(s.workflowOneOffRuns).set({
+    firedAt: at,
+    runId
+  }).where(eq(s.workflowOneOffRuns.id, id));
 }

@@ -91,8 +91,8 @@ export interface WorkflowRuntime {
 }
 
 /** The workflow a run belongs to, for a log line and a span name. */
-function slugOf(db: Db, workflowId: string): string {
-  return db.select({ slug: s.workflows.slug }).from(s.workflows).where(eq(s.workflows.id, workflowId)).get()?.slug ?? workflowId;
+async function slugOf(db: Db, workflowId: string): Promise<string> {
+  return (await db.select({ slug: s.workflows.slug }).from(s.workflows).where(eq(s.workflows.id, workflowId)))[0]?.slug ?? workflowId;
 }
 
 /** What a resolved reference leaves on its span: everything but the bytes. */
@@ -163,7 +163,7 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
   /** A tool that counts against its group's budget and, once that is spent, answers so instead of running. */
   const budgeted = (tool: AgentTool, runId: string, group: string, limit: number): AgentTool => ({
     ...tool,
-    execute: (args, context) => {
+    execute: async (args, context) => {
       const counts = spent.get(runId) ?? new Map<string, number>();
       spent.set(runId, counts);
       const used = counts.get(group) ?? 0;
@@ -213,10 +213,10 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
    * alone, else the workflow's rule, else the global one. No rule, or a rule
    * of `ask`, is no answer, and the write pauses.
    */
-  const grant = (run: HeadlessRun, capability: string): PermissionMode | undefined => {
-    const own = runGrants(db, run.rootId)[capability];
+  const grant = async (run: HeadlessRun, capability: string): Promise<PermissionMode | undefined> => {
+    const own = (await runGrants(db, run.rootId))[capability];
     if (own) return own;
-    const resolved = resolvePermission(db, run.scope, capability);
+    const resolved = await resolvePermission(db, run.scope, capability);
     return resolved.scope === "default" ? undefined : resolved.mode;
   };
 
@@ -226,11 +226,11 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
    * child's read as one session. A run holding private content makes no spans
    * at all; its row is the only record.
    */
-  const around = <T>(run: HeadlessRun, surroundings: RunSurroundings, fn: () => Promise<T>): Promise<T> => {
-    const slug = slugOf(db, run.scope);
-    const traced = () =>
-      withLogContext({ component: "workflow", run_id: run.rootId, workflow: slug }, () =>
-        withTraceSession(run.rootId, () =>
+  const around = async <T>(run: HeadlessRun, surroundings: RunSurroundings, fn: () => Promise<T>): Promise<T> => {
+    const slug = await slugOf(db, run.scope);
+    const traced = async () =>
+      withLogContext({ component: "workflow", run_id: run.rootId, workflow: slug }, async () =>
+        withTraceSession(run.rootId, async () =>
           withSpanKind(
             "CHAIN",
             `workflow:${slug}:${run.skill}`,
@@ -246,9 +246,9 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
             async (span) => {
               const { traceId, spanId } = span.spanContext();
               if (traceId && !/^0+$/.test(traceId)) {
-                db.update(s.agentRuns).set({ traceId, spanId }).where(eq(s.agentRuns.id, run.id)).run();
+                await db.update(s.agentRuns).set({ traceId, spanId }).where(eq(s.agentRuns.id, run.id));
                 if (run.role === "parent") {
-                  db.update(s.workflowRuns).set({ traceId, spanId }).where(eq(s.workflowRuns.id, run.id)).run();
+                  await db.update(s.workflowRuns).set({ traceId, spanId }).where(eq(s.workflowRuns.id, run.id));
                 }
               }
               if (surroundings.resolved.length) {
@@ -272,7 +272,7 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
       );
     // One scope per run, so a screen of a tool's output can say which call it was.
     const scoped = () => withScreeningScope(traced);
-    return surroundings.private ? privateSourceContext.run(true, scoped) : scoped();
+    return surroundings.private ? await privateSourceContext.run(true, scoped) : await scoped();
   };
 
   const notify = options.notify ?? (async (question: { id: string; title: string }) => {
@@ -298,12 +298,11 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
     // What a person approved is each skill at a revision. A skill edited since
     // is not queued under that approval, even by a run already going: the
     // parent is told, and the workflow is run again once it is approved.
-    mayQueue: (parent, skill) => {
-      const approved = db
+    mayQueue: async (parent, skill) => {
+      const approved = (await db
         .select({ tree: s.workflows.approvedTree })
         .from(s.workflows)
-        .where(eq(s.workflows.id, parent.scope))
-        .get()?.tree;
+        .where(eq(s.workflows.id, parent.scope)))[0]?.tree;
       // The engine's skill has no separate slug: its `name` is the slug, which
       // is what the approved tree is keyed by.
       return approved?.[skill.name] === (skill.revision ?? 1)
@@ -311,7 +310,7 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
         : `The skill "${skill.name}" has changed since this workflow was approved, so it cannot be queued. Do not retry: finish, and say that the workflow needs approving again before the rest can run.`;
     },
     // Chat goes first, and so does anything the model host has been lent to.
-    held: () => inferenceHeld(db, now()) || chatBusy(db, now()),
+    held: async () => (await inferenceHeld(db, now())) || (await chatBusy(db, now())),
     pauseTimeoutMs: PAUSE_TIMEOUT_MS,
     worker: options.execute ? "solenoid-worker" : "solenoid-server",
     // The server changes rows and claims nothing: the worker is the one limit on model use.
@@ -320,11 +319,11 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
     logger: createEngineLogger("workflow"),
     onChange: async (run, previous) => {
       if (isTerminal(run.state)) spent.delete(run.id);
-      const before = run.state === "paused" && previous !== "paused" ? new Set(openPermissionQuestions(db, run.rootId).map((q) => q.id)) : undefined;
+      const before = run.state === "paused" && previous !== "paused" ? new Set((await openPermissionQuestions(db, run.rootId)).map((q) => q.id)) : undefined;
       await recordRunChange(db, run, previous);
       if (!before) return;
       // Told once per question: the first paused write opens it, the rest only raise its count.
-      for (const question of openPermissionQuestions(db, run.rootId)) {
+      for (const question of await openPermissionQuestions(db, run.rootId)) {
         if (before.has(question.id)) continue;
         notify(question).catch((error: unknown) =>
           log.warn("Could not send the push for a waiting workflow", {

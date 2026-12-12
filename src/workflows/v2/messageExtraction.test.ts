@@ -24,7 +24,7 @@ const message = (conversationId: string, minutesAgo: number, body: string, fromM
 });
 
 function reader(messages: TrustedMessageView[]): ReadMessages {
-  return ({ start, end }) => {
+  return async ({ start, end }) => {
     const inWindow = messages
       .filter((m) => (!start || m.timestamp >= start.toISOString()) && (!end || m.timestamp <= end.toISOString()))
       .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
@@ -58,14 +58,14 @@ async function world(messages: TrustedMessageView[]): Promise<void> {
   w = await testWorld({ messages: reader(messages), okf: { root: join(dir, "okf"), actor: "test" } });
   w.model.scripts.set("message-extraction", parent);
 }
-const workflow = () => w.db.select().from(s.workflows).where(eq(s.workflows.slug, "message-extraction")).get()!;
+const workflow = async () => (await w.db.select().from(s.workflows).where(eq(s.workflows.slug, "message-extraction")))[0]!;
 async function run(): Promise<string> {
-  const { runId } = requestSkillRun(w.db, workflow(), { start: new Date(NOW.getTime() - 24 * 3600_000).toISOString(), end: NOW.toISOString() }, { now: NOW });
+  const { runId } = await requestSkillRun(w.db, await workflow(), { start: new Date(NOW.getTime() - 24 * 3600_000).toISOString(), end: NOW.toISOString() }, { now: NOW });
   await w.runtime.queue.idle();
   return runId;
 }
-const children = (runId: string, skill: string) =>
-  w.db.select().from(s.agentRuns).where(eq(s.agentRuns.rootId, runId)).all().filter((r) => r.skill === skill);
+const children = async (runId: string, skill: string) =>
+  (await w.db.select().from(s.agentRuns).where(eq(s.agentRuns.rootId, runId))).filter((r) => r.skill === skill);
 
 afterEach(async () => {
   await w.close();
@@ -97,7 +97,7 @@ describe("iMessage extraction as skills", () => {
     });
 
     const runId = await run();
-    expect(w.runRow(runId).state).toBe("done");
+    expect((await w.runRow(runId)).state).toBe("done");
 
     // Each subagent was given one conversation and not the other.
     expect(seen).toHaveLength(2);
@@ -109,7 +109,7 @@ describe("iMessage extraction as skills", () => {
     expect(await Bun.file(join(dir, "okf", "people", "sam.md")).text()).toContain("4 Elm Street");
 
     // One digest, given both answers.
-    expect(children(runId, "digest-conversations")).toHaveLength(1);
+    expect(await children(runId, "digest-conversations")).toHaveLength(1);
     expect(digestInput).toContain("Planned dinner.");
     expect(digestInput).toContain("Sam shared a new address.");
 
@@ -117,15 +117,15 @@ describe("iMessage extraction as skills", () => {
     const parentText = JSON.stringify(w.model.calls.filter((c) => c.skill === "message-extraction").flatMap((c) => c.messages));
     expect(parentText).not.toContain("Luca's");
     expect(parentText).not.toContain("Elm Street");
-    expect(children(runId, "extract-conversation").every((r) => r.private)).toBe(true);
-    expect(children(runId, "digest-conversations").every((r) => r.private)).toBe(true);
+    expect((await children(runId, "extract-conversation")).every((r) => r.private)).toBe(true);
+    expect((await children(runId, "digest-conversations")).every((r) => r.private)).toBe(true);
   });
 
   test("an empty window queues nothing", async () => {
     await world([]);
     const runId = await run();
-    expect(w.runRow(runId).state).toBe("done");
-    expect(w.db.select().from(s.agentRuns).where(eq(s.agentRuns.rootId, runId)).all()).toHaveLength(1);
+    expect((await w.runRow(runId)).state).toBe("done");
+    expect(await w.db.select().from(s.agentRuns).where(eq(s.agentRuns.rootId, runId))).toHaveLength(1);
   });
 
   test("a long conversation is split into ranges of at most fifty messages, none lost", async () => {
@@ -137,7 +137,7 @@ describe("iMessage extraction as skills", () => {
     });
     w.model.scripts.set("digest-conversations", () => call("submit_result", { summary: "Chatter." }));
     const runId = await run();
-    expect(w.runRow(runId).state).toBe("done");
+    expect((await w.runRow(runId)).state).toBe("done");
     expect(counts.sort((a, b) => a - b)).toEqual([20, 50, 50]);
   });
 
@@ -152,7 +152,7 @@ describe("iMessage extraction as skills", () => {
     });
     w.model.scripts.set("digest-conversations", () => call("submit_result", { summary: "Chatter." }));
     const runId = await run();
-    expect(w.runRow(runId).state).toBe("done");
+    expect((await w.runRow(runId)).state).toBe("done");
     expect(read).toHaveLength(80);
     expect(new Set(read).size).toBe(80);
   });
@@ -165,10 +165,10 @@ describe("iMessage extraction as skills", () => {
     });
     w.model.scripts.set("digest-conversations", () => call("submit_result", { summary: "First thing." }));
     const runId = await run();
-    expect(w.runRow(runId).state).toBe("done");
-    const extracted = children(runId, "extract-conversation");
+    expect((await w.runRow(runId)).state).toBe("done");
+    const extracted = await children(runId, "extract-conversation");
     expect(new Set(extracted.map((r) => r.key)).size).toBe(extracted.length);
     expect(extracted.filter((r) => r.state === "done")).toHaveLength(1);
-    expect(children(runId, "digest-conversations")).toHaveLength(1);
+    expect(await children(runId, "digest-conversations")).toHaveLength(1);
   });
 });

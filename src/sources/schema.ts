@@ -45,7 +45,7 @@ export interface SourceRecord {
   payload: Record<string, unknown> | null;
   occurred: string;
   revision: string;
-  deleted: number;
+  deleted: boolean;
   seq: number;
 }
 export const changeSchema = z.object({
@@ -54,7 +54,7 @@ export const changeSchema = z.object({
   payload: z.record(z.string(), z.unknown()).nullable(),
   occurred: z.string(),
   revision: z.string(),
-  deleted: z.number().int().min(0).max(1),
+  deleted: z.boolean(),
   seq: z.number().int().nonnegative(),
 });
 export const changePageSchema = z.object({

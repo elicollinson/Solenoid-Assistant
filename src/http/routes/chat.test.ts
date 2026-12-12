@@ -2,27 +2,24 @@
 // voice pins one; before that the header should name whatever typed chat is
 // routed to now, not a name baked into the screen.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createDb, runMigrations, type Db } from "../../db";
+import { type Db } from "../../db";
+import { createTestDb } from "../../db/test";
 import { appendUserMessage, markConversationVoiceInvoked, startConversation } from "../../db/mutations/chat";
 import { chatSessions } from "../../db/schema";
 import type { ChatAgent } from "../../agents/chat";
 import { createChatRoutes } from "./chat";
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "solenoid-chat-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+beforeEach(async () => {
+  const ctx = await createTestDb("chat-routes");
+  db = ctx.db;
+  teardown = ctx.teardown;
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
 });
 
 const noAgent = (): ChatAgent => {
@@ -37,13 +34,13 @@ const modelOf = async (id: string, configured: string | null) => {
 
 describe("the chat header's model", () => {
   test("is the configured chat model while the conversation has none of its own", async () => {
-    const id = startConversation(db);
+    const id = await startConversation(db);
     expect(await modelOf(id, "google/gemma-4-26b-a4b-qat")).toBe("google/gemma-4-26b-a4b-qat");
   });
 
   test("stays the one voice pinned, whatever chat is routed to", async () => {
-    const id = startConversation(db);
-    markConversationVoiceInvoked(db, id, "models/gemini-live");
+    const id = await startConversation(db);
+    await markConversationVoiceInvoked(db, id, "models/gemini-live");
     expect(await modelOf(id, "google/gemma-4-26b-a4b-qat")).toBe("models/gemini-live");
   });
 });
@@ -58,15 +55,15 @@ describe("starting a conversation", () => {
   test("reuses the untouched one rather than leaving a blank row per page load", async () => {
     const first = await start();
     expect(await start()).toBe(first);
-    appendUserMessage(db, first, "hello");
+    await appendUserMessage(db, first, "hello");
     const second = await start();
     expect(second).not.toBe(first);
-    markConversationVoiceInvoked(db, second, "models/gemini-live");
+    await markConversationVoiceInvoked(db, second, "models/gemini-live");
     const third = await start();
     expect(third).not.toBe(second);
     // An engine session without relational messages yet is NOT treated as blank.
     const now = new Date().toISOString();
-    db.insert(chatSessions).values({
+    await db.insert(chatSessions).values({
       id: third,
       title: "Checkpoint thread",
       status: "idle",
@@ -77,7 +74,7 @@ describe("starting a conversation", () => {
       lastSeq: 1,
       createdAt: now,
       updatedAt: now,
-    }).run();
+    });
     expect(await start()).not.toBe(third);
   });
 });

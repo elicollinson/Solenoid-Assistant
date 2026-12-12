@@ -6,18 +6,17 @@
 // that it moves when the run underneath it moves.
 import { Elysia } from "elysia";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createDb, runMigrations, type Db } from "../index";
+import { type Db } from "../index";
+import { createTestDb } from "../test";
+import { rawRun } from "../raw";
 import * as s from "../schema";
 import { createUiRoutes } from "../../http/routes/ui";
 import { loadWorkflow, loadWorkflows, type WorkflowDetailPayload, type WorkflowsPayload } from "./workflows";
 import { seedDesignFixtures } from "../seed/design";
 import { zonedTime } from "../seed/time";
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 let list: WorkflowsPayload;
 
 // The same fixed morning the home tests use: 2026-08-25, 09:20 in New York.
@@ -25,21 +24,20 @@ const MORNING = zonedTime(2026, 8, 25, 9, 20);
 
 const row = (slug: string) => list.rows.find((r) => r.slug === slug);
 
-beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "solenoid-workflows-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  seedDesignFixtures(db, { now: MORNING });
-  list = loadWorkflows(db, MORNING);
+beforeAll(async () => {
+  const ctx = await createTestDb("workflows-query");
+  db = ctx.db;
+  teardown = ctx.teardown;
+  await seedDesignFixtures(db, { now: MORNING });
+  list = await loadWorkflows(db, MORNING);
 });
 
-afterAll(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterAll(async () => {
+  await teardown();
 });
 
 describe("the table", () => {
-  test("has every workflow the design draws, urgent first", () => {
+  test("has every workflow the design draws, urgent first", async () => {
     expect(list.rows.length).toBe(8);
     expect(list.rows.map((r) => r.slug)).toEqual([
       "contract-review",
@@ -53,13 +51,13 @@ describe("the table", () => {
     ]);
   });
 
-  test("the lede counts the table rather than repeating a fixture", () => {
+  test("the lede counts the table rather than repeating a fixture", async () => {
     expect(list.lede).toBe(
       "Everything I run for you, on a schedule or on demand. One is going now; one stopped; one is waiting on you.",
     );
   });
 
-  test("state, step and the last-run line come off the newest run", () => {
+  test("state, step and the last-run line come off the newest run", async () => {
     expect(row("vendor-reconciliation")).toMatchObject({
       state: "running",
       step: "6/11",
@@ -72,27 +70,27 @@ describe("the table", () => {
     expect(row("memory-compaction")).toMatchObject({ state: "done", last: "Finished 03:06", cadence: "Mondays, 03:00" });
   });
 
-  test("a run inside the hour reads as an interval, not a clock", () => {
+  test("a run inside the hour reads as an interval, not a clock", async () => {
     expect(row("bill-watch")?.last).toBe("Finished 12 min ago");
   });
 
-  test("a paused workflow is idle, has no step, and says who paused it", () => {
+  test("a paused workflow is idle, has no step, and says who paused it", async () => {
     expect(row("job-listings-sweep")).toMatchObject({ state: "idle", step: null, paused: true, last: "Paused by you on Aug 9" });
   });
 
-  test("the state is derived: end the run and the row changes with it", () => {
-    db.$client.exec(`UPDATE workflow_runs SET state = 'done', ended_at = started_at + 600000, duration_ms = 600000
+  test("the state is derived: end the run and the row changes with it", async () => {
+    await rawRun(db, `UPDATE workflow_runs SET state = 'done', ended_at = started_at + interval '600000 milliseconds', duration_ms = 600000
                      WHERE ordinal = 14`);
-    const after = loadWorkflows(db, MORNING);
+    const after = await loadWorkflows(db, MORNING);
     expect(after.rows.find((r) => r.slug === "vendor-reconciliation")).toMatchObject({ state: "done", last: "Finished 06:22" });
     expect(after.lede).toContain("One stopped; one is waiting on you.");
-    db.$client.exec(`UPDATE workflow_runs SET state = 'running', ended_at = NULL, duration_ms = NULL WHERE ordinal = 14`);
+    await rawRun(db, `UPDATE workflow_runs SET state = 'running', ended_at = NULL, duration_ms = NULL WHERE ordinal = 14`);
   });
 });
 
 describe("one workflow", () => {
-  test("carries the agent's summary, what changed, and the standing rule", () => {
-    const wf = loadWorkflow(db, "vendor-reconciliation", MORNING);
+  test("carries the agent's summary, what changed, and the standing rule", async () => {
+    const wf = await loadWorkflow(db, "vendor-reconciliation", MORNING);
     expect(wf?.summary).toContain("I'm matching 43 vendor invoices against the Q3 ledger.");
     expect(wf?.changed).toEqual([
       "Matched 32 of 43 invoices to ledger lines.",
@@ -105,8 +103,8 @@ describe("one workflow", () => {
     expect(wf?.progress).toEqual({ value: 6, total: 11 });
   });
 
-  test("the stats are two tallies read as written and two facts counted here", () => {
-    const wf = loadWorkflow(db, "vendor-reconciliation", MORNING);
+  test("the stats are two tallies read as written and two facts counted here", async () => {
+    const wf = await loadWorkflow(db, "vendor-reconciliation", MORNING);
     expect(wf?.stats).toEqual([
       { label: "Runs", value: "14" },
       { label: "Clean runs", value: "11" },
@@ -116,8 +114,8 @@ describe("one workflow", () => {
     ]);
   });
 
-  test("the executions are the design's four, newest first", () => {
-    const wf = loadWorkflow(db, "vendor-reconciliation", MORNING);
+  test("the executions are the design's four, newest first", async () => {
+    const wf = await loadWorkflow(db, "vendor-reconciliation", MORNING);
     expect(wf?.executions.map((e) => [e.label, e.when, e.state, e.duration])).toEqual([
       ["Run 14", "Today 06:12", "running", "running"],
       ["Run 13", "Aug 17, 06:12", "done", "18m 40s"],
@@ -128,8 +126,8 @@ describe("one workflow", () => {
     expect(wf?.executions.map((e) => e.detail != null)).toEqual([true, false, false, false]);
   });
 
-  test("the trace is a tree, and the tool list is its leaves in document order", () => {
-    const detail = loadWorkflow(db, "vendor-reconciliation", MORNING)?.executions[0]?.detail;
+  test("the trace is a tree, and the tool list is its leaves in document order", async () => {
+    const detail = (await loadWorkflow(db, "vendor-reconciliation", MORNING))?.executions[0]?.detail;
     expect(detail?.trace.map((n) => n.name)).toEqual([
       "reconcile.load_ledger",
       "reconcile.load_invoices",
@@ -147,8 +145,8 @@ describe("one workflow", () => {
     expect(detail?.calls.map((c) => c.name)).toEqual(["sheets.read", "memory.read", "invoices.list", "reconcile.match_invoices"]);
   });
 
-  test("the log keeps its millisecond, and the transcript keeps its two voices", () => {
-    const detail = loadWorkflow(db, "vendor-reconciliation", MORNING)?.executions[0]?.detail;
+  test("the log keeps its millisecond, and the transcript keeps its two voices", async () => {
+    const detail = (await loadWorkflow(db, "vendor-reconciliation", MORNING))?.executions[0]?.detail;
     expect(detail?.logs[0]).toEqual({
       t: "06:12:04.221",
       level: "info",
@@ -159,24 +157,24 @@ describe("one workflow", () => {
     expect(detail?.transcript[0]?.text).toContain("don't touch anything Ferris");
   });
 
-  test("the gate is the open decision the feed already authored buttons for", () => {
-    const wf = loadWorkflow(db, "contract-review", MORNING);
+  test("the gate is the open decision the feed already authored buttons for", async () => {
+    const wf = await loadWorkflow(db, "contract-review", MORNING);
     expect(wf?.gate?.title).toBe("Approve the Ferris contract reply");
     expect(wf?.gate?.actions.map((a) => a.label)).toEqual(["Send it", "Read the draft", "Not this one"]);
     // Nothing else is sitting on you, so nothing else draws the alert plane.
-    expect(loadWorkflow(db, "vendor-reconciliation", MORNING)?.gate).toBeNull();
+    expect((await loadWorkflow(db, "vendor-reconciliation", MORNING))?.gate).toBeNull();
   });
 
-  test("a workflow that has never run says so instead of drawing empty tabs", () => {
-    const wf = loadWorkflow(db, "job-listings-sweep", MORNING);
+  test("a workflow that has never run says so instead of drawing empty tabs", async () => {
+    const wf = await loadWorkflow(db, "job-listings-sweep", MORNING);
     expect(wf?.executions).toEqual([]);
     expect(wf?.changed).toEqual([]);
     expect(wf?.instructions).toBeNull();
     expect(wf?.stats.at(-1)).toEqual({ label: "Paused", value: "Aug 9" });
   });
 
-  test("an unknown slug is not a workflow with no runs", () => {
-    expect(loadWorkflow(db, "nope", MORNING)).toBeNull();
+  test("an unknown slug is not a workflow with no runs", async () => {
+    expect(await loadWorkflow(db, "nope", MORNING)).toBeNull();
   });
 });
 
@@ -294,8 +292,8 @@ describe("over HTTP", () => {
   });
 
   test("a refused trigger writes no run", async () => {
-    const before = db.select().from(s.workflowRuns).all().length;
+    const before = (await db.select().from(s.workflowRuns)).length;
     await start("vendor-reconciliation");
-    expect(db.select().from(s.workflowRuns).all().length).toBe(before);
+    expect((await db.select().from(s.workflowRuns)).length).toBe(before);
   });
 });

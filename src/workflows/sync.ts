@@ -26,7 +26,6 @@ import { and, eq, isNull } from "drizzle-orm";
 import { ulid, type Db } from "../db";
 import * as s from "../db/schema";
 import { WORKFLOW_CATALOG, type WorkflowCatalogEntry } from "./catalog";
-
 export interface SyncResult {
   added: number;
   updated: number;
@@ -39,66 +38,69 @@ export interface SyncResult {
  * those are descriptions of the code. Their SCHEDULE is left exactly as it is,
  * because that is somebody's decision — see `upsertSchedule`.
  */
-export function syncWorkflowCatalog(db: Db, now: Date = new Date(), options: { registerOnly?: boolean } = {}): SyncResult {
-  return db.transaction((t) => {
+export async function syncWorkflowCatalog(db: Db, now: Date = new Date(), options: {
+  registerOnly?: boolean;
+} = {}): Promise<SyncResult> {
+  return db.transaction(async t => {
     let added = 0;
     let updated = 0;
-
     for (const entry of WORKFLOW_CATALOG) {
-      const [existing] = t.select().from(s.workflows).where(eq(s.workflows.slug, entry.slug)).limit(1).all();
-
+      const [existing] = await t.select().from(s.workflows).where(eq(s.workflows.slug, entry.slug)).limit(1);
       if (existing) {
         // The name and the trigger are the catalog's to change; `pausedAt` and
         // `lastRunId` are the product's, and are not touched.
         if (existing.name !== entry.name || existing.triggerKind !== entry.trigger) {
-          t.update(s.workflows)
-            .set({ name: entry.name, triggerKind: entry.trigger })
-            .where(eq(s.workflows.id, existing.id))
-            .run();
+          await t.update(s.workflows).set({
+            name: entry.name,
+            triggerKind: entry.trigger
+          }).where(eq(s.workflows.id, existing.id));
           updated += 1;
         }
-        if (!options.registerOnly) upsertSchedule(t, existing.id, entry.rrule, entry.cadence);
-        if (!options.registerOnly) seedPermissions(t, existing.id, entry.permissions, now);
+        if (!options.registerOnly) await upsertSchedule(t, existing.id, entry.rrule, entry.cadence);
+        if (!options.registerOnly) await seedPermissions(t, existing.id, entry.permissions, now);
         continue;
       }
-
       const id = ulid(now.getTime());
-      t.insert(s.entities).values({ id, kind: "workflow", createdAt: now, updatedAt: now }).run();
-      t.insert(s.workflows)
-        .values({
-          id,
-          slug: entry.slug,
-          name: entry.name,
-          triggerKind: entry.trigger,
-          enabled: true,
-          createdAt: now,
-        })
-        .run();
-
+      await t.insert(s.entities).values({
+        id,
+        kind: "workflow",
+        createdAt: now,
+        updatedAt: now
+      });
+      await t.insert(s.workflows).values({
+        id,
+        slug: entry.slug,
+        name: entry.name,
+        triggerKind: entry.trigger,
+        enabled: true,
+        createdAt: now
+      });
       const versionId = ulid(now.getTime());
-      t.insert(s.workflowVersions)
-        .values({
-          id: versionId,
-          workflowId: id,
-          version: 1,
-          // The step shape lifts out of here when the editor exists. For now
-          // the cadence label is the only thing config carries.
-          config: { cadence: entry.cadence },
-          createdAt: now,
-          createdBy: "system",
-        })
-        .run();
-      t.update(s.workflows).set({ currentVersionId: versionId }).where(eq(s.workflows.id, id)).run();
-
-      if (!options.registerOnly) upsertSchedule(t, id, entry.rrule, entry.cadence);
-      if (!options.registerOnly) seedPermissions(t, id, entry.permissions, now);
+      await t.insert(s.workflowVersions).values({
+        id: versionId,
+        workflowId: id,
+        version: 1,
+        // The step shape lifts out of here when the editor exists. For now
+        // the cadence label is the only thing config carries.
+        config: {
+          cadence: entry.cadence
+        },
+        createdAt: now,
+        createdBy: "system"
+      });
+      await t.update(s.workflows).set({
+        currentVersionId: versionId
+      }).where(eq(s.workflows.id, id));
+      if (!options.registerOnly) await upsertSchedule(t, id, entry.rrule, entry.cadence);
+      if (!options.registerOnly) await seedPermissions(t, id, entry.permissions, now);
       added += 1;
     }
-
-    return { added, updated };
+    return {
+      added,
+      updated
+    };
   });
 }
-
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 /**
@@ -118,19 +120,18 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
  * `nextRunAt` stays null: the cron worker owns firing and fills it in from the
  * rule it actually built.
  */
-function upsertSchedule(t: Tx, workflowId: string, rrule: string | null, label: string): void {
-  const [existing] = t
-    .select({ id: s.workflowSchedules.id })
-    .from(s.workflowSchedules)
-    .where(eq(s.workflowSchedules.workflowId, workflowId))
-    .limit(1)
-    .all();
-
+async function upsertSchedule(t: Tx, workflowId: string, rrule: string | null, label: string): Promise<void> {
+  const [existing] = await t.select({
+    id: s.workflowSchedules.id
+  }).from(s.workflowSchedules).where(eq(s.workflowSchedules.workflowId, workflowId)).limit(1);
   if (existing || !rrule) return;
-
-  t.insert(s.workflowSchedules)
-    .values({ id: ulid(), workflowId, rrule, label, enabled: true })
-    .run();
+  await t.insert(s.workflowSchedules).values({
+    id: ulid(),
+    workflowId,
+    rrule,
+    label,
+    enabled: true
+  });
 }
 
 /**
@@ -147,53 +148,41 @@ function upsertSchedule(t: Tx, workflowId: string, rrule: string | null, label: 
  * they are this service's existing unattended writes, written down where they
  * can be read and turned off.
  */
-function seedPermissions(
-  t: Tx,
-  workflowId: string,
-  permissions: WorkflowCatalogEntry["permissions"],
-  now: Date,
-): void {
-  for (const { capability, mode } of permissions ?? []) {
+async function seedPermissions(t: Tx, workflowId: string, permissions: WorkflowCatalogEntry["permissions"], now: Date): Promise<void> {
+  for (const {
+    capability,
+    mode
+  } of permissions ?? []) {
     // Any row at all, live OR retired — not just a live one. A retired rule is
     // somebody having revoked this capability, and seeding "only if nothing is
     // in force" would hand it straight back on the next sync, which is the
     // deleted-3am-schedule bug wearing a different hat. Same test as
     // `upsertSchedule`, and for the same reason.
-    const [existing] = t
-      .select({ id: s.workflowPermissions.id })
-      .from(s.workflowPermissions)
-      .where(and(
-        eq(s.workflowPermissions.workflowId, workflowId),
-        eq(s.workflowPermissions.capability, capability),
-      ))
-      .limit(1)
-      .all();
+    const [existing] = await t.select({
+      id: s.workflowPermissions.id
+    }).from(s.workflowPermissions).where(and(eq(s.workflowPermissions.workflowId, workflowId), eq(s.workflowPermissions.capability, capability))).limit(1);
     if (existing) continue;
 
     // A migrated global Collections rule (even a revocation) must not be
     // shadowed by a fresh per-workflow allow during the explicit catalog sync.
-    if (capability === "collections.write" && t.select({ id: s.workflowPermissions.id })
-      .from(s.workflowPermissions).where(and(
-        isNull(s.workflowPermissions.workflowId), eq(s.workflowPermissions.capability, capability),
-      )).limit(1).get()) continue;
-
-    t.insert(s.workflowPermissions)
-      .values({
-        id: ulid(now.getTime()),
-        workflowId,
-        capability,
-        mode,
-        createdAt: now,
-        // Not "user": nobody chose this, it is what the code ships with. The
-        // column is what tells a later reader whether a rule was a decision.
-        createdBy: "agent",
-      })
-      .run();
+    if (capability === "collections.write" && (await t.select({
+      id: s.workflowPermissions.id
+    }).from(s.workflowPermissions).where(and(isNull(s.workflowPermissions.workflowId), eq(s.workflowPermissions.capability, capability))).limit(1))[0]) continue;
+    await t.insert(s.workflowPermissions).values({
+      id: ulid(now.getTime()),
+      workflowId,
+      capability,
+      mode,
+      createdAt: now,
+      // Not "user": nobody chose this, it is what the code ships with. The
+      // column is what tells a later reader whether a rule was a decision.
+      createdBy: "agent"
+    });
   }
 }
 
 /** Every slug the catalog owns, for a caller that wants to log what it wrote. */
-export const CATALOGUED_SLUGS = WORKFLOW_CATALOG.map((entry) => entry.slug);
+export const CATALOGUED_SLUGS = WORKFLOW_CATALOG.map(entry => entry.slug);
 
 /** What the catalog and the database disagree about. Nothing is written. */
 export interface Drift {
@@ -216,19 +205,19 @@ export interface Drift {
  * as ./catalog.ts — a caller that only wants the first half should not have to
  * load the skill and queue code to get it.
  */
-export function describeDrift(db: Db, isRunnable: (slug: string) => boolean): Drift {
-  const known = new Set(db.select({ slug: s.workflows.slug }).from(s.workflows).all().map((row) => row.slug));
-
-  const scheduled = db
-    .select({ slug: s.workflows.slug })
-    .from(s.workflowSchedules)
-    .innerJoin(s.workflows, eq(s.workflows.id, s.workflowSchedules.workflowId))
-    .where(eq(s.workflowSchedules.enabled, true))
-    .all()
-    .map((row) => row.slug);
-
+export async function describeDrift(db: Db, isRunnable: (slug: string) => boolean | Promise<boolean>): Promise<Drift> {
+  const known = new Set((await db.select({
+    slug: s.workflows.slug
+  }).from(s.workflows)).map(row => row.slug));
+  const scheduled = (await db.select({
+    slug: s.workflows.slug
+  }).from(s.workflowSchedules).innerJoin(s.workflows, eq(s.workflows.id, s.workflowSchedules.workflowId)).where(eq(s.workflowSchedules.enabled, true))).map(row => row.slug);
+  const unrunnable: string[] = [];
+  for (const slug of scheduled) {
+    if (!(await isRunnable(slug))) unrunnable.push(slug);
+  }
   return {
-    unseeded: WORKFLOW_CATALOG.filter((entry) => !known.has(entry.slug)).map((entry) => entry.slug),
-    unrunnable: scheduled.filter((slug) => !isRunnable(slug)),
+    unseeded: WORKFLOW_CATALOG.filter(entry => !known.has(entry.slug)).map(entry => entry.slug),
+    unrunnable
   };
 }

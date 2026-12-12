@@ -35,12 +35,11 @@ export function createLogRoutes(resolveDb: () => Db = getDb) {
       "/api/runs/:runId/logs",
       async ({ params, query, set, request }): Promise<WorkflowRunLogsPayload | { error: string }> => {
         const db = resolveDb();
-        const [run] = db
+        const [run] = await db
           .select({ id: s.workflowRuns.id, startedAt: s.workflowRuns.startedAt })
           .from(s.workflowRuns)
           .where(eq(s.workflowRuns.id, params.runId))
-          .limit(1)
-          .all();
+          .limit(1);
         if (!run) {
           set.status = 404;
           return { error: `No run with id ${params.runId}` };

@@ -10,6 +10,7 @@ import { digest, type Query } from "../../logMonitoring/collection";
 import { loadMonitorConfig } from "../../logMonitoring/config";
 import type { GitHubIssues, Issue } from "../../logMonitoring/github";
 import { resetLogScans, scanWindow } from "../../tools/logScan";
+import { rawGet, rawRun } from "../../db/raw";
 import { requestSkillRun, supersedeStoppedRun } from "./runs";
 import { NOW, call, say, testWorld, type ScriptedTurn, type TestWorld } from "./testing";
 
@@ -77,18 +78,19 @@ async function world(options: Parameters<typeof testWorld>[0] = {}): Promise<voi
     ...options,
   });
 }
-const workflow = () => w.db.select().from(s.workflows).where(eq(s.workflows.slug, "log-monitoring")).get()!;
+const workflow = async () => (await w.db.select().from(s.workflows).where(eq(s.workflows.slug, "log-monitoring")))[0]!;
 async function scan(args: Record<string, unknown> = {}): Promise<string> {
-  const { runId } = requestSkillRun(w.db, workflow(), args, { now: NOW });
+  const { runId } = await requestSkillRun(w.db, await workflow(), args, { now: NOW });
   await w.runtime.queue.idle();
   return runId;
 }
-const completedTo = () =>
-  (w.db.$client.query("SELECT completed_to AS at FROM log_monitor_scans WHERE scope=?").get(scope) as { at: number | null } | null)?.at ?? null;
+const completedTo = async () =>
+  (await rawGet<{ at: Date | null }>(w.db, "SELECT completed_to AS at FROM log_monitor_scans WHERE scope=?", [scope]))?.at?.getTime() ?? null;
 
 const HOUR = 3_600_000;
-const setCompletedTo = (at: number) =>
-  w.db.$client.query("INSERT INTO log_monitor_scans(scope,completed_to) VALUES(?,?)").run(scope, at);
+const setCompletedTo = async (at: number) => {
+  await rawRun(w.db, "INSERT INTO log_monitor_scans(scope,completed_to) VALUES(?,?)", [scope, new Date(at)]);
+};
 
 describe("the window a scan covers", () => {
   const rules = { lookbackMinutes: 60, overlapMinutes: 5, maxBehindMinutes: 1440 };
@@ -119,7 +121,7 @@ describe("log monitoring as a skill", () => {
 
   test("a scan weeks behind reads the present, tells the model what it skipped, and moves the window to now", async () => {
     await world();
-    setCompletedTo(NOW.getTime() - 49 * 24 * HOUR);
+    await setCompletedTo(NOW.getTime() - 49 * 24 * HOUR);
     let opened: Record<string, unknown> = {};
     const usual = scanScript();
     w.model.scripts.set("log-monitoring", (turn) => {
@@ -128,10 +130,10 @@ describe("log monitoring as a skill", () => {
     });
 
     const run = await scan();
-    expect(w.runRow(run).state).toBe("done");
+    expect((await w.runRow(run)).state).toBe("done");
     expect(opened.total).toBe(3);
     expect((opened.skipped as { to: string }).to).toBe(new Date(NOW.getTime() - 60_000 - HOUR).toISOString());
-    expect(completedTo()).toBe(NOW.getTime() - 60_000);
+    expect(await completedTo()).toBe(NOW.getTime() - 60_000);
   });
 
   test("a call with an ID that is not in the scan is refused without costing the scan", async () => {
@@ -155,8 +157,8 @@ describe("log monitoring as a skill", () => {
 
     const run = await scan();
     expect(refusal).toContain("not an evidence pattern ID");
-    expect(w.runRow(run).state).toBe("done");
-    expect(completedTo()).toBe(NOW.getTime() - 60_000);
+    expect((await w.runRow(run)).state).toBe("done");
+    expect(await completedTo()).toBe(NOW.getTime() - 60_000);
   });
 
   test("opening again after finishing is told the scan is over and holds no lease", async () => {
@@ -174,7 +176,7 @@ describe("log monitoring as a skill", () => {
 
     await scan();
     expect(again).toMatchObject({ finished: true });
-    const row = w.db.$client.query("SELECT owner, pending_from AS pending FROM log_monitor_scans WHERE scope=?").get(scope) as { owner: string | null; pending: number | null };
+    const row = await rawGet<{ owner: string | null; pending: Date | null }>(w.db, "SELECT owner, pending_from AS pending FROM log_monitor_scans WHERE scope=?", [scope]);
     expect(row).toEqual({ owner: null, pending: null });
   });
 
@@ -183,23 +185,23 @@ describe("log monitoring as a skill", () => {
     w.model.scripts.set("log-monitoring", scanScript());
 
     const first = await scan();
-    expect(w.runRow(first).state).toBe("done");
+    expect((await w.runRow(first)).state).toBe("done");
     expect(github.issues).toHaveLength(1);
     expect(github.issues[0]!.body).toContain("Connection refused");
-    expect(completedTo()).toBe(NOW.getTime() - 60_000);
+    expect(await completedTo()).toBe(NOW.getTime() - 60_000);
     // It ran as one agent: nothing was queued under it.
-    expect(w.db.select().from(s.agentRuns).where(eq(s.agentRuns.rootId, first)).all()).toHaveLength(1);
+    expect(await w.db.select().from(s.agentRuns).where(eq(s.agentRuns.rootId, first))).toHaveLength(1);
 
     // The overlap brings the same records back; they are linked, not filed again.
     w.model.scripts.set("log-monitoring", scanScript());
     const second = await scan();
-    expect(w.runRow(second).state).toBe("done");
+    expect((await w.runRow(second)).state).toBe("done");
     expect(github.issues).toHaveLength(1);
   });
 
   test("finishing is refused while a pattern is unreviewed, and the window stays until it is not", async () => {
     await world();
-    let refused: unknown;
+    let refused: Promise<unknown> | null = null;
     w.model.scripts.set(
       "log-monitoring",
       scanScript({
@@ -214,9 +216,9 @@ describe("log monitoring as a skill", () => {
       }),
     );
     const runId = await scan();
-    expect(refused).toBeNull();
-    expect(w.runRow(runId).state).toBe("done");
-    expect(completedTo()).toBe(NOW.getTime() - 60_000);
+    expect(await refused).toBeNull();
+    expect((await w.runRow(runId)).state).toBe("done");
+    expect(await completedTo()).toBe(NOW.getTime() - 60_000);
     const refusal = w.model.calls.flatMap((c) => c.messages).find((m) => m.role === "tool" && m.content.includes("did not review every log pattern"));
     expect(refusal).toBeDefined();
   });
@@ -225,14 +227,14 @@ describe("log monitoring as a skill", () => {
     await world();
     w.model.scripts.set("log-monitoring", ({ step }) => (step === 0 ? call("logs_open_scan", {}) : say("That is all.")));
     await scan();
-    expect(completedTo()).toBeNull();
+    expect(await completedTo()).toBeNull();
     expect(github.issues).toHaveLength(0);
 
     resetLogScans();
     w.model.scripts.set("log-monitoring", scanScript());
     const next = await scan();
-    expect(w.runRow(next).state).toBe("done");
-    expect(completedTo()).toBe(NOW.getTime() - 60_000);
+    expect((await w.runRow(next)).state).toBe("done");
+    expect(await completedTo()).toBe(NOW.getTime() - 60_000);
   });
 
   test("a scan carried on by a restarted worker collects its window again and finishes", async () => {
@@ -248,9 +250,9 @@ describe("log monitoring as a skill", () => {
       }),
     );
     const runId = await scan();
-    expect(w.runRow(runId).state).toBe("done");
+    expect((await w.runRow(runId)).state).toBe("done");
     expect(github.issues).toHaveLength(1);
-    expect(completedTo()).toBe(NOW.getTime() - 60_000);
+    expect(await completedTo()).toBe(NOW.getTime() - 60_000);
   });
 
   test("a failed write cannot be finished over, even by reclassifying", async () => {
@@ -268,16 +270,16 @@ describe("log monitoring as a skill", () => {
       }),
     );
     await scan();
-    expect(completedTo()).toBeNull();
+    expect(await completedTo()).toBeNull();
   });
 
   test("a dry run drafts the incident and changes nothing", async () => {
     await world();
     w.model.scripts.set("log-monitoring", scanScript());
     const runId = await scan({ dryRun: true });
-    expect(w.runRow(runId).state).toBe("done");
+    expect((await w.runRow(runId)).state).toBe("done");
     expect(github.issues).toHaveLength(0);
-    expect(completedTo()).toBeNull();
+    expect(await completedTo()).toBeNull();
     const drafted = w.model.calls.flatMap((c) => c.messages).find((m) => m.role === "tool" && m.content.includes("dry_run"));
     expect(drafted).toBeDefined();
   });
@@ -298,22 +300,22 @@ describe("log monitoring as a skill", () => {
     w.model.scripts.set("log-monitoring", scanScript());
     const runId = await scan();
     // Stopped, and waiting on a person: the run view says why and offers Continue.
-    expect(w.runRow(runId).state).toBe("attention");
-    const parent = w.db.select().from(s.agentRuns).where(eq(s.agentRuns.id, runId)).get()!;
+    expect((await w.runRow(runId)).state).toBe("attention");
+    const parent = (await w.db.select().from(s.agentRuns).where(eq(s.agentRuns.id, runId)))[0]!;
     expect(parent.state).toBe("stopped");
     expect(parent.error).toMatch(/injection/i);
     expect(github.issues).toHaveLength(0);
-    expect(completedTo()).toBeNull();
+    expect(await completedTo()).toBeNull();
     // The model was called once, to open the scan, and never saw the result.
     expect(w.model.calls.filter((c) => c.skill === "log-monitoring")).toHaveLength(1);
 
     // The next scheduled firing does not wait for someone to look: it ends the stopped run and starts.
-    expect(() => requestSkillRun(w.db, workflow(), {}, { now: NOW, trigger: "schedule" })).toThrow(/still going/);
-    expect(await supersedeStoppedRun(w.runtime, w.db, workflow(), NOW)).toBe(1);
-    expect(w.runRow(runId).state).toBe("cancelled");
-    const next = requestSkillRun(w.db, workflow(), {}, { now: NOW, trigger: "schedule" });
+    await expect(requestSkillRun(w.db, await workflow(), {}, { now: NOW, trigger: "schedule" })).rejects.toThrow(/still going/);
+    expect(await supersedeStoppedRun(w.runtime, w.db, await workflow(), NOW)).toBe(1);
+    expect((await w.runRow(runId)).state).toBe("cancelled");
+    const next = await requestSkillRun(w.db, await workflow(), {}, { now: NOW, trigger: "schedule" });
     await w.runtime.queue.idle();
-    expect(w.runRow(next.runId).state).toBe("attention");
+    expect((await w.runRow(next.runId)).state).toBe("attention");
   });
 
   test("a skill that withholds carries on past a flagged result", async () => {
@@ -324,9 +326,9 @@ describe("log monitoring as a skill", () => {
       authoredCharsRedacted: 0,
     });
     await world({ screener: flagging });
-    w.db.update(s.skills).set({ onFlaggedOutput: "withhold" }).where(eq(s.skills.slug, "log-monitoring")).run();
+    await w.db.update(s.skills).set({ onFlaggedOutput: "withhold" }).where(eq(s.skills.slug, "log-monitoring"));
     w.model.scripts.set("log-monitoring", ({ step }) => (step === 0 ? call("logs_open_scan", {}) : say("The result was withheld.")));
     const runId = await scan();
-    expect(w.runRow(runId).state).toBe("done");
+    expect((await w.runRow(runId)).state).toBe("done");
   });
 });

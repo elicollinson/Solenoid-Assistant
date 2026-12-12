@@ -10,11 +10,9 @@
 // what each write does to the table; here it only matters that a tool call
 // reaches it and that what comes back is something the next call can use.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { createDb, runMigrations, ulid, type Db } from "../db";
+import { ulid, type Db } from "../db";
+import { createTestDb } from "../db/test";
 import * as s from "../db/schema";
 import { syncWorkflowCatalog } from "../workflows/sync";
 import { createSkill, updateSkill } from "../db/skills";
@@ -25,8 +23,8 @@ import type { AgentTool } from "../core/tools";
 import { loaderName, readOnly, renderBriefing, type ToolGroup } from "../core/toolGroups";
 import { workflowsGroup } from "./workflows";
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 let group: ToolGroup;
 
 /** Every read tool, in the order the group lists them. */
@@ -70,13 +68,13 @@ async function call(name: string, args: unknown = {}): Promise<any> {
 
 /** A finished run with a log and a `changed` list, since the catalog's
  *  workflows have none until something actually runs them. */
-function writeRun(slug: string, state: (typeof s.RUN_STATE)[number] = "failed"): string {
-  const [workflow] = db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
+async function writeRun(slug: string, state: (typeof s.RUN_STATE)[number] = "failed"): Promise<string> {
+  const [workflow] = await db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1);
   const at = new Date("2026-08-20T06:12:00Z");
   const runId = ulid(at.getTime());
 
-  db.insert(s.entities).values({ id: runId, kind: "workflow_run", createdAt: at, updatedAt: at }).run();
-  db.insert(s.workflowRuns)
+  await db.insert(s.entities).values({ id: runId, kind: "workflow_run", createdAt: at, updatedAt: at });
+  await db.insert(s.workflowRuns)
     .values({
       id: runId,
       workflowId: workflow!.id,
@@ -91,33 +89,29 @@ function writeRun(slug: string, state: (typeof s.RUN_STATE)[number] = "failed"):
       durationMs: 60_000,
       error: state === "failed" ? "the forecast source returned 503" : null,
       traceId: "trace-abc",
-    })
-    .run();
-  db.insert(s.runLogs)
+    });
+  await db.insert(s.runLogs)
     .values([
       { runId, at, seq: 0, level: "info", text: "Run 14 started by the schedule." },
       { runId, at, seq: 1, level: "error", text: "the forecast source returned 503" },
-    ])
-    .run();
-  db.insert(s.runEffects)
-    .values({ id: ulid(at.getTime()), runId, ordinal: 0, text: "Nothing was sent.", effectKind: "held" })
-    .run();
+    ]);
+  await db.insert(s.runEffects)
+    .values({ id: ulid(at.getTime()), runId, ordinal: 0, text: "Nothing was sent.", effectKind: "held" });
 
   return runId;
 }
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "workflow-tools-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  syncWorkflowCatalog(db);
-  addPlainWorkflow(db, "weather-briefing");
+beforeEach(async () => {
+  const t = await createTestDb("workflow-tools");
+  db = t.db;
+  teardown = t.teardown;
+  await syncWorkflowCatalog(db);
+  await addPlainWorkflow(db, "weather-briefing");
   group = workflowsGroup({ db });
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
 });
 
 describe("the group", () => {
@@ -193,7 +187,7 @@ describe("reading", () => {
   });
 
   test("reading one carries its schedule, its permissions and its rule, and not its runs", async () => {
-    writeRun("weather-briefing");
+    await writeRun("weather-briefing");
     await call("workflows_set_instructions", { slug: "weather-briefing", instructions: "Skip the wind." });
     await call("workflows_set_permissions", { slug: "weather-briefing", capability: "spend", mode: "ask" });
 
@@ -218,7 +212,7 @@ describe("reading", () => {
   });
 
   test("the runs carry how each ended and what it changed, and an id the log tool takes", async () => {
-    const runId = writeRun("weather-briefing");
+    const runId = await writeRun("weather-briefing");
 
     const runs = await call("workflows_read_runs", { slug: "weather-briefing" });
     expect(runs.count).toBe(1);
@@ -237,7 +231,7 @@ describe("reading", () => {
   });
 
   test("the log reads back in order, and one level at a time when asked", async () => {
-    const runId = writeRun("weather-briefing");
+    const runId = await writeRun("weather-briefing");
 
     const whole = await call("workflows_read_run_logs", { runId });
     expect(whole.label).toBe("Run 14");
@@ -253,7 +247,7 @@ describe("reading", () => {
   });
 
   test("a long log says it was cut rather than passing the first page off as the whole thing", async () => {
-    const runId = writeRun("weather-briefing");
+    const runId = await writeRun("weather-briefing");
     const cut = await call("workflows_read_run_logs", { runId, limit: 1 });
     expect(cut.truncated).toBe(true);
     expect(cut.lines.length).toBe(1);
@@ -308,7 +302,7 @@ describe("writing", () => {
 
     const detail = await call("workflows_read", { slug: "weather-briefing" });
     expect(detail.instruction).toMatchObject({ text: "Second rule.", version: 2, authoredBy: "user" });
-    expect(db.select().from(s.workflowInstructions).all().length).toBe(2);
+    expect((await db.select().from(s.workflowInstructions)).length).toBe(2);
   });
 
   test("clearing the rule leaves none rather than an empty one", async () => {
@@ -327,13 +321,12 @@ describe("writing", () => {
     // it actually ran under. Counted for THIS workflow — the catalog seeds the
     // rules its own workflows ship with, so the table is not empty to begin
     // with (see `seedPermissions` in ../workflows/sync.ts).
-    const [weather] = db
+    const [weather] = await db
       .select({ id: s.workflows.id })
       .from(s.workflows)
-      .where(eq(s.workflows.slug, "weather-briefing"))
-      .all();
+      .where(eq(s.workflows.slug, "weather-briefing"));
     expect(
-      db.select().from(s.workflowPermissions).where(eq(s.workflowPermissions.workflowId, weather!.id)).all().length,
+      (await db.select().from(s.workflowPermissions).where(eq(s.workflowPermissions.workflowId, weather!.id))).length,
     ).toBe(1);
   });
 
@@ -360,8 +353,8 @@ describe("writing", () => {
 
 describe("a workflow a person makes", () => {
   /** A parent that queues a child, and the child, which declares a write. */
-  function skills(): void {
-    createSkill(db, {
+  async function skills(): Promise<void> {
+    await createSkill(db, {
       slug: "sort-one-link",
       title: "Sort one link",
       description: "Subagent: read one saved link and file it under a collection.",
@@ -372,7 +365,7 @@ describe("a workflow a person makes", () => {
       output: [{ name: "outcome", kind: "enum", values: ["filed", "skipped"] }],
       slashCommand: false,
     });
-    createSkill(db, {
+    await createSkill(db, {
       slug: "sort-links",
       title: "Sort links",
       description: "Workflow: file each saved link under a collection.",
@@ -386,7 +379,7 @@ describe("a workflow a person makes", () => {
     tree.skills.map((skill) => ({ slug: skill.slug, revision: skill.revision, toolGroups: skill.toolGroups, capabilities: skill.capabilities.map((item) => item.capability) }));
 
   test("is made from saved skills, cannot run until its tree is approved, and is approved only as it was shown", async () => {
-    skills();
+    await skills();
     const made = await call("workflows_create", { slug: "link-sorting", name: "Link sorting", skill: "sort-links" });
     expect(made.tree.skills.map((skill: { slug: string; role: string; toolGroups: string[] }) => [skill.slug, skill.role, skill.toolGroups])).toEqual([
       ["sort-links", "parent", []],
@@ -404,29 +397,29 @@ describe("a workflow a person makes", () => {
     expect(read.description).toBe("Workflow: file each saved link under a collection.");
 
     // A tree that is not the one that stands is not approved: the child was edited after it was read.
-    updateSkill(db, "sort-one-link", { toolGroups: ["collections", "tavily"] });
+    await updateSkill(db, "sort-one-link", { toolGroups: ["collections", "tavily"] });
     const stale = await call("workflows_approve", { slug: "link-sorting", skills: treeArg(read.tree) });
     expect(stale.error).toContain("not what was passed");
-    expect(db.select({ tree: s.workflows.approvedTree }).from(s.workflows).where(eq(s.workflows.slug, "link-sorting")).get()!.tree).toBeNull();
+    expect((await db.select({ tree: s.workflows.approvedTree }).from(s.workflows).where(eq(s.workflows.slug, "link-sorting")).limit(1))[0]!.tree).toBeNull();
 
     const approved = await call("workflows_approve", { slug: "link-sorting", skills: treeArg(stale.tree) });
     expect(approved.approved).toEqual([{ slug: "sort-links", revision: 1 }, { slug: "sort-one-link", revision: 2 }]);
     expect((await call("workflows_read", { slug: "link-sorting" })).tree.blockers).toEqual([]);
-    expect(isRunnable(db, "link-sorting")).toBe(true);
+    expect(await isRunnable(db, "link-sorting")).toBe(true);
   });
 
   test("needs a skill that exists and a slug that is free", async () => {
-    skills();
+    await skills();
     await expect(call("workflows_create", { slug: "link-sorting", name: "Link sorting", skill: "no-such-skill" })).rejects.toThrow("save the skill first");
     await call("workflows_create", { slug: "link-sorting", name: "Link sorting", skill: "sort-links" });
     await expect(call("workflows_create", { slug: "link-sorting", name: "Again", skill: "sort-links" })).rejects.toThrow("already a workflow");
   });
 
   test("survives a prune, and can be deleted where one this build ships cannot", async () => {
-    skills();
+    await skills();
     await call("workflows_create", { slug: "link-sorting", name: "Link sorting", skill: "sort-links" });
-    expect(uncataloguedWorkflows(db)).not.toContain("link-sorting");
-    expect(pruneUncataloguedWorkflows(db).removed).not.toContain("link-sorting");
+    expect(await uncataloguedWorkflows(db)).not.toContain("link-sorting");
+    expect((await pruneUncataloguedWorkflows(db)).removed).not.toContain("link-sorting");
 
     expect((await call("workflows_delete", { slug: "log-monitoring" })).error).toContain("ships with this build");
     expect(await call("workflows_delete", { slug: "link-sorting" })).toEqual({ slug: "link-sorting", deleted: true });

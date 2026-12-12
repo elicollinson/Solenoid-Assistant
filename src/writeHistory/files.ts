@@ -2,6 +2,7 @@ import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm } from "node:fs/prom
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { WriteHistory, HistoryConflict, isAlive } from "./history";
+import { rawAll, rawGet, rawRun } from "../db/raw";
 import { writeFileAtomic, openBundle, INDEX_FILENAME, LOG_FILENAME } from "../okf/bundle";
 import { validateBundle } from "../okf/validate";
 import { regenerateIndexChain } from "../okf/indexFile";
@@ -66,11 +67,11 @@ export class FileHistory {
   }
   async mutate<T>(inputRoot: string, actor: string, tool: string, stage: (root: string) => Promise<T>, inverseOf?: string): Promise<T & { operationId: string }> {
     const root = await this.root(inputRoot);
-    const id = this.history.begin(tool, actor, inverseOf);
+    const id = await this.history.begin(tool, actor, inverseOf);
     let dir: string | undefined;
     let captured = false;
     try {
-      this.history.lock(root, id);
+      await this.history.lock(root, id);
       dir = await mkdtemp(join(tmpdir(), "solenoid-write-"));
       const before = await snapshot(root);
       for (const [path, text] of before) await writeFileAtomic(safe(dir, path), text);
@@ -78,13 +79,13 @@ export class FileHistory {
       const valid = await validateBundle(openBundle(dir));
       if (!valid.conformant) throw new HistoryConflict("Staged bundle is invalid");
       const changes = delta(before, await snapshot(dir));
-      if (!changes.length) { this.history.outcome(id, "no_effect"); return { ...result, operationId: id }; }
+      if (!changes.length) { await this.history.outcome(id, "no_effect"); return { ...result, operationId: id }; }
       if (changes.some(c => Buffer.byteLength(c.before ?? "") + Buffer.byteLength(c.after ?? "") > 256 * 1024)) throw new HistoryConflict("File exceeds the 256 KiB capture budget");
       // All observed source files are a read set, including files a move may link to.
       if (delta(before, await snapshot(root)).length) throw new HistoryConflict("Bundle changed while planning");
-      this.history.capture(id, { kind: "okf-v1", root, changes } satisfies FileRecord);
+      await this.history.capture(id, { kind: "okf-v1", root, changes } satisfies FileRecord);
       captured = true;
-      this.history.outcome(id, "dispatch_started");
+      await this.history.outcome(id, "dispatch_started");
       this.fault?.("prepared", -1);
       await this.commit(id, { kind: "okf-v1", root, changes });
       if (result && typeof result === "object" && "path" in result && typeof result.path === "string") {
@@ -92,12 +93,12 @@ export class FileHistory {
       }
       return { ...result, operationId: id };
     } catch (error) {
-      this.history.outcome(id, captured ? "partial" : "no_effect");
+      await this.history.outcome(id, captured ? "partial" : "no_effect");
       throw error;
     } finally {
       if (dir) await rm(dir, { recursive: true, force: true });
       // Partial changes keep their durable lock; only recovery may clear it.
-      if (this.history.get(id)?.execution !== "partial") this.history.unlock(root, id);
+      if ((await this.history.get(id))?.execution !== "partial") await this.history.unlock(root, id);
     }
   }
   private async commit(id: string, record: FileRecord) {
@@ -108,42 +109,42 @@ export class FileHistory {
       if (current !== change.after) await replace(record.root, change.path, change.after);
       this.fault?.("applied", index);
     }
-    this.history.db.$client.query("UPDATE okf_writes SET execution='committed',refresh_pending=1 WHERE id=?").run(id);
+    await rawRun(this.history.db, "UPDATE okf_writes SET execution='committed',refresh_pending=true WHERE id=?", [id]);
     await this.refresh(id, record);
   }
   private async refresh(id: string, record: FileRecord) {
     try {
       await this.reconcile(record.root, record.changes.filter(c => isConcept(c.path)).map(c => c.path.slice(0, -3)));
-      this.history.db.$client.query("UPDATE okf_writes SET refresh_pending=0 WHERE id=?").run(id);
+      await rawRun(this.history.db, "UPDATE okf_writes SET refresh_pending=false WHERE id=?", [id]);
     } catch { /* The committed journal keeps projection refresh pending. */ }
   }
   async refreshPending() {
-    const rows = this.history.db.$client.query("SELECT id FROM okf_writes WHERE refresh_pending=1").all() as { id: string }[];
-    for (const row of rows) await this.refresh(row.id, this.history.payload<FileRecord>(row.id, true));
+    const rows = await rawAll<{ id: string }>(this.history.db, "SELECT id FROM okf_writes WHERE refresh_pending=true");
+    for (const row of rows) await this.refresh(row.id, await this.history.payload<FileRecord>(row.id, true));
   }
   async maintain() {
-    const rows = this.history.db.$client.query("SELECT id FROM okf_writes WHERE execution IN ('partial','dispatch_started','preparing')").all() as { id: string }[];
+    const rows = await rawAll<{ id: string }>(this.history.db, "SELECT id FROM okf_writes WHERE execution IN ('partial','dispatch_started','preparing')");
     for (const row of rows) { try { await this.recover(row.id); } catch { /* Live writer or newer content: preserve for explicit resolution. */ } }
     await this.refreshPending();
   }
   async recover(id: string) {
-    const state = this.history.get(id)?.execution;
+    const state = (await this.history.get(id))?.execution;
     if (state === "committed") return;
     if (state === "preparing") {
-      const held = this.history.db.$client.query("SELECT resource,pid FROM okf_write_locks WHERE owner=?").get(id) as { resource: string; pid: number } | null;
+      const held = await rawGet<{ resource: string; pid: number }>(this.history.db, "SELECT resource,pid FROM okf_write_locks WHERE owner=?", [id]);
       if (held && isAlive(held.pid)) throw new HistoryConflict("Writer is still running");
-      const row = this.history.db.$client.query("SELECT payload FROM okf_writes WHERE id=?").get(id) as { payload: string | null };
-      if (!row.payload) { this.history.outcome(id, "no_effect"); if (held) this.history.unlock(held.resource, id); return; }
+      const row = await rawGet<{ payload: string | null }>(this.history.db, "SELECT payload FROM okf_writes WHERE id=?", [id]);
+      if (!row?.payload) { await this.history.outcome(id, "no_effect"); if (held) await this.history.unlock(held.resource, id); return; }
     }
     if (!["preparing", "partial", "dispatch_started"].includes(state ?? "")) throw new HistoryConflict("This operation does not need file recovery");
-    const record = this.history.payload<FileRecord>(id, true);
+    const record = await this.history.payload<FileRecord>(id, true);
     if (record.kind !== "okf-v1") throw new HistoryConflict("Unsupported recovery adapter");
     const root = await this.root(record.root);
     // Recovery of a failed operation in this same service is safe only after its
     // mutate call has returned. No other operation can hold this id's lock.
-    const held = this.history.db.$client.query("SELECT owner,pid FROM okf_write_locks WHERE resource=?").get(root) as { owner: string; pid: number } | null;
-    if (held?.owner === id && held.pid === process.pid && this.history.get(id)?.execution === "partial") this.history.unlock(root, id);
-    this.history.lock(root, id, true);
+    const held = await rawGet<{ owner: string; pid: number }>(this.history.db, "SELECT owner,pid FROM okf_write_locks WHERE resource=?", [root]);
+    if (held?.owner === id && held.pid === process.pid && (await this.history.get(id))?.execution === "partial") await this.history.unlock(root, id);
+    await this.history.lock(root, id, true);
     try {
       const current = await snapshot(root);
       for (const change of record.changes) {
@@ -151,17 +152,17 @@ export class FileHistory {
         if (value !== change.before && value !== change.after) throw new HistoryConflict("Recovery conflicts with newer content");
       }
       await this.commit(id, record);
-      this.history.unlock(root, id);
-    } catch (e) { this.history.outcome(id, "partial"); throw e; }
+      await this.history.unlock(root, id);
+    } catch (e) { await this.history.outcome(id, "partial"); throw e; }
   }
   async undo(id: string) {
-    if (this.history.get(id)?.execution !== "committed") throw new HistoryConflict("Only a committed write can be undone");
-    if (this.history.db.$client.query("SELECT 1 FROM okf_writes WHERE inverse_of=? AND execution IN ('committed','dispatch_started','partial')").get(id)) throw new HistoryConflict("Already undone; undo the inverse to redo");
-    const record = this.history.payload<FileRecord>(id);
+    if ((await this.history.get(id))?.execution !== "committed") throw new HistoryConflict("Only a committed write can be undone");
+    if (await rawGet(this.history.db, "SELECT 1 FROM okf_writes WHERE inverse_of=? AND execution IN ('committed','dispatch_started','partial')", [id])) throw new HistoryConflict("Already undone; undo the inverse to redo");
+    const record = await this.history.payload<FileRecord>(id);
     if (record.kind !== "okf-v1") throw new HistoryConflict("Unsupported saved change");
     return this.mutate(record.root, "okf-undo", "okf_undo", async root => {
       // Under the same durable bundle lock as every other OKF writer.
-      if (this.history.db.$client.query("SELECT 1 FROM okf_writes WHERE inverse_of=? AND execution IN ('committed','dispatch_started','partial')").get(id)) throw new HistoryConflict("Already undone");
+      if (await rawGet(this.history.db, "SELECT 1 FROM okf_writes WHERE inverse_of=? AND execution IN ('committed','dispatch_started','partial')", [id])) throw new HistoryConflict("Already undone");
       const current = await snapshot(root);
       const changes = record.changes.filter(c => isConcept(c.path)).map(c => ({ path: c.path, before: c.after, after: c.before }));
       const removed = new Set(changes.filter(c => c.after === null).map(c => c.path.slice(0, -3)));

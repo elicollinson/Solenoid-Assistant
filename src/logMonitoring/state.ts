@@ -1,7 +1,16 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "../db";
+import { rawAll, rawGet, rawRun } from "../db/raw";
 
 export interface IncidentState { status: string; issueNumber: number | null; issueUrl: string | null }
+
+const toMs = (value: unknown): number | null => {
+  if (value == null) return null;
+  if (value instanceof Date) return value.getTime();
+  const d = new Date(String(value));
+  return Number.isNaN(d.getTime()) ? null : d.getTime();
+};
+
 export class MonitorState {
   /**
    * `leaseMs` is how long a lease lasts without being renewed. The code
@@ -15,73 +24,72 @@ export class MonitorState {
    * same owner asking again renews, which is how a run that was stopped and
    * carried on, or a worker that restarted, picks its own scan back up.
    */
-  acquire(now: number, owner: string = randomUUID()) {
-    return this.db.$client.transaction(() => {
-      this.db.$client.query("INSERT OR IGNORE INTO log_monitor_scans(scope) VALUES(?)").run(this.scope);
-      const before = this.db.$client.query("SELECT owner FROM log_monitor_scans WHERE scope=?").get(this.scope) as { owner: string | null };
-      const result = this.db.$client.query("UPDATE log_monitor_scans SET owner=?,lease_until=? WHERE scope=? AND (lease_until<=? OR owner=?)")
-        .run(owner, now + this.leaseMs, this.scope, now, owner);
-      if (!result.changes) throw new Error("Another log scan holds the lease");
+  async acquire(now: number, owner: string = randomUUID()) {
+    return await this.db.transaction(async (tx) => {
+      await rawRun(tx, "INSERT INTO log_monitor_scans(scope) VALUES(?) ON CONFLICT (scope) DO NOTHING", [this.scope]);
+      const before = await rawGet<{ owner: string | null }>(tx, "SELECT owner FROM log_monitor_scans WHERE scope=?", [this.scope]);
+      const leaseUntil = new Date(now + this.leaseMs);
+      const rows = await rawAll<{ scope: string }>(tx, "UPDATE log_monitor_scans SET owner=?,lease_until=? WHERE scope=? AND (lease_until<=? OR owner=?) RETURNING scope", [owner, leaseUntil, this.scope, new Date(now), owner]);
+      if (!rows.length) throw new Error("Another log scan holds the lease");
       // A failure belongs to the scan that had it. Another owner starts clean.
-      if (before.owner !== owner) this.db.$client.query("UPDATE log_monitor_scans SET pending_failure=NULL WHERE scope=?").run(this.scope);
-      const row = this.db.$client.query("SELECT completed_to FROM log_monitor_scans WHERE scope=?").get(this.scope) as { completed_to: number | null };
-      return { owner, completedTo: row.completed_to };
-    }).immediate();
+      if (before?.owner !== owner) await rawRun(tx, "UPDATE log_monitor_scans SET pending_failure=NULL WHERE scope=?", [this.scope]);
+      const row = await rawGet<{ completed_to: string | null }>(tx, "SELECT completed_to FROM log_monitor_scans WHERE scope=?", [this.scope]);
+      return { owner, completedTo: toMs(row?.completed_to) };
+    });
   }
   /** Who holds the lease now, if anyone does. */
-  holder(now: number): string | null {
-    const row = this.db.$client.query("SELECT owner FROM log_monitor_scans WHERE scope=? AND lease_until>?").get(this.scope, now) as { owner: string | null } | null;
+  async holder(now: number): Promise<string | null> {
+    const row = await rawGet<{ owner: string | null }>(this.db, "SELECT owner FROM log_monitor_scans WHERE scope=? AND lease_until>?", [this.scope, new Date(now)]);
     return row?.owner ?? null;
   }
   /** The window this owner's scan was given, if it has opened one. */
-  pending(owner: string): { fromTime: number; toTime: number } | null {
-    const row = this.db.$client.query("SELECT pending_from AS fromTime,pending_to AS toTime FROM log_monitor_scans WHERE scope=? AND owner=?").get(this.scope, owner) as { fromTime: number | null; toTime: number | null } | null;
-    return row && row.fromTime !== null && row.toTime !== null ? { fromTime: row.fromTime, toTime: row.toTime } : null;
+  async pending(owner: string): Promise<{ fromTime: number; toTime: number } | null> {
+    const row = await rawGet<{ fromTime: string | null; toTime: string | null }>(this.db, "SELECT pending_from AS \"fromTime\",pending_to AS \"toTime\" FROM log_monitor_scans WHERE scope=? AND owner=?", [this.scope, owner]);
+    const from = toMs(row?.fromTime), to = toMs(row?.toTime);
+    return from !== null && to !== null ? { fromTime: from, toTime: to } : null;
   }
   /** Mark this owner's scan as having had a failed read or write. Kept in the row so a restart does not forget it. */
-  fail(owner: string, now = this.clock()) {
-    this.db.$client.query("UPDATE log_monitor_scans SET pending_failure=? WHERE scope=? AND owner=?").run(now, this.scope, owner);
+  async fail(owner: string, now = this.clock()) {
+    await rawRun(this.db, "UPDATE log_monitor_scans SET pending_failure=? WHERE scope=? AND owner=?", [new Date(now), this.scope, owner]);
   }
-  failed(owner: string): boolean {
-    const row = this.db.$client.query("SELECT pending_failure AS at FROM log_monitor_scans WHERE scope=? AND owner=?").get(this.scope, owner) as { at: number | null } | null;
-    return row?.at != null;
+  async failed(owner: string): Promise<boolean> {
+    const row = await rawGet<{ at: string | null }>(this.db, "SELECT pending_failure AS at FROM log_monitor_scans WHERE scope=? AND owner=?", [this.scope, owner]);
+    return toMs(row?.at) != null;
   }
-  window(owner: string, from: number, to: number) {
-    this.db.$client.query("UPDATE log_monitor_scans SET pending_from=COALESCE(pending_from,?),pending_to=COALESCE(pending_to,?) WHERE scope=? AND owner=?").run(from, to, this.scope, owner);
-    return this.db.$client.query("SELECT pending_from AS fromTime,pending_to AS toTime FROM log_monitor_scans WHERE scope=? AND owner=?").get(this.scope, owner) as { fromTime: number; toTime: number };
+  async window(owner: string, from: number, to: number): Promise<{ fromTime: number; toTime: number }> {
+    await rawRun(this.db, "UPDATE log_monitor_scans SET pending_from=COALESCE(pending_from,?),pending_to=COALESCE(pending_to,?) WHERE scope=? AND owner=?", [new Date(from), new Date(to), this.scope, owner]);
+    const row = await rawGet<{ fromTime: string; toTime: string }>(this.db, "SELECT pending_from AS \"fromTime\",pending_to AS \"toTime\" FROM log_monitor_scans WHERE scope=? AND owner=?", [this.scope, owner]);
+    return { fromTime: toMs(row?.fromTime) ?? from, toTime: toMs(row?.toTime) ?? to };
   }
-  unresolved(): number {
-    return (this.db.$client.query("SELECT COUNT(*) AS n FROM log_monitor_incidents WHERE scope=? AND status='posting'").get(this.scope) as { n: number }).n;
+  async unresolved(): Promise<number> {
+    const row = await rawGet<{ n: string }>(this.db, "SELECT COUNT(*) AS n FROM log_monitor_incidents WHERE scope=? AND status='posting'", [this.scope]);
+    return Number(row?.n ?? 0);
   }
-  renew(owner: string, now = this.clock()) {
-    const result = this.db.$client.query("UPDATE log_monitor_scans SET lease_until=? WHERE scope=? AND owner=? AND lease_until>?")
-      .run(now + this.leaseMs, this.scope, owner, now);
-    if (!result.changes) throw new Error("Log scan lease lost");
+  async renew(owner: string, now = this.clock()) {
+    const rows = await rawAll<{ scope: string }>(this.db, "UPDATE log_monitor_scans SET lease_until=? WHERE scope=? AND owner=? AND lease_until>? RETURNING scope", [new Date(now + this.leaseMs), this.scope, owner, new Date(now)]);
+    if (!rows.length) throw new Error("Log scan lease lost");
   }
-  complete(owner: string, to: number, now = this.clock()) {
-    const result = this.db.$client.query("UPDATE log_monitor_scans SET completed_to=MAX(COALESCE(completed_to,0),?),owner=NULL,lease_until=0,pending_from=NULL,pending_to=NULL,pending_failure=NULL WHERE scope=? AND owner=? AND lease_until>?")
-      .run(to, this.scope, owner, now);
-    if (!result.changes) throw new Error("Log scan lease lost before checkpoint");
+  async complete(owner: string, to: number, now = this.clock()) {
+    const rows = await rawAll<{ scope: string }>(this.db, "UPDATE log_monitor_scans SET completed_to=GREATEST(COALESCE(completed_to, '1970-01-01'::timestamptz),?),owner=NULL,lease_until='1970-01-01'::timestamptz,pending_from=NULL,pending_to=NULL,pending_failure=NULL WHERE scope=? AND owner=? AND lease_until>? RETURNING scope", [new Date(to), this.scope, owner, new Date(now)]);
+    if (!rows.length) throw new Error("Log scan lease lost before checkpoint");
   }
-  release(owner: string) {
-    this.db.$client.query("UPDATE log_monitor_scans SET owner=NULL,lease_until=0 WHERE scope=? AND owner=?").run(this.scope, owner);
+  async release(owner: string) {
+    await rawRun(this.db, "UPDATE log_monitor_scans SET owner=NULL,lease_until='1970-01-01'::timestamptz WHERE scope=? AND owner=?", [this.scope, owner]);
   }
-  incident(id: string): IncidentState | null {
-    return this.db.$client.query("SELECT status,issue_number AS issueNumber,issue_url AS issueUrl FROM log_monitor_incidents WHERE scope=? AND fingerprint=?")
-      .get(this.scope, id) as IncidentState | null;
+  async incident(id: string): Promise<IncidentState | null> {
+    return await rawGet<IncidentState>(this.db, "SELECT status,issue_number AS \"issueNumber\",issue_url AS \"issueUrl\" FROM log_monitor_incidents WHERE scope=? AND fingerprint=?", [this.scope, id]);
   }
-  reserve(ids: string[]) {
+  async reserve(ids: string[]) {
     // Committed before the HTTP request. A crash leaves 'posting', never an
     // automatic retry of a request that may already have created an issue.
-    this.db.$client.transaction(() => {
-      for (const id of ids) this.db.$client.query("INSERT INTO log_monitor_incidents(scope,fingerprint,status) VALUES(?,?,'posting')").run(this.scope, id);
-    }).immediate();
+    await this.db.transaction(async (tx) => {
+      for (const id of ids) await rawRun(tx, "INSERT INTO log_monitor_incidents(scope,fingerprint,status) VALUES(?,?,'posting') ON CONFLICT (scope,fingerprint) DO NOTHING", [this.scope, id]);
+    });
   }
-  link(ids: string[], issue: { number: number; url: string }) {
-    this.db.$client.transaction(() => {
-      for (const id of ids) this.db.$client.query("INSERT INTO log_monitor_incidents(scope,fingerprint,status,issue_number,issue_url) VALUES(?,?,'linked',?,?) ON CONFLICT(scope,fingerprint) DO UPDATE SET status='linked',issue_number=excluded.issue_number,issue_url=excluded.issue_url")
-        .run(this.scope, id, issue.number, issue.url);
-    }).immediate();
+  async link(ids: string[], issue: { number: number; url: string }) {
+    await this.db.transaction(async (tx) => {
+      for (const id of ids) await rawRun(tx, "INSERT INTO log_monitor_incidents(scope,fingerprint,status,issue_number,issue_url) VALUES(?,?,'linked',?,?) ON CONFLICT(scope,fingerprint) DO UPDATE SET status='linked',issue_number=excluded.issue_number,issue_url=excluded.issue_url", [this.scope, id, issue.number, issue.url]);
+    });
   }
 }
 
@@ -92,17 +100,13 @@ export class MonitorState {
  * the same window and stops on the same text. This marks the window as done
  * without it having been reviewed. Refused while a scan holds the lease.
  */
-export function skipPendingWindows(db: Db, now = Date.now()): Array<{ from: number; to: number }> {
-  return db.$client.transaction(() => {
-    const rows = db.$client
-      .query("SELECT scope, pending_from AS fromTime, pending_to AS toTime, lease_until AS lease FROM log_monitor_scans WHERE pending_to IS NOT NULL")
-      .all() as Array<{ scope: string; fromTime: number; toTime: number; lease: number }>;
-    if (rows.some((row) => row.lease > now)) throw new Error("A log scan is running. Try again when it has stopped.");
+export async function skipPendingWindows(db: Db, now = Date.now()): Promise<Array<{ from: number; to: number }>> {
+  return await db.transaction(async (tx) => {
+    const rows = await rawAll<{ scope: string; fromTime: string; toTime: string; lease: string }>(tx, "SELECT scope, pending_from AS \"fromTime\", pending_to AS \"toTime\", lease_until AS lease FROM log_monitor_scans WHERE pending_to IS NOT NULL");
+    if (rows.some((row) => (toMs(row.lease) ?? 0) > now)) throw new Error("A log scan is running. Try again when it has stopped.");
     for (const row of rows) {
-      db.$client
-        .query("UPDATE log_monitor_scans SET completed_to=MAX(COALESCE(completed_to,0),?),owner=NULL,lease_until=0,pending_from=NULL,pending_to=NULL,pending_failure=NULL WHERE scope=?")
-        .run(row.toTime, row.scope);
+      await rawRun(tx, "UPDATE log_monitor_scans SET completed_to=GREATEST(COALESCE(completed_to, '1970-01-01'::timestamptz),?),owner=NULL,lease_until='1970-01-01'::timestamptz,pending_from=NULL,pending_to=NULL,pending_failure=NULL WHERE scope=?", [new Date(toMs(row.toTime) ?? now), row.scope]);
     }
-    return rows.map((row) => ({ from: row.fromTime, to: row.toTime }));
-  }).immediate();
+    return rows.map((row) => ({ from: toMs(row.fromTime) ?? now, to: toMs(row.toTime) ?? now }));
+  });
 }

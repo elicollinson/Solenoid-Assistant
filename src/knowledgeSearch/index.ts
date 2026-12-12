@@ -3,8 +3,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { canonicalBundleRoot, INDEX_FILENAME, LOG_FILENAME } from "../okf/bundle";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { SQLQueryBindings } from "bun:sqlite";
 import type { Db } from "../db";
+import { rawAll, rawGet, rawRun, type Executable } from "../db/raw";
 import { okfObjectId } from "../db/ids";
 import { parseDocument } from "../okf/concept";
 import { isoDate, isStale, meetsTrust, statusOf, trustTier } from "../okf/trust";
@@ -12,7 +12,7 @@ import type { SearchInput } from "../okf/store";
 import { extractFields } from "../db/okf/fields";
 import { provenanceOf, sourceEntries, uriFor } from "../db/okf/reindex";
 import { shelfFor } from "../db/okf/classify";
-import { configId, decode, embeddingProvider, EmbeddingError, encode, formatInput, isLocal, maxInputBytes, missingSetup, normalize,
+import { configId, embeddingProvider, EmbeddingError, encode, formatInput, isLocal, maxInputBytes, missingSetup, normalize,
   type EmbeddingConfig, type EmbeddingProvider } from "./embedding";
 
 type Document = { scope: string; concept_id: string; source_hash: string; approved_config: string | null;
@@ -20,7 +20,6 @@ type Document = { scope: string; concept_id: string; source_hash: string; approv
 type Chunk = { scope: string; concept_id: string; config_id: string; input_hash: string; input: string;
   excerpt: string; vector: Uint8Array | null; state: string; attempts: number; owner: string | null };
 type Scan = { documents: Document[]; problems: string[] };
-type ReadyVectors = Map<string, { values: number[]; excerpt: string }[]>;
 const tagsOf = (fm: Record<string, unknown>) => Array.isArray(fm.tags) ? fm.tags.map(String) : [];
 export type SearchOptions = SearchInput & { group?: string; includeBody?: boolean };
 export type IndexStatus = { enabled: boolean; configId: string; eligible: number; ready: number; pending: number;
@@ -116,10 +115,7 @@ export class KnowledgeIndex {
     this.configId = configId(config);
     this.provider = provider ?? embeddingProvider(config);
   }
-  private get sql() { return this.dbFactory().$client; }
-  private all<T>(query: string, ...args: SQLQueryBindings[]) { return this.sql.query<T, SQLQueryBindings[]>(query).all(...args); }
-  private run(query: string, ...args: SQLQueryBindings[]) { return this.sql.query(query).run(...args); }
-  private documents() { return this.all<Document>("SELECT * FROM okf_search_documents WHERE scope=?", this.root); }
+  private documents(db: Executable = this.dbFactory()) { return rawAll<Document>(db, "SELECT * FROM okf_search_documents WHERE scope=?", [this.root]); }
   private key(id: string) { return `okf-search:${hash(this.root)}:${id}`; }
   private today() { return isoDate(new Date(this.now())); }
 
@@ -129,21 +125,24 @@ export class KnowledgeIndex {
 
   /** Establish the pre-write inventory so recovery can distinguish a new file
    * from an existing corpus even if the process dies before the post-write hook. */
-  prepareWrite() {
-    if (existsSync(this.root)) this.reconcile();
-    else this.run("INSERT OR IGNORE INTO okf_search_scopes VALUES (?,?)", this.root, this.now());
+  async prepareWrite() {
+    if (existsSync(this.root)) await this.reconcile();
+    else await rawRun(this.dbFactory(), "INSERT INTO okf_search_scopes(scope,initialized_at) VALUES (?,?) ON CONFLICT DO NOTHING", [this.root, new Date(this.now())]);
   }
 
-  /** Synchronous transaction/scan keeps concurrent server and worker passes ordered.
+  /** A serialized transaction/scan keeps concurrent server and worker passes ordered.
    * Initial discovery does not opt old memories into a paid backfill. */
-  reconcile(options: { enroll?: "all" | string[]; retryFailed?: boolean } = {}): IndexStatus {
-    if (this.writeInProgress()) return this.status();
+  async reconcile(options: { enroll?: "all" | string[]; retryFailed?: boolean } = {}): Promise<IndexStatus> {
+    if (await this.writeInProgress()) return this.status();
     let problems = 0;
-    this.sql.transaction(() => {
+    const db = this.dbFactory();
+    await db.transaction(async (tx) => {
+      // One pass per bundle at a time, as BEGIN IMMEDIATE gave on SQLite; released at commit or rollback.
+      await rawRun(tx, "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", [`okf-search:${this.root}`]);
       const scanned = scan(this.root, this.parsed); // throwing rolls back, including absence handling
       problems = scanned.problems.length;
-      const initialized = this.all("SELECT 1 FROM okf_search_scopes WHERE scope=?", this.root).length > 0;
-      const previous = new Map(this.documents().map(d => [d.concept_id, d]));
+      const initialized = (await rawAll(tx, "SELECT 1 FROM okf_search_scopes WHERE scope=?", [this.root])).length > 0;
+      const previous = new Map((await this.documents(tx)).map(d => [d.concept_id, d]));
       const seen = new Set(scanned.documents.map(d => d.concept_id));
       for (const doc of scanned.documents) {
         const old = previous.get(doc.concept_id);
@@ -154,49 +153,50 @@ export class KnowledgeIndex {
         const fm = JSON.parse(doc.frontmatter) as Record<string, unknown>;
         if (statusOf(fm) === "deprecated") doc.approved_config = null;
         if (!old || old.source_hash !== doc.source_hash || old.approved_config !== doc.approved_config) {
-          this.run(`INSERT INTO okf_search_documents VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(scope,concept_id)
+          await rawRun(tx, `INSERT INTO okf_search_documents(scope,concept_id,source_hash,approved_config,title,header,body,frontmatter)
+            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(scope,concept_id)
             DO UPDATE SET source_hash=excluded.source_hash,approved_config=excluded.approved_config,
             title=excluded.title,header=excluded.header,body=excluded.body,frontmatter=excluded.frontmatter`,
-            this.root, doc.concept_id, doc.source_hash, doc.approved_config, doc.title, doc.header, doc.body, doc.frontmatter);
-          this.run("DELETE FROM search WHERE subject_id=? AND kind='okf_search'", this.key(doc.concept_id));
-          this.run("INSERT INTO search(title,body,subject_id,kind) VALUES (?,?,?,'okf_search')",
-            doc.title, `${doc.header}\n${doc.body}`, this.key(doc.concept_id));
+            [this.root, doc.concept_id, doc.source_hash, doc.approved_config, doc.title, doc.header, doc.body, doc.frontmatter]);
+          await rawRun(tx, "DELETE FROM search WHERE subject_id=? AND kind='okf_search'", [this.key(doc.concept_id)]);
+          await rawRun(tx, "INSERT INTO search(title,body,subject_id,kind) VALUES (?,?,?,'okf_search')",
+            [doc.title, `${doc.header}\n${doc.body}`, this.key(doc.concept_id)]);
         }
         if (doc.approved_config !== this.configId) {
           // Deprecated sources and model changes cannot leave spendable jobs.
-          this.run("DELETE FROM okf_search_chunks WHERE scope=? AND concept_id=? AND config_id=?",
-            this.root, doc.concept_id, this.configId);
+          await rawRun(tx, "DELETE FROM okf_search_chunks WHERE scope=? AND concept_id=? AND config_id=?",
+            [this.root, doc.concept_id, this.configId]);
           continue;
         }
         const desired = chunksFor(doc, this.config);
         const live = new Set(desired.map(c => c.inputHash));
-        for (const held of this.all<Chunk>("SELECT * FROM okf_search_chunks WHERE scope=? AND concept_id=? AND config_id=?", this.root, doc.concept_id, this.configId)) {
-          if (!live.has(held.input_hash)) this.run("DELETE FROM okf_search_chunks WHERE scope=? AND concept_id=? AND config_id=? AND input_hash=?",
-            this.root, doc.concept_id, this.configId, held.input_hash);
+        for (const held of await rawAll<Chunk>(tx, "SELECT * FROM okf_search_chunks WHERE scope=? AND concept_id=? AND config_id=?", [this.root, doc.concept_id, this.configId])) {
+          if (!live.has(held.input_hash)) await rawRun(tx, "DELETE FROM okf_search_chunks WHERE scope=? AND concept_id=? AND config_id=? AND input_hash=?",
+            [this.root, doc.concept_id, this.configId, held.input_hash]);
         }
-        for (const chunk of desired) this.run(`INSERT OR IGNORE INTO okf_search_chunks
-          (scope,concept_id,config_id,input_hash,input,excerpt) VALUES (?,?,?,?,?,?)`,
-          this.root, doc.concept_id, this.configId, chunk.inputHash, chunk.input, chunk.excerpt);
+        for (const chunk of desired) await rawRun(tx, `INSERT INTO okf_search_chunks
+          (scope,concept_id,config_id,input_hash,input,excerpt) VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
+          [this.root, doc.concept_id, this.configId, chunk.inputHash, chunk.input, chunk.excerpt]);
       }
       for (const old of previous.values()) if (!seen.has(old.concept_id)) {
-        this.run("DELETE FROM search WHERE subject_id=? AND kind='okf_search'", this.key(old.concept_id));
-        this.run("DELETE FROM okf_search_chunks WHERE scope=? AND concept_id=?", this.root, old.concept_id);
-        this.run("DELETE FROM okf_search_documents WHERE scope=? AND concept_id=?", this.root, old.concept_id);
+        await rawRun(tx, "DELETE FROM search WHERE subject_id=? AND kind='okf_search'", [this.key(old.concept_id)]);
+        await rawRun(tx, "DELETE FROM okf_search_chunks WHERE scope=? AND concept_id=?", [this.root, old.concept_id]);
+        await rawRun(tx, "DELETE FROM okf_search_documents WHERE scope=? AND concept_id=?", [this.root, old.concept_id]);
       }
       // Jobs queued under another model are never worked: only this configuration's are claimed.
       // Finished vectors of another model are kept, so switching back does not embed them again.
-      this.run("DELETE FROM okf_search_chunks WHERE scope=? AND config_id<>? AND state<>'ready'", this.root, this.configId);
-      if (options.retryFailed) this.run(`UPDATE okf_search_chunks SET state='pending',attempts=0,next_attempt=0,error=NULL
-        WHERE scope=? AND config_id=? AND state='failed'`, this.root, this.configId);
-      this.run("INSERT OR IGNORE INTO okf_search_scopes VALUES (?,?)", this.root, this.now());
-    }).immediate();
+      await rawRun(tx, "DELETE FROM okf_search_chunks WHERE scope=? AND config_id<>? AND state<>'ready'", [this.root, this.configId]);
+      if (options.retryFailed) await rawRun(tx, `UPDATE okf_search_chunks SET state='pending',attempts=0,next_attempt=to_timestamp(0),error=NULL
+        WHERE scope=? AND config_id=? AND state='failed'`, [this.root, this.configId]);
+      await rawRun(tx, "INSERT INTO okf_search_scopes(scope,initialized_at) VALUES (?,?) ON CONFLICT DO NOTHING", [this.root, new Date(this.now())]);
+    });
     return this.status(problems);
   }
 
-  status(problems = 0): IndexStatus {
-    const docs = this.documents().filter(d => statusOf(JSON.parse(d.frontmatter)) !== "deprecated");
+  async status(problems = 0): Promise<IndexStatus> {
+    const docs = (await this.documents()).filter(d => statusOf(JSON.parse(d.frontmatter)) !== "deprecated");
     const states = new Map<string, string[]>();
-    for (const c of this.all<Pick<Chunk, "concept_id" | "state">>("SELECT concept_id,state FROM okf_search_chunks WHERE scope=? AND config_id=?", this.root, this.configId)) {
+    for (const c of await rawAll<Pick<Chunk, "concept_id" | "state">>(this.dbFactory(), "SELECT concept_id,state FROM okf_search_chunks WHERE scope=? AND config_id=?", [this.root, this.configId])) {
       states.set(c.concept_id, [...states.get(c.concept_id) ?? [], c.state]);
     }
     let ready = 0, pending = 0, failed = 0, unindexed = 0;
@@ -207,14 +207,14 @@ export class KnowledgeIndex {
       else if (held.every(s => s === "ready")) ready++;
       else pending++;
     }
-    const used = this.all<{ reserved_tokens: number }>("SELECT reserved_tokens FROM okf_embedding_usage WHERE day=?", this.today())[0]?.reserved_tokens ?? 0;
+    const used = (await rawGet<{ reserved_tokens: number }>(this.dbFactory(), "SELECT reserved_tokens FROM okf_embedding_usage WHERE day=?", [this.today()]))?.reserved_tokens ?? 0;
     return { enabled: this.config.enabled, configId: this.configId, eligible: docs.length, ready, pending, failed,
       unindexed, problems, reservedTokens: used, dailyTokens: this.config.dailyTokens };
   }
-  plan() {
-    const indexing = this.reconcile();
+  async plan() {
+    const indexing = await this.reconcile();
     let chunks = 0, inputBytes = 0;
-    for (const doc of this.documents().filter(d => this.eligible(d, {}))) {
+    for (const doc of (await this.documents()).filter(d => this.eligible(d, {}))) {
       for (const chunk of chunksFor(doc, this.config)) {
         chunks++;
         inputBytes += Buffer.byteLength(formatInput(this.config, chunk.input, "document"));
@@ -224,7 +224,7 @@ export class KnowledgeIndex {
       estimatedOnlineCostUpperUsd: inputBytes / 1_000_000 * (this.config.model === "gemini-embedding-2" ? 0.20 : 0.15),
       note: "Full rebuild ceiling using bytes as tokens; unchanged vectors are reused. Confirm current Cloud SKU." };
   }
-  private reserve(input: string, kind: "document" | "query") {
+  private async reserve(input: string, kind: "document" | "query") {
     // Reserve UTF-8 bytes as a conservative token ceiling. Never refund a failed
     // or timed-out call: it may already have been billed remotely.
     const tokens = Buffer.byteLength(formatInput(this.config, input, kind));
@@ -234,57 +234,60 @@ export class KnowledgeIndex {
     // The daily ceiling is a spending limit. A local model spends nothing.
     if (isLocal(this.config)) return;
     const day = this.today();
-    const allowed = this.sql.transaction(() => {
-      this.run("INSERT OR IGNORE INTO okf_embedding_usage VALUES (?,0)", day);
-      return this.run(`UPDATE okf_embedding_usage SET reserved_tokens=reserved_tokens+?
-        WHERE day=? AND reserved_tokens+?<=?`, tokens, day, tokens, this.config.dailyTokens).changes > 0;
-    }).immediate();
+    const allowed = await this.dbFactory().transaction(async (tx) => {
+      await rawRun(tx, "INSERT INTO okf_embedding_usage(day,reserved_tokens) VALUES (?,0) ON CONFLICT DO NOTHING", [day]);
+      const rows = await rawAll<{ reserved_tokens: number }>(tx, `UPDATE okf_embedding_usage SET reserved_tokens=reserved_tokens+?
+        WHERE day=? AND reserved_tokens+?<=? RETURNING reserved_tokens`, [tokens, day, tokens, this.config.dailyTokens]);
+      return rows.length > 0;
+    });
     if (!allowed) throw new EmbeddingError("daily_budget_exhausted");
   }
 
   /** One leased job per tick. No paid batch or corpus-wide fanout. */
   async processOne(): Promise<string> {
-    if (this.writeInProgress()) return "write_in_progress";
+    if (await this.writeInProgress()) return "write_in_progress";
     // Even disabled installations establish a baseline. Initial existing
     // memories need explicit enrollment; subsequent writes can be recovered.
-    this.reconcile();
+    await this.reconcile();
     if (!this.config.enabled) return "disabled";
     const missing = missingSetup(this.config);
     if (missing) return missing;
     const owner = randomUUID();
-    const job = this.sql.transaction(() => {
-      const candidate = this.all<Chunk>(`SELECT c.* FROM okf_search_chunks c JOIN okf_search_documents d
+    const now = this.now();
+    const db = this.dbFactory();
+    const job = await db.transaction(async (tx) => {
+      const candidate = (await rawAll<Chunk>(tx, `SELECT c.* FROM okf_search_chunks c JOIN okf_search_documents d
         ON d.scope=c.scope AND d.concept_id=c.concept_id AND d.approved_config=c.config_id
         WHERE c.scope=? AND c.config_id=? AND ((c.state IN ('pending','retry') AND c.next_attempt<=?)
-        OR (c.state='running' AND c.lease_until<=?)) ORDER BY c.next_attempt,c.concept_id,c.input_hash LIMIT 1`,
-        this.root, this.configId, this.now(), this.now())[0];
+        OR (c.state='running' AND c.lease_until<=?)) ORDER BY c.next_attempt,c.concept_id,c.input_hash LIMIT 1 FOR UPDATE OF c SKIP LOCKED`,
+        [this.root, this.configId, new Date(now), new Date(now)]))[0];
       if (!candidate) return undefined;
-      this.run(`UPDATE okf_search_chunks SET state='running',owner=?,lease_until=?,attempts=attempts+1
+      await rawRun(tx, `UPDATE okf_search_chunks SET state='running',owner=?,lease_until=?,attempts=attempts+1
         WHERE scope=? AND concept_id=? AND config_id=? AND input_hash=?`,
-        owner, this.now() + 60_000, this.root, candidate.concept_id, this.configId, candidate.input_hash);
+        [owner, new Date(now + 60_000), this.root, candidate.concept_id, this.configId, candidate.input_hash]);
       return candidate;
-    }).immediate();
+    });
     if (!job) return "idle";
     try {
-      this.reserve(job.input, "document");
+      await this.reserve(job.input, "document");
       const vector = normalize(await this.provider.embed(job.input, "document"), this.config.dimensions);
-      if (this.writeInProgress()) throw new EmbeddingError("write_in_progress", true);
+      if (await this.writeInProgress()) throw new EmbeddingError("write_in_progress", true);
       // The file may have changed while awaiting Google. Reconcile before publishing.
-      const doc = this.all<Pick<Document, "concept_id" | "source_hash">>("SELECT concept_id,source_hash FROM okf_search_documents WHERE scope=? AND concept_id=?", this.root, job.concept_id)[0];
-      if (!doc || !this.current(doc)) this.reconcile();
-      const wrote = this.run(`UPDATE okf_search_chunks SET vector=?,state='ready',owner=NULL,lease_until=0,error=NULL
-        WHERE scope=? AND concept_id=? AND config_id=? AND input_hash=? AND owner=?`,
-        encode(vector), this.root, job.concept_id, this.configId, job.input_hash, owner).changes;
+      const doc = (await rawAll<Pick<Document, "concept_id" | "source_hash">>(db, "SELECT concept_id,source_hash FROM okf_search_documents WHERE scope=? AND concept_id=?", [this.root, job.concept_id]))[0];
+      if (!doc || !this.current(doc)) await this.reconcile();
+      const wrote = (await rawAll<{ 1: unknown }>(db, `UPDATE okf_search_chunks SET vector=?::vector,dim=?,state='ready',owner=NULL,lease_until=to_timestamp(0),error=NULL
+        WHERE scope=? AND concept_id=? AND config_id=? AND input_hash=? AND owner=? RETURNING 1`,
+        [encode(vector), vector.length, this.root, job.concept_id, this.configId, job.input_hash, owner])).length;
       return wrote ? "ready" : "superseded";
     } catch (error) {
       const safe = error instanceof EmbeddingError ? error : new EmbeddingError("index_unavailable", true);
       const budget = safe.code === "daily_budget_exhausted";
       const retry = budget || (safe.retryable && job.attempts < 4);
-      const next = budget ? Date.parse(this.today()) + 86_400_000
-        : this.now() + Math.min(300_000, 1000 * 2 ** job.attempts) + Math.floor(Math.random() * 1000);
-      this.run(`UPDATE okf_search_chunks SET state=?,error=?,next_attempt=?,owner=NULL,lease_until=0,
+      const next = budget ? new Date(Date.parse(this.today()) + 86_400_000)
+        : new Date(this.now() + Math.min(300_000, 1000 * 2 ** job.attempts) + Math.floor(Math.random() * 1000));
+      await rawRun(db, `UPDATE okf_search_chunks SET state=?,error=?,next_attempt=?,owner=NULL,lease_until=to_timestamp(0),
         attempts=attempts-? WHERE scope=? AND concept_id=? AND config_id=? AND input_hash=? AND owner=?`,
-        retry ? "retry" : "failed", safe.code, next, budget ? 1 : 0, this.root, job.concept_id, this.configId, job.input_hash, owner);
+        [retry ? "retry" : "failed", safe.code, next, budget ? 1 : 0, this.root, job.concept_id, this.configId, job.input_hash, owner]);
       return safe.code;
     }
   }
@@ -293,8 +296,8 @@ export class KnowledgeIndex {
     try { return hash(readFileSync(join(this.root, `${doc.concept_id}.md`), "utf8")) === doc.source_hash; }
     catch { return false; }
   }
-  containsObject(objectId: string) {
-    return this.documents().some(doc => okfObjectId(uriFor(doc.concept_id)) === objectId && this.current(doc));
+  async containsObject(objectId: string) {
+    return (await this.documents()).some(doc => okfObjectId(uriFor(doc.concept_id)) === objectId && this.current(doc));
   }
   private eligible(doc: Document, opts: SearchOptions) {
     const fm = JSON.parse(doc.frontmatter) as Record<string, unknown>;
@@ -307,19 +310,19 @@ export class KnowledgeIndex {
       (!opts.group || (shelfFor(tags).group ?? "Everything else") === opts.group);
   }
   async search(opts: SearchOptions = {}) {
-    let indexing = this.reconcile();
+    let indexing = await this.reconcile();
     const query = opts.query?.trim() ?? "";
     let vector: number[] | undefined;
     let reason = !this.config.enabled ? "disabled" : opts.includeBody === false ? "header_only" : "no_ready_vectors";
     if (query && this.config.enabled && opts.includeBody !== false && indexing.ready) {
       try {
-        this.reserve(query, "query");
+        await this.reserve(query, "query");
         vector = normalize(await this.provider.embed(query, "query"), this.config.dimensions);
         reason = "";
       } catch (e) { reason = e instanceof EmbeddingError ? e.code : "provider_unavailable"; }
-      indexing = this.reconcile();
+      indexing = await this.reconcile();
     }
-    const docs = this.documents().filter(d => this.eligible(d, opts));
+    const docs = (await this.documents()).filter(d => this.eligible(d, opts));
     const needle = query.toLowerCase();
     const lexical = docs.filter(d => !query || `${uriFor(d.concept_id)}\n${d.header}${opts.includeBody === false ? "" : `\n${d.body}`}`.toLowerCase().includes(needle));
     lexical.sort((a, b) => Number(b.title.toLowerCase() === needle) - Number(a.title.toLowerCase() === needle) || a.concept_id.localeCompare(b.concept_id));
@@ -331,16 +334,17 @@ export class KnowledgeIndex {
     lexical.forEach((d, i) => add(d.concept_id, i + 1, "substring"));
     const terms = query.match(/[\p{L}\p{N}_]+/gu)?.slice(0, 32) ?? [];
     if (terms.length && opts.includeBody !== false) {
-      const match = terms.map(t => `"${t.replaceAll('"', '""')}"`).join(" AND ");
-      const fts = this.all<{ subject_id: string }>(`SELECT subject_id FROM search WHERE search MATCH ? AND kind='okf_search'
-        ORDER BY bm25(search,5.0,1.0)`, match);
+      // plainto_tsquery ANDs the terms (same semantics as the FTS5 match).
+      const fts = await rawAll<{ subject_id: string }>(this.dbFactory(), `SELECT subject_id FROM search
+        WHERE search_vector @@ plainto_tsquery('english', ?) AND kind='okf_search'
+        ORDER BY ts_rank(search_vector, plainto_tsquery('english', ?)) DESC`, [query, query]);
       const lookup = new Map(docs.map(d => [this.key(d.concept_id), d.concept_id]));
       let rank = 0;
       for (const hit of fts) { const id = lookup.get(hit.subject_id); if (id) add(id, ++rank, "fts"); }
     }
     if (vector) {
-      const scored = this.vectorScores(this.readyVectors(docs), vector);
-      scored.slice(0, 50).forEach((hit, i) => add(hit.id, i + 1, "semantic", { cosine: hit.score, excerpt: hit.excerpt }));
+      const scored = await this.vectorScores(vector);
+      scored.slice(0, 50).forEach((hit, i) => add(hit.id, i + 1, "semantic", { cosine: 1 - hit.score, excerpt: hit.excerpt }));
     }
     const exact = (d: Document) => query && (d.title.toLowerCase() === needle || d.concept_id.toLowerCase() === needle || uriFor(d.concept_id).toLowerCase() === needle) ? 1 : 0;
     const results = docs.filter(d => ranks.has(d.concept_id) && this.current(d)).sort((a, b) =>
@@ -370,52 +374,42 @@ export class KnowledgeIndex {
     return { query, mode: vector ? "hybrid" : "lexical", reason: reason || undefined, indexing,
       matched: results.length, results: results.slice(0, opts.limit ?? 20) };
   }
-  /** Decoded vectors for documents whose every chunk is ready; a corrupt vector
-   * excludes its document from semantic ranking. */
-  private readyVectors(docs: Document[]): ReadyVectors {
-    const held = new Map<string, Chunk[]>();
-    for (const c of this.all<Chunk>("SELECT * FROM okf_search_chunks WHERE scope=? AND config_id=?", this.root, this.configId)) {
-      held.set(c.concept_id, [...held.get(c.concept_id) ?? [], c]);
-    }
-    const ready: ReadyVectors = new Map();
-    for (const doc of docs) {
-      const chunks = held.get(doc.concept_id);
-      if (doc.approved_config !== this.configId || !chunks?.length || chunks.some(c => c.state !== "ready" || !c.vector)) continue;
-      try { ready.set(doc.concept_id, chunks.map(c => ({ values: decode(c.vector!, this.config.dimensions), excerpt: c.excerpt }))); }
-      catch { /* excluded */ }
-    }
-    return ready;
-  }
-  private vectorScores(ready: ReadyVectors, vector: number[]) {
-    const scores: { id: string; score: number; excerpt: string }[] = [];
-    for (const [id, chunks] of ready) {
-      let best = { id, score: -Infinity, excerpt: "" };
-      for (const c of chunks) {
-        const score = c.values.reduce((sum, value, i) => sum + value * vector[i]!, 0);
-        if (score > best.score) best = { id, score, excerpt: c.excerpt };
-      }
-      if (Number.isFinite(best.score)) scores.push(best);
-    }
-    return scores.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  /** Best-distance ready chunk per document, with the excerpt of that chunk. */
+  private async vectorScores(vector: number[]): Promise<{ id: string; score: number; excerpt: string }[]> {
+    const rows = await rawAll<{ concept_id: string; distance: number; excerpt: string }>(this.dbFactory(),
+      `SELECT DISTINCT ON (concept_id) concept_id, vector <=> ?::vector AS distance, excerpt
+       FROM okf_search_chunks
+       WHERE scope=? AND config_id=? AND state='ready' AND vector IS NOT NULL
+       ORDER BY concept_id, vector <=> ?::vector`, [encode(vector), this.root, this.configId, encode(vector)]);
+    return rows.map(r => ({ id: r.concept_id, score: r.distance, excerpt: r.excerpt }))
+      .sort((a, b) => a.score - b.score || a.id.localeCompare(b.id));
   }
   /** Local candidate discovery only. No remote embedding or consolidation. */
-  neighbors(conceptId: string, expectedSourceSha256: string, limit = 20) {
-    const indexing = this.reconcile();
-    const docs = this.documents().filter(d => this.eligible(d, {}));
+  async neighbors(conceptId: string, expectedSourceSha256: string, limit = 20) {
+    const indexing = await this.reconcile();
+    const docs = (await this.documents()).filter(d => this.eligible(d, {}));
     const source = docs.find(d => d.concept_id === conceptId);
-    const ready = this.readyVectors(docs);
-    const held = ready.get(conceptId);
-    if (this.writeInProgress() || !source || source.source_hash !== expectedSourceSha256 || !held) {
+    const heldChunks = await rawAll<{ excerpt: string }>(this.dbFactory(),
+      "SELECT excerpt FROM okf_search_chunks WHERE scope=? AND config_id=? AND concept_id=? AND state='ready' AND vector IS NOT NULL",
+      [this.root, this.configId, conceptId]);
+    if (await this.writeInProgress() || !source || source.source_hash !== expectedSourceSha256 || !heldChunks.length) {
       return { status: "unavailable" as const, indexing, candidates: [] };
     }
-    ready.delete(conceptId);
-    const best = new Map<string, { id: string; score: number; excerpt: string }>();
-    for (const chunk of held) for (const hit of this.vectorScores(ready, chunk.values)) {
-      if (hit.score > (best.get(hit.id)?.score ?? -Infinity)) best.set(hit.id, hit);
-    }
+    // Best-distance chunk per other document, over the union of the source's chunks.
+    const rows = await rawAll<{ concept_id: string; distance: number; excerpt: string }>(this.dbFactory(),
+      `SELECT DISTINCT ON (c2.concept_id) c2.concept_id, min(c2.vector <=> c1.vector) AS distance, c2.excerpt
+       FROM okf_search_chunks c1 JOIN okf_search_chunks c2
+         ON c2.scope=c1.scope AND c2.config_id=c1.config_id AND c2.concept_id<>c1.concept_id
+         AND c2.state='ready' AND c2.vector IS NOT NULL
+       WHERE c1.scope=? AND c1.config_id=? AND c1.concept_id=? AND c1.state='ready' AND c1.vector IS NOT NULL
+       GROUP BY c2.concept_id, c2.excerpt
+       ORDER BY c2.concept_id, distance`,
+      [this.root, this.configId, conceptId]);
+    // Re-sort by distance ascending (DISTINCT ON + ORDER BY c2.concept_id, distance gives per-doc best).
+    rows.sort((a, b) => a.distance - b.distance || a.concept_id.localeCompare(b.concept_id));
     const byId = new Map(docs.map(d => [d.concept_id, d]));
-    return { status: "ready" as const, indexing, configId: this.configId, candidates: [...best.values()].sort((a, b) => b.score - a.score)
-      .slice(0, Math.min(100, Math.max(1, limit))).map(hit => ({ ...hit, uri: uriFor(hit.id),
-        sourceSha256: byId.get(hit.id)!.source_hash })) };
+    const candidates = rows.slice(0, Math.min(100, Math.max(1, limit))).map(hit => ({ id: hit.concept_id, score: 1 - hit.distance, excerpt: hit.excerpt, uri: uriFor(hit.concept_id),
+      sourceSha256: byId.get(hit.concept_id)!.source_hash }));
+    return { status: "ready" as const, indexing, configId: this.configId, candidates };
   }
 }

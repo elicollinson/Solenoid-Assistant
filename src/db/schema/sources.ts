@@ -1,19 +1,13 @@
-import {
-  sqliteTable,
-  text,
-  integer,
-  primaryKey,
-  index,
-} from "drizzle-orm/sqlite-core";
-export const sourceRecords = sqliteTable(
+import { boolean, pgTable, text, integer, bigserial, primaryKey, index, timestamp } from "drizzle-orm/pg-core";
+export const sourceRecords = pgTable(
   "source_records",
   {
     kind: text().notNull(),
     id: text().notNull(),
     payload: text(),
-    occurred: text().notNull(),
+    occurred: timestamp({ withTimezone: true, mode: "date" }).notNull(),
     revision: text().notNull(),
-    deleted: integer().notNull().default(0),
+    deleted: boolean().notNull().default(false),
     seq: integer().notNull(),
   },
   (t) => [
@@ -21,41 +15,41 @@ export const sourceRecords = sqliteTable(
     index("source_records_seq").on(t.seq),
   ],
 );
-export const sourceChanges = sqliteTable("source_changes", {
-  seq: integer().primaryKey({ autoIncrement: true }),
+export const sourceChanges = pgTable("source_changes", {
+  seq: bigserial({ mode: "number" }).primaryKey(),
   kind: text().notNull(),
   id: text().notNull(),
   payload: text(),
-  occurred: text().notNull(),
+  occurred: timestamp({ withTimezone: true, mode: "date" }).notNull(),
   revision: text().notNull(),
-  deleted: integer().notNull(),
+  deleted: boolean().notNull(),
 });
-export const sourceStatus = sqliteTable("source_status", {
+export const sourceStatus = pgTable("source_status", {
   kind: text().primaryKey().notNull(),
-  collectedAt: text().notNull(),
-  coverageFrom: text().notNull(),
-  coverageTo: text().notNull(),
+  collectedAt: timestamp({ withTimezone: true, mode: "date" }).notNull(),
+  coverageFrom: timestamp({ withTimezone: true, mode: "date" }).notNull(),
+  coverageTo: timestamp({ withTimezone: true, mode: "date" }).notNull(),
 });
-export const sourceMeta = sqliteTable("source_meta", {
+export const sourceMeta = pgTable("source_meta", {
   key: text().primaryKey().notNull(),
   value: text().notNull(),
 });
-export const sourceCandidates = sqliteTable("source_candidates", {
+export const sourceCandidates = pgTable("source_candidates", {
   hash: text().primaryKey().notNull(),
   extension: text().notNull(),
   status: text().notNull().default("pending"),
-  createdAt: integer().notNull(),
+  createdAt: timestamp({ withTimezone: true, mode: "date" }).notNull(),
   attempts: integer().notNull().default(0),
-  retryAt: integer().notNull().default(0),
-  leaseUntil: integer().notNull().default(0),
+  retryAt: timestamp({ withTimezone: true, mode: "date" }).notNull().default(new Date(0)),
+  leaseUntil: timestamp({ withTimezone: true, mode: "date" }).notNull().default(new Date(0)),
   classification: text(),
 });
-export const sourcePhotoCandidates = sqliteTable("source_photo_candidates", {
+export const sourcePhotoCandidates = pgTable("source_photo_candidates", {
   id: text().primaryKey().notNull(),
   hash: text().notNull(),
   payload: text().notNull(),
 });
-export const sourceProcessed = sqliteTable("source_processed", {
+export const sourceProcessed = pgTable("source_processed", {
   id: text().primaryKey().notNull(),
   payload: text().notNull(),
 });

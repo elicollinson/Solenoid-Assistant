@@ -32,7 +32,7 @@ test("rejects malformed and truncated output; errors cannot expose submitted tex
     .embed("private text", "document")).rejects.toThrow("provider_unavailable");
   expect(() => normalize([NaN], 1)).toThrow();
   expect(() => normalize([0, 0], 2)).toThrow();
-  expect(() => decode(new Uint8Array(3), 1)).toThrow();
+  expect(() => decode("", 1)).toThrow();
   expect(decode(encode([3 / 5, 4 / 5]), 2)[0]).toBeCloseTo(0.6);
 });
 test("disabled provider and missing project never invoke transport", async () => {

@@ -3,13 +3,13 @@
 //
 // Safe to re-run: the seed clears what it owns first. It is anchored to the
 // day it runs, so the home screen always reads as this morning.
-import { DEFAULT_DB_PATH, initDb } from "../src/db";
+import { DEFAULT_DATABASE_URL, initDb } from "../src/db";
 import { seedDesignFixtures } from "../src/db/seed/design";
 
-const path = process.argv[2] ?? DEFAULT_DB_PATH;
-const db = initDb(path);
+const path = process.argv[2] ?? DEFAULT_DATABASE_URL;
+const db = await initDb(path);
 
-const result = seedDesignFixtures(db);
+const result = await seedDesignFixtures(db);
 
 console.log(
   `seeded ${path} — ${result.workflows} workflows, ${result.runs} runs, ${result.runSteps} run steps, ` +
@@ -18,4 +18,4 @@ console.log(
     `${result.evidence} evidence links`,
 );
 
-db.$client.close();
+await db.$client.close();

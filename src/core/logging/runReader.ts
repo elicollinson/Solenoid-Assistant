@@ -8,10 +8,10 @@ import { diagnosticLine, logBounds, queryLogPage, type LogPageInput } from "./di
  * masquerades as internal agent/tool logs, and cancellation never falls back. */
 export async function readRunLogPage(db: Db, runId: string, input: LogPageInput, options: { signal?: AbortSignal; config?: RuntimeConfig } = {}) {
   options.signal?.throwIfAborted();
-  const [run] = db.select().from(s.workflowRuns).where(eq(s.workflowRuns.id, runId)).limit(1).all();
+  const [run] = await db.select().from(s.workflowRuns).where(eq(s.workflowRuns.id, runId)).limit(1);
   if (!run) throw new Error(`No run with id ${runId}`);
-  const from = input.from ?? new Date((run.startedAt?.getTime() ?? Date.now()) - 60000).toISOString();
-  const to = input.to ?? new Date((run.endedAt?.getTime() ?? Date.now()) + 60000).toISOString();
+  const from = input.from ?? new Date((run.startedAt?.getTime() ?? new Date().getTime()) - 60000).toISOString();
+  const to = input.to ?? new Date((run.endedAt?.getTime() ?? new Date().getTime()) + 60000).toISOString();
   // Long runs begin with a bounded window; callers can move it forward.
   const boundedTo = !input.to && Date.parse(to) - Date.parse(from) > 7 * 86400000
     ? new Date(Date.parse(from) + 7 * 86400000).toISOString() : to;
@@ -19,7 +19,7 @@ export async function readRunLogPage(db: Db, runId: string, input: LogPageInput,
   const bounds = logBounds(pageInput);
   const runScope = { runId, label: `Run ${run.ordinal}`, state: run.state,
     startedAt: run.startedAt?.toISOString() ?? null, endedAt: run.endedAt?.toISOString() ?? null,
-    nextWindowFrom: Date.parse(bounds.to) < (run.endedAt?.getTime() ?? Date.now()) + 60000 ? bounds.to : null };
+    nextWindowFrom: Date.parse(bounds.to) < (run.endedAt?.getTime() ?? new Date().getTime()) + 60000 ? bounds.to : null };
   const config = options.config ?? loadRuntimeConfig();
   let note = "VICTORIALOGS_ENABLED is false.";
   if (config.logging.victoriaLogs.enabled) {
@@ -35,11 +35,11 @@ export async function readRunLogPage(db: Db, runId: string, input: LogPageInput,
     }
   }
   const ordering = input.order === "asc" ? asc : desc;
-  const rows = input.service && input.service !== "unknown" ? [] : db.select().from(s.runLogs).where(and(
+  const rows = input.service && input.service !== "unknown" ? [] : await db.select().from(s.runLogs).where(and(
     eq(s.runLogs.runId, runId), gte(s.runLogs.at, new Date(bounds.from)), lt(s.runLogs.at, new Date(bounds.to)),
     input.level ? eq(s.runLogs.level, input.level) : undefined,
     input.search ? sql`instr(${s.runLogs.text}, ${input.search}) > 0` : undefined,
-  )).orderBy(ordering(s.runLogs.at), ordering(s.runLogs.seq)).offset(input.offset).limit(input.limit + 1).all();
+  )).orderBy(ordering(s.runLogs.at), ordering(s.runLogs.seq)).offset(input.offset).limit(input.limit + 1);
   const truncated = rows.length > input.limit;
   return { ...runScope, source: "database" as const,
     scope: { ...bounds, runId, service: input.service ?? null, level: input.level ?? null, search: input.search ?? null },

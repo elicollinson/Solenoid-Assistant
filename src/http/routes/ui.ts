@@ -95,9 +95,9 @@ export function createUiRoutes(
     })
     .get(
       "/api/activity",
-      ({ query, set }) => {
+      async ({ query, set }) => {
         try {
-          return loadActivity(resolveDb(), {
+          return await loadActivity(resolveDb(), {
             before: query.before,
             limit: query.limit,
             filter: query.filter,
@@ -121,9 +121,9 @@ export function createUiRoutes(
     )
     .get(
       "/api/activity/repeat",
-      ({ query, set }) => {
+      async ({ query, set }) => {
         try {
-          return loadActivityRepeat(resolveDb(), query);
+          return await loadActivityRepeat(resolveDb(), query);
         } catch (error) {
           if (error instanceof BadCursorError) {
             set.status = 400;
@@ -144,8 +144,8 @@ export function createUiRoutes(
     )
     .get(
       "/api/activity/:id/tool-calls",
-      ({ params, set }) => {
-        const calls = loadActivityToolCalls(resolveDb(), params.id);
+      async ({ params, set }) => {
+        const calls = await loadActivityToolCalls(resolveDb(), params.id);
         if (!calls) {
           set.status = 404;
           return { error: `No feed entry ${params.id}` };
@@ -159,9 +159,9 @@ export function createUiRoutes(
     )
     .post(
       "/api/activity/repeat/dismiss",
-      ({ body, set }) => {
+      async ({ body, set }) => {
         try {
-          return { dismissed: dismissActivityRepeat(resolveDb(), body.from, body.through) };
+          return { dismissed: await dismissActivityRepeat(resolveDb(), body.from, body.through) };
         } catch (error) {
           if (error instanceof BadCursorError) {
             set.status = 400;
@@ -175,14 +175,14 @@ export function createUiRoutes(
         detail: { summary: "Dismiss every entry a repeat folded together" },
       },
     )
-    .get("/api/workflows", ({ query }) => loadWorkflows(resolveDb(), new Date(), asked(query)), {
+    .get("/api/workflows", async ({ query }) => await loadWorkflows(resolveDb(), new Date(), asked(query)), {
       query: surface,
       detail: { summary: "The workflow table: state, cadence, last run and step for each" },
     })
     .get(
       "/api/workflows/:slug",
-      ({ params, query, set }) => {
-        const detail = loadWorkflow(resolveDb(), params.slug, new Date(), asked(query));
+      async ({ params, query, set }) => {
+        const detail = await loadWorkflow(resolveDb(), params.slug, new Date(), asked(query));
         if (!detail) {
           set.status = 404;
           return { error: `No workflow called ${params.slug}` };
@@ -197,9 +197,9 @@ export function createUiRoutes(
     )
     .post(
       "/api/workflows/:slug/run",
-      ({ params, body, set }) => {
+      async ({ params, body, set }) => {
         try {
-          const started = requestWorkflowRun(resolveDb(), params.slug, body?.args ?? {});
+          const started = await requestWorkflowRun(resolveDb(), params.slug, body?.args ?? {});
           set.status = 202;
           // Always queued: the worker starts it, so the screen is never told a
           // run is going before one is.
@@ -240,10 +240,10 @@ export function createUiRoutes(
     )
     .post(
       "/api/workflows/:slug/run-at",
-      ({ params, body, set }) => {
+      async ({ params, body, set }) => {
         const runAt = new Date(body.at);
         try {
-          const waiting = scheduleOneOffRun(resolveDb(), params.slug, { runAt, args: body.args ?? {}, createdBy: "user" });
+          const waiting = await scheduleOneOffRun(resolveDb(), params.slug, { runAt, args: body.args ?? {}, createdBy: "user" });
           return { id: waiting.id, runAt: waiting.runAt.toISOString() };
         } catch (error) {
           if (error instanceof NoSuchWorkflowError) {
@@ -252,7 +252,7 @@ export function createUiRoutes(
           }
           // The two things a person can get wrong about a time: it is not one,
           // or it has passed. Anything else is not theirs to fix.
-          const badTime = Number.isNaN(runAt.getTime()) || runAt.getTime() <= Date.now();
+          const badTime = Number.isNaN(runAt.getTime()) || runAt.getTime() <= new Date().getTime();
           set.status = badTime ? 400 : 500;
           return { error: error instanceof Error ? error.message : "Could not schedule the run" };
         }
@@ -271,13 +271,13 @@ export function createUiRoutes(
     )
     .delete(
       "/api/workflows/:slug/run-at/:id",
-      ({ params, set }) => {
+      async ({ params, set }) => {
         const db = resolveDb();
         // Only a run waiting under this workflow: an id from another one is
         // not this address's to cancel.
-        const workflow = loadWorkflowId(db, params.slug);
-        const waiting = workflow != null && pendingOneOffRuns(db, workflow).some((run) => run.id === params.id);
-        if (!waiting || !cancelOneOffRun(db, params.id)) {
+        const workflow = await loadWorkflowId(db, params.slug);
+        const waiting = workflow != null && (await pendingOneOffRuns(db, workflow)).some((run) => run.id === params.id);
+        if (!waiting || !await cancelOneOffRun(db, params.id)) {
           set.status = 404;
           return { error: "No one-off run by that id is waiting for this workflow" };
         }
@@ -355,9 +355,9 @@ export function createUiRoutes(
     )
     .post(
       "/api/workflows/:slug/approve",
-      ({ params, set }) => {
+      async ({ params, set }) => {
         try {
-          const tree = approveWorkflowTree(resolveDb(), params.slug);
+          const tree = await approveWorkflowTree(resolveDb(), params.slug);
           return { approved: tree.skills.map((skill) => ({ slug: skill.slug, revision: skill.revision })) };
         } catch (error) {
           if (error instanceof NotApprovableError) {
@@ -383,9 +383,9 @@ export function createUiRoutes(
     )
     .post(
       "/api/workflows/:slug/pause",
-      ({ params, body, set }) => {
+      async ({ params, body, set }) => {
         try {
-          setWorkflowPaused(resolveDb(), params.slug, body.paused);
+          await setWorkflowPaused(resolveDb(), params.slug, body.paused);
           return { paused: body.paused };
         } catch (error) {
           if (error instanceof NoSuchWorkflowError) {
@@ -409,9 +409,9 @@ export function createUiRoutes(
     )
     .put(
       "/api/workflows/:slug/instructions",
-      ({ params, body, set }) => {
+      async ({ params, body, set }) => {
         try {
-          setWorkflowInstructions(resolveDb(), params.slug, body.text);
+          await setWorkflowInstructions(resolveDb(), params.slug, body.text);
           return { text: body.text.trim() || null };
         } catch (error) {
           if (error instanceof NoSuchWorkflowError) {
@@ -440,7 +440,7 @@ export function createUiRoutes(
       async ({ params, body, set }) => {
         try {
           const db = resolveDb();
-          grantWorkflowPermission(db, params.slug, {
+          await grantWorkflowPermission(db, params.slug, {
             capability: body.capability,
             mode: body.mode,
             by: "user",
@@ -474,8 +474,8 @@ export function createUiRoutes(
     })
     .get(
       "/api/reminders/:id",
-      ({ params, set }) => {
-        const detail = loadReminder(resolveDb(), params.id);
+      async ({ params, set }) => {
+        const detail = await loadReminder(resolveDb(), params.id);
         if (!detail) {
           set.status = 404;
           return { error: `No reminder with id ${params.id}` };
@@ -492,8 +492,8 @@ export function createUiRoutes(
     })
     .get(
       "/api/recommendations/:id",
-      ({ params, set }) => {
-        const detail = loadRecommendation(resolveDb(), params.id);
+      async ({ params, set }) => {
+        const detail = await loadRecommendation(resolveDb(), params.id);
         if (!detail) {
           set.status = 404;
           return { error: `No recommendation with id ${params.id}` };
@@ -512,7 +512,7 @@ export function createUiRoutes(
         // One of the three answers to a paused write in a workflow run.
         // Nothing is run here: the answer is written down and the subagents
         // waiting on it are released to the worker, or failed.
-        const permission = readRunPermission(db, body.actionId);
+        const permission = await readRunPermission(db, body.actionId);
         if (!permission) {
           set.status = 404;
           return { error: `No paused write is waiting on action ${body.actionId}` };
@@ -557,9 +557,9 @@ export function createUiRoutes(
     )
     .post(
       "/api/recommendations/:id/answer",
-      ({ params, body, set }) => {
+      async ({ params, body, set }) => {
         try {
-          answerRecommendation(resolveDb(), params.id, body.stance, { by: "user" });
+          await answerRecommendation(resolveDb(), params.id, body.stance, { by: "user" });
           return { status: body.stance };
         } catch (error) {
           if (error instanceof NoSuchRecommendationError) {
@@ -595,8 +595,8 @@ export function createUiRoutes(
     })
     .get(
       "/api/calendar/:id",
-      ({ params, set }) => {
-        const detail = loadCalendarItem(resolveDb(), params.id);
+      async ({ params, set }) => {
+        const detail = await loadCalendarItem(resolveDb(), params.id);
         if (!detail) {
           set.status = 404;
           return { error: `Nothing on the calendar with id ${params.id}` };
@@ -621,7 +621,7 @@ export function createUiRoutes(
       async ({ params, set }) => {
         const db = resolveDb();
         await refreshKnowledge(db);
-        const detail = loadKnowledgeObject(db, params.id);
+        const detail = await loadKnowledgeObject(db, params.id);
         if (!detail) {
           set.status = 404;
           return { error: `No memory with id ${params.id}` };

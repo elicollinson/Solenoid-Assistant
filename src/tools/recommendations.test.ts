@@ -6,10 +6,8 @@
 // model is shown carries a description worth reading, and that the shape each
 // one hands back is one the next call can use.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createDb, runMigrations, type Db } from "../db";
+import type { Db } from "../db";
+import { createTestDb } from "../db/test";
 import type { AgentTool } from "../core/tools";
 import { readOnly, renderBriefing } from "../core/toolGroups";
 import {
@@ -18,7 +16,7 @@ import {
   type RecommendationTools,
 } from "./recommendations";
 
-let dir: string;
+let teardown: () => Promise<void>;
 let db: Db;
 let tools: RecommendationTools;
 
@@ -42,16 +40,13 @@ const propose = async (over: Record<string, unknown> = {}) =>
     ...over,
   })) as { id: string }).id;
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "rec-tools-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+beforeEach(async () => {
+  ({ db, teardown } = await createTestDb("rec-tools"));
   tools = createRecommendationTools(db);
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
 });
 
 describe("tool surface", () => {

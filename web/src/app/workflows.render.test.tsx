@@ -3,11 +3,9 @@
 // renamed on the server or a prop dropped in the kit fails here rather than in
 // a browser.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { createDb, runMigrations, type Db } from "../../../src/db";
+import { type Db } from "../../../src/db";
+import { createTestDb } from "../../../src/db/test";
 import { loadWorkflow, loadWorkflows, type WorkflowDetailPayload, type WorkflowsPayload } from "../../../src/db/queries/workflows";
 import { seedDesignFixtures } from "../../../src/db/seed/design";
 import { syncWorkflowCatalog } from "../../../src/workflows/sync";
@@ -17,15 +15,15 @@ import { zonedTime } from "../../../src/db/seed/time";
 import { LogsPane, WorkflowDetail, type WorkflowEdits, type WorkflowTrigger } from "./WorkflowDetail";
 import { WorkflowsView } from "./WorkflowsView";
 
-let dir: string;
+let teardown: () => Promise<void>;
 let db: Db;
 let list: WorkflowsPayload;
 
 const MORNING = zonedTime(2026, 8, 25, 9, 20);
 const noop = () => {};
 
-const detail = (slug: string): WorkflowDetailPayload => {
-  const found = loadWorkflow(db, slug, MORNING);
+const detail = async (slug: string): Promise<WorkflowDetailPayload> => {
+  const found = await loadWorkflow(db, slug, MORNING);
   if (!found) throw new Error(`no workflow ${slug}`);
   return found;
 };
@@ -50,17 +48,16 @@ const drawn = (workflow: WorkflowDetailPayload, tab: string, trigger: WorkflowTr
     />,
   );
 
-beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "solenoid-workflows-render-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  seedDesignFixtures(db, { now: MORNING });
-  list = loadWorkflows(db, MORNING);
+beforeAll(async () => {
+  const t = await createTestDb("workflows-render");
+  db = t.db;
+  teardown = t.teardown;
+  await seedDesignFixtures(db, { now: MORNING });
+  list = await loadWorkflows(db, MORNING);
 });
 
-afterAll(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterAll(async () => {
+  await teardown();
 });
 
 describe("the workflow table", () => {
@@ -69,7 +66,7 @@ describe("the workflow table", () => {
       <WorkflowsView workflows={list} busy={false} error={null} onTogglePause={noop} onOpen={noop} onRun={noop} />,
     );
 
-  test("draws the header, the five filters and every row", () => {
+  test("draws the header, the five filters and every row", async () => {
     const markup = html();
     expect(markup).toContain("Workflows");
     expect(markup).toContain("One is going now; one stopped; one is waiting on you.");
@@ -77,7 +74,7 @@ describe("the workflow table", () => {
     for (const row of list.rows) expect(markup).toContain(row.name);
   });
 
-  test("each row carries its cadence, its last run and its step", () => {
+  test("each row carries its cadence, its last run and its step", async () => {
     const markup = html();
     expect(markup).toContain("Weekdays, 06:00");
     expect(markup).toContain("Running since 06:12");
@@ -85,7 +82,7 @@ describe("the workflow table", () => {
     expect(markup).toContain("Paused by you on Aug 9");
   });
 
-  test("state reads as a badge as well as a mark", () => {
+  test("state reads as a badge as well as a mark", async () => {
     const markup = html();
     expect(markup).toContain(">running<");
     expect(markup).toContain(">needs you<");
@@ -93,7 +90,7 @@ describe("the workflow table", () => {
     expect(markup).toContain(">paused<");
   });
 
-  test("a paused row reads as paused and empties its step column", () => {
+  test("a paused row reads as paused and empties its step column", async () => {
     // Pausing is written now, so what arrives is a payload with the flag set
     // rather than a set of slugs the browser is holding on the side.
     const paused: WorkflowsPayload = {
@@ -107,7 +104,7 @@ describe("the workflow table", () => {
     expect(markup.match(/>paused</g)?.length).toBe(2);
   });
 
-  test("a refused pause is said out loud rather than swallowed", () => {
+  test("a refused pause is said out loud rather than swallowed", async () => {
     const markup = renderToStaticMarkup(
       <WorkflowsView
         workflows={list}
@@ -123,8 +120,8 @@ describe("the workflow table", () => {
 });
 
 describe("one workflow", () => {
-  test("the summary tab says where it stands, what changed and the rule", () => {
-    const markup = drawn(detail("vendor-reconciliation"), "Summary");
+  test("the summary tab says where it stands, what changed and the rule", async () => {
+    const markup = drawn(await detail("vendor-reconciliation"), "Summary");
     expect(markup).toContain("Where this stands");
     expect(markup).toContain("I&#x27;m matching 43 vendor invoices against the Q3 ledger.");
     expect(markup).toContain("What changed");
@@ -134,16 +131,16 @@ describe("one workflow", () => {
     expect(markup).toContain("18m 40s");
   });
 
-  test("the open gate draws the alert plane with its own buttons", () => {
-    const markup = drawn(detail("contract-review"), "Summary");
+  test("the open gate draws the alert plane with its own buttons", async () => {
+    const markup = drawn(await detail("contract-review"), "Summary");
     expect(markup).toContain("Approve the Ferris contract reply");
     expect(markup).toMatch(/<button[^>]*>Send it<\/button>/);
     // Nothing sits on the reconciliation, so it draws no gate.
-    expect(drawn(detail("vendor-reconciliation"), "Summary")).not.toContain("Approve the Ferris contract reply");
+    expect(drawn(await detail("vendor-reconciliation"), "Summary")).not.toContain("Approve the Ferris contract reply");
   });
 
-  test("the open gate displays the waiting count badge when more than one decision is open", () => {
-    const d = detail("contract-review");
+  test("the open gate displays the waiting count badge when more than one decision is open", async () => {
+    const d = await detail("contract-review");
     const withMultiple: WorkflowDetailPayload = {
       ...d,
       gate: d.gate ? { ...d.gate, pendingCount: 4 } : null,
@@ -152,8 +149,8 @@ describe("one workflow", () => {
     expect(markup).toContain("4 waiting");
   });
 
-  test("the summary tab renders write tool permissions when configured", () => {
-    const d = detail("contract-review");
+  test("the summary tab renders write tool permissions when configured", async () => {
+    const d = await detail("contract-review");
     const withPermissions: WorkflowDetailPayload = {
       ...d,
       permissions: [
@@ -187,13 +184,13 @@ describe("one workflow", () => {
     expect(markup).toContain("Edit permission");
   });
 
-  test("a workflow with no rule of its own says so rather than showing a blank", () => {
-    const markup = drawn(detail("calendar-tidy"), "Summary");
+  test("a workflow with no rule of its own says so rather than showing a blank", async () => {
+    const markup = drawn(await detail("calendar-tidy"), "Summary");
     expect(markup).toContain("You haven&#x27;t given me a rule for this one");
   });
 
-  test("the executions tab lists the runs and shows the newest write-up", () => {
-    const markup = drawn(detail("vendor-reconciliation"), "Executions");
+  test("the executions tab lists the runs and shows the newest write-up", async () => {
+    const markup = drawn(await detail("vendor-reconciliation"), "Executions");
     expect(markup).toContain("Recent executions");
     for (const label of ["Run 14", "Run 13", "Run 12", "Run 11"]) expect(markup).toContain(label);
     expect(markup).toContain("I started at 06:12 with the Q3 ledger");
@@ -202,21 +199,21 @@ describe("one workflow", () => {
     expect(markup).toContain("Transcript");
   });
 
-  test("the trace tab draws the tree, held steps and all", () => {
-    const markup = drawn(detail("vendor-reconciliation"), "Trace");
+  test("the trace tab draws the tree, held steps and all", async () => {
+    const markup = drawn(await detail("vendor-reconciliation"), "Trace");
     expect(markup).toContain("reconcile.match_invoices");
     expect(markup).toContain("Ferris — held per instruction");
     expect(markup).toContain("Amber steps are held on purpose, not broken.");
   });
 
-  test("the logs tab prints to the millisecond", () => {
-    const markup = drawn(detail("vendor-reconciliation"), "Logs");
+  test("the logs tab prints to the millisecond", async () => {
+    const markup = drawn(await detail("vendor-reconciliation"), "Logs");
     expect(markup).toContain("06:12:04.221");
     expect(markup).toContain("12 of 12 lines");
   });
 
-  test("the logs pane shows original arguments and complete structured records", () => {
-    const run = structuredClone(detail("vendor-reconciliation").executions[0]!);
+  test("the logs pane shows original arguments and complete structured records", async () => {
+    const run = structuredClone((await detail("vendor-reconciliation")).executions[0]!);
     run.detail!.logs = [{ t: "10:00:00.000", level: "info",
       text: '[tool] github_find_issues({"terms":["Provider authentication"]})',
       record: { arguments: { terms: ["Provider authentication"] }, result: { issues: [{ number: 123, body: "Original issue body" }] }, payload: { custom: "stored-detail" } },
@@ -229,25 +226,25 @@ describe("one workflow", () => {
     expect(markup).not.toContain("[arguments redacted]");
   });
 
-  test("nothing here claims a write path it does not have", () => {
+  test("nothing here claims a write path it does not have", async () => {
     // A design workflow: runs on the record and no code behind it. Run is drawn
     // and disabled rather than absent, so the row does not quietly lose a
     // control the real ones have.
-    expect(detail("calendar-tidy").runnable).toBe(false);
-    expect(drawn(detail("calendar-tidy"), "Summary")).toMatch(/<button[^>]*disabled[^>]*>Run<\/button>/);
+    expect((await detail("calendar-tidy")).runnable).toBe(false);
+    expect(drawn(await detail("calendar-tidy"), "Summary")).toMatch(/<button[^>]*disabled[^>]*>Run<\/button>/);
     // A run under way says so on the button rather than offering a second one.
-    const running = drawn(detail("vendor-reconciliation"), "Summary");
+    const running = drawn(await detail("vendor-reconciliation"), "Summary");
     expect(running).toMatch(/<button[^>]*disabled[^>]*>Running<\/button>/);
     // Stopping one is live, and only offered while there is something to stop.
     expect(running).toMatch(/<button[^>]*>Kill run<\/button>/);
     expect(running).not.toMatch(/<button[^>]*disabled[^>]*>Kill run<\/button>/);
-    expect(drawn(detail("calendar-tidy"), "Summary")).not.toContain("Kill run");
+    expect(drawn(await detail("calendar-tidy"), "Summary")).not.toContain("Kill run");
   });
 
-  test("a change in flight holds every control that would race it", () => {
+  test("a change in flight holds every control that would race it", async () => {
     const busy = renderToStaticMarkup(
       <WorkflowDetail
-        workflow={detail("vendor-reconciliation")}
+        workflow={await detail("vendor-reconciliation")}
         tab="Summary"
         onTab={noop}
         paused={false}
@@ -262,10 +259,10 @@ describe("one workflow", () => {
     expect(busy).toMatch(/<button[^>]*disabled[^>]*>Pause<\/button>/);
   });
 
-  test("a refused change is said beside the controls it came from", () => {
+  test("a refused change is said beside the controls it came from", async () => {
     const markup = renderToStaticMarkup(
       <WorkflowDetail
-        workflow={detail("vendor-reconciliation")}
+        workflow={await detail("vendor-reconciliation")}
         tab="Summary"
         onTab={noop}
         paused={false}
@@ -280,20 +277,20 @@ describe("one workflow", () => {
     expect(markup).toContain("Nothing to stop");
   });
 
-  test("the standing rule can be rewritten, and says what clearing it means", () => {
-    const markup = drawn(detail("vendor-reconciliation"), "Summary");
+  test("the standing rule can be rewritten, and says what clearing it means", async () => {
+    const markup = drawn(await detail("vendor-reconciliation"), "Summary");
     expect(markup).toMatch(/<button[^>]*>Edit instructions<\/button>/);
     expect(markup).not.toMatch(/<button[^>]*disabled[^>]*>Edit instructions<\/button>/);
     // One with no rule asks for one rather than reporting its absence twice.
-    expect(drawn(detail("calendar-tidy"), "Summary")).toContain("Give me a rule");
+    expect(drawn(await detail("calendar-tidy"), "Summary")).toContain("Give me a rule");
   });
 
-  test("and no row on the table offers to start one", () => {
+  test("and no row on the table offers to start one", async () => {
     expect(list.rows.every((row) => !row.runnable)).toBe(true);
   });
 
-  test("a workflow that has never run says so on every tab", () => {
-    const paused = detail("job-listings-sweep");
+  test("a workflow that has never run says so on every tab", async () => {
+    const paused = await detail("job-listings-sweep");
     for (const tab of ["Executions", "Trace", "Logs"]) {
       expect(drawn(paused, tab)).toContain("No run recorded for this workflow yet.");
     }
@@ -314,16 +311,16 @@ describe("one workflow", () => {
 describe("a workflow with a skill behind it", () => {
   let runnable: WorkflowDetailPayload;
 
-  beforeAll(() => {
-    syncWorkflowCatalog(db, MORNING);
-    ensureBuiltinSkills(db, MORNING);
-    linkCatalogSkills(db, MORNING);
-    const found = loadWorkflow(db, "log-monitoring", MORNING);
+  beforeAll(async () => {
+    await syncWorkflowCatalog(db, MORNING);
+    await ensureBuiltinSkills(db, MORNING);
+    await linkCatalogSkills(db, MORNING);
+    const found = await loadWorkflow(db, "log-monitoring", MORNING);
     if (!found) throw new Error("the catalog did not reach the database");
     runnable = found;
   });
 
-  test("offers Run, and says what it is for before it has ever run", () => {
+  test("offers Run, and says what it is for before it has ever run", async () => {
     const markup = drawn(runnable, "Summary");
     expect(runnable.runnable).toBe(true);
     expect(markup).toMatch(/<button[^>]*>Run<\/button>/);
@@ -331,7 +328,7 @@ describe("a workflow with a skill behind it", () => {
     expect(markup).toContain("Analyze all VictoriaLogs services together");
   });
 
-  test("arriving from the table's Run draws the form, one field per argument", () => {
+  test("arriving from the table's Run draws the form, one field per argument", async () => {
     const markup = drawn(runnable, "Summary", IDLE, true);
     expect(markup).toContain("Run this now");
     expect(markup).toContain("Dry run");
@@ -341,7 +338,7 @@ describe("a workflow with a skill behind it", () => {
     expect(markup).toMatch(/<button[^>]*>Run it<\/button>/);
   });
 
-  test("a refusal is put in front of you rather than swallowed", () => {
+  test("a refusal is put in front of you rather than swallowed", async () => {
     const refused = { ...IDLE, error: "\"dryRun\" must be true or false" };
     expect(drawn(runnable, "Summary", refused)).toContain("I couldn&#x27;t start it.");
     // Inside the form while it is open, so the field it is about is still there.
@@ -350,8 +347,8 @@ describe("a workflow with a skill behind it", () => {
     expect(inForm).toContain("Dry run");
   });
 
-  test("joins the table beside the design's rows, marked runnable", () => {
-    const after = loadWorkflows(db, MORNING);
+  test("joins the table beside the design's rows, marked runnable", async () => {
+    const after = await loadWorkflows(db, MORNING);
     const markup = renderToStaticMarkup(
       <WorkflowsView workflows={after} busy={false} error={null} onTogglePause={noop} onOpen={noop} onRun={noop} />,
     );

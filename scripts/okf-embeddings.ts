@@ -24,19 +24,19 @@ if (command === "doctor") {
 } else {
   const index = knowledgeIndex(rootFlag?.slice(7));
   if (["status", "plan"].includes(command)) {
-    const status = command === "plan" ? index.plan() : index.reconcile();
+    const status = command === "plan" ? await index.plan() : await index.reconcile();
     console.log({ ...status, note: "Local scan only. Existing unindexed memories require backfill --confirm. No remote calls made." });
   } else if (command === "backfill") {
     if (!args.includes("--confirm")) throw new Error("Use backfill --confirm to enroll all current memories for paid indexing.");
     if (!config.enabled || missingSetup(config)) throw new Error("Enable OKF embeddings and configure the provider first (a Cloud project, or the local model server's URL).");
     const maxJobs = Number(args.find(a => a.startsWith("--max-jobs="))?.slice(11) ?? 20);
     if (!Number.isSafeInteger(maxJobs) || maxJobs < 1 || maxJobs > 10_000) throw new Error("max-jobs must be 1..10000");
-    index.reconcile({ enroll: "all", retryFailed: args.includes("--retry-failed") });
+    await index.reconcile({ enroll: "all", retryFailed: args.includes("--retry-failed") });
     let processed = 0;
     for (; processed < maxJobs; processed++) {
       const state = await index.processOne();
       if (["idle", "daily_budget_exhausted", "missing_project", "missing_endpoint"].includes(state)) break;
     }
-    console.log({ processed, ...index.status(), note: "Remaining enrolled work persists; the running worker continues within the daily budget." });
+    console.log({ processed, ...(await index.status()), note: "Remaining enrolled work persists; the running worker continues within the daily budget." });
   } else throw new Error("Commands: doctor, status, plan, smoke --confirm, backfill --confirm [--max-jobs=20] [--retry-failed]");
 }

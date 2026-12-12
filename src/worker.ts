@@ -32,7 +32,7 @@ initTracing();
 
 import { Cron } from "croner";
 import { eq } from "drizzle-orm";
-import { getDb } from "./db";
+import { getDb, runMigrations } from "./db";
 import * as s from "./db/schema";
 import { recordSkippedFiring, releaseAnsweredPauses, supersedeStoppedRun } from "./workflows/v2/runs";
 import { flushLogs, log, shutdownLogging, withLogContext } from "./core/logger";
@@ -62,7 +62,9 @@ const scheduler = log.child("scheduler");
 const RELOAD_MS = 30_000;
 
 const db = getDb();
-const okfCapture = installHistoryRuntime();
+// The server migrates too; whichever starts first does the work.
+await runMigrations(db);
+const okfCapture = await installHistoryRuntime();
 const stopEmbeddings = startEmbeddingWorker(knowledgeIndex(undefined, () => db),
   state => scheduler.warn(`Knowledge embedding worker: ${state}`));
 let jobs: Cron[] = [];
@@ -75,8 +77,8 @@ let fingerprint = "";
 // linked to a skill is left alone. A workflow skill nobody has edited is brought
 // up to the text this build ships. This is the process that runs them, so it is the
 // one that must find them there.
-const seeded = ensureBuiltinSkills(db);
-const linked = linkCatalogSkills(db);
+const seeded = await ensureBuiltinSkills(db);
+const linked = await linkCatalogSkills(db);
 if (seeded.added || linked.linked.length) {
   scheduler.info(`Seeded ${seeded.added} built-in skill(s); linked ${linked.linked.length} workflow(s) to their skill`, {
     linked: linked.linked.join(","),
@@ -152,15 +154,15 @@ function schedule(entry: DueSchedule): Cron {
         // that finds one still going is refused and noted on that run.
         try {
           // A run stopped and waiting on a person does not hold the schedule up.
-          const [row] = db.select().from(s.workflows).where(eq(s.workflows.slug, entry.slug)).limit(1).all();
+          const [row] = await db.select().from(s.workflows).where(eq(s.workflows.slug, entry.slug)).limit(1);
           const ended = row && workflows ? await supersedeStoppedRun(workflows, db, row) : undefined;
           if (ended) scheduler.warn(`[${entry.slug}] run ${ended} was stopped; ended it for this firing`, { workflow: entry.slug });
-          const queued = requestWorkflowRun(db, entry.slug, entry.args, { trigger: "schedule" });
-          noteFiring(db, entry.scheduleId, new Date(), self.nextRun());
+          const queued = await requestWorkflowRun(db, entry.slug, entry.args, { trigger: "schedule" });
+          await noteFiring(db, entry.scheduleId, new Date(), self.nextRun());
           scheduler.info(`[${entry.slug}] queued run ${queued.ordinal}`, { workflow: entry.slug, run_id: queued.runId });
         } catch (error) {
           if (!(error instanceof NotRunnableError)) throw error;
-          skippedFiring(entry.slug);
+          void skippedFiring(entry.slug);
           scheduler.warn(`[${entry.slug}] firing skipped: ${error.message}`, { workflow: entry.slug });
         }
       });
@@ -180,11 +182,11 @@ const waitingOneOffs = new Set<string>();
  * skipping it would lose it.
  */
 async function fireOneOffRuns(): Promise<void> {
-  for (const due of dueOneOffRuns(db, new Date())) {
+  for (const due of await dueOneOffRuns(db, new Date())) {
     await withLogContext({ component: "task", workflow: due.slug }, async () => {
       try {
-        const queued = requestWorkflowRun(db, due.slug, due.args, { trigger: "schedule" });
-        noteOneOffFired(db, due.id, queued.runId, new Date());
+        const queued = await requestWorkflowRun(db, due.slug, due.args, { trigger: "schedule" });
+        await noteOneOffFired(db, due.id, queued.runId, new Date());
         waitingOneOffs.delete(due.id);
         scheduler.info(`[${due.slug}] queued run ${queued.ordinal}, asked for once at ${due.runAt.toISOString()}`, {
           workflow: due.slug,
@@ -194,7 +196,7 @@ async function fireOneOffRuns(): Promise<void> {
         const message = error instanceof Error ? error.message : String(error);
         if (error instanceof WorkflowArgsError) {
           // Its arguments no longer fit the skill, and no later try will make them fit.
-          cancelOneOffRun(db, due.id);
+          await cancelOneOffRun(db, due.id);
           scheduler.error(`[${due.slug}] the run asked for at ${due.runAt.toISOString()} was called off: ${message}`, { workflow: due.slug });
           return;
         }
@@ -208,14 +210,14 @@ async function fireOneOffRuns(): Promise<void> {
 }
 
 /** Note a skipped firing on the run that was in its way, so the skip is on the record. */
-function skippedFiring(slug: string): void {
-  const [workflow] = db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
-  if (workflow) recordSkippedFiring(db, workflow);
+async function skippedFiring(slug: string): Promise<void> {
+  const [workflow] = await db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1);
+  if (workflow) await recordSkippedFiring(db, workflow);
 }
 
 /** Tear down what is running and build what the database now says. */
-function reload(first: boolean): void {
-  const reading = readSchedules(db);
+async function reload(first: boolean): Promise<void> {
+  const reading = await readSchedules(db);
   const next = scheduleFingerprint(reading);
   if (!first && next === fingerprint) return;
   fingerprint = next;
@@ -248,7 +250,7 @@ function reload(first: boolean): void {
   // the ones that cannot are cleared to null, because a schedule that will
   // never run must not sit in "NEXT UP" promising a time — and five of them
   // were, with times in the past, left over from the seed.
-  noteNextRuns(
+  await noteNextRuns(
     db,
     new Map([
       ...reading.due.map((entry, index): [string, Date | null] => [
@@ -260,14 +262,14 @@ function reload(first: boolean): void {
   );
 }
 
-reload(true);
+await reload(true);
 const oneOffFailed = (error: unknown) =>
   scheduler.error(`could not start a one-off run: ${error instanceof Error ? error.message : String(error)}`);
 void fireOneOffRuns().catch(oneOffFailed);
 const poll = setInterval(() => {
   try {
     void okfCapture.files.maintain().catch(() => scheduler.warn("OKF recovery needs attention; current memories preserved"));
-    reload(false);
+    void reload(false).catch((error: unknown) => scheduler.error(`could not re-read schedules: ${error instanceof Error ? error.message : String(error)}`));
     void fireOneOffRuns().catch(oneOffFailed);
     if (workflows) {
       void releaseAnsweredPauses(workflows, db).catch((error: unknown) =>
@@ -298,18 +300,18 @@ installShutdownHandler(async () => {
 
 // What finished workflow runs left behind expires thirty days after they came
 // to rest (./workflows/v2/retention.ts). Once at start and then daily.
-function sweep(): void {
+async function sweep(): Promise<void> {
   try {
-    const cleared = sweepExpiredRuns(db);
+    const cleared = await sweepExpiredRuns(db);
     if (cleared) scheduler.info(`Cleared what ${cleared} finished workflow run(s) left behind`, { cleared });
     // Screening records age out on the same clock.
-    const screened = sweepScreeningEvents(db, new Date(), retentionDays());
+    const screened = await sweepScreeningEvents(db, new Date(), retentionDays());
     if (screened) scheduler.info(`Cleared ${screened} screening record(s) past retention`, { screened });
   } catch (error) {
     scheduler.warn(`could not clear expired workflow runs: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
-sweep();
+void sweep();
 const retentionTimer = setInterval(sweep, 24 * 3600_000);
 retentionTimer.unref();
 
@@ -317,7 +319,7 @@ retentionTimer.unref();
 let sourceBusy = false;
 const sourceTimer = setInterval(async () => {
   // A backlog consumer: it waits out a hold and picks up where it was.
-  if (process.env.SOURCE_CONSUMER_ENABLED !== "true" || sourceBusy || inferenceHeld(db)) return;
+  if (process.env.SOURCE_CONSUMER_ENABLED !== "true" || sourceBusy || await inferenceHeld(db)) return;
   sourceBusy = true;
   try { await consumeScreenshot(db); } catch { scheduler.warn("Source consumer unavailable; will retry"); } finally { sourceBusy = false; }
 }, 15_000);

@@ -27,12 +27,7 @@
 // bargain ./recommendations.ts and ./workflows.ts strike.
 import { eq } from "drizzle-orm";
 import { ulid, type Db } from "../index";
-import {
-  touch,
-  writePairs as writeAttributePairs,
-  writeProse as writeSlots,
-  type Tx,
-} from "./_shared";
+import { touch, writePairs as writeAttributePairs, writeProse as writeSlots, type Tx } from "./_shared";
 import * as s from "../schema";
 
 /** Thrown when the id names nothing this database knows — HTTP 404. */
@@ -57,10 +52,8 @@ export class ReminderSettledError extends Error {
     this.name = "ReminderSettledError";
   }
 }
-
-
 type Row = typeof s.reminders.$inferSelect;
-type Author = (typeof s.AUTHOR)[number];
+type Author = typeof s.AUTHOR[number];
 
 /**
  * The states a reminder can be in while it is still yours to do.
@@ -70,14 +63,14 @@ type Author = (typeof s.AUTHOR)[number];
  * and `cancelled` are reached through `completeReminder` and `dismissReminder`
  * and nowhere else.
  */
-export type OpenReminderState = Exclude<(typeof s.REMINDER_STATE)[number], "done" | "cancelled">;
+export type OpenReminderState = Exclude<typeof s.REMINDER_STATE[number], "done" | "cancelled">;
 
 /** A `[label, value]` line of the pairs under "This reminder". */
 export type MetaPair = readonly [label: string, value: string];
 
 /** Where a reminder came from, when it came from something. */
 export interface ReminderOrigin {
-  kind?: (typeof s.REMINDER_ORIGIN)[number];
+  kind?: typeof s.REMINDER_ORIGIN[number];
   /** The entity it was drawn from — a conversation, a message, a run. It has
    *  to exist: an origin pointing at nothing is worse than no origin. */
   id?: string;
@@ -130,13 +123,11 @@ export interface ReminderClosing {
   /** When it actually closed, if that is not now. */
   at?: Date;
 }
-
-function require_(db: Db, id: string): Row {
-  const [row] = db.select().from(s.reminders).where(eq(s.reminders.id, id)).limit(1).all();
+async function require_(db: Db, id: string): Promise<Row> {
+  const [row] = await db.select().from(s.reminders).where(eq(s.reminders.id, id)).limit(1);
   if (!row) throw new NoSuchReminderError(id);
   return row;
 }
-
 
 /** Whether it has already been closed, by either of the two words for it. */
 function isClosed(row: Row): boolean {
@@ -158,42 +149,46 @@ function closedAs(row: Row): string {
  * that says the reminder wants you rather than merely existing, and it is worth
  * the caller having to choose it.
  */
-export function createReminder(db: Db, draft: ReminderDraft, now: Date = new Date()): string {
+export async function createReminder(db: Db, draft: ReminderDraft, now: Date = new Date()): Promise<string> {
   const title = draft.title.trim();
   if (!title) throw new Error("A reminder needs a title: it is the thing to be done");
-
   const setAt = draft.setAt ?? now;
   const blurb = draft.blurb?.trim() || undefined;
-  const prose = (draft.prose ?? []).map((p) => p.trim()).filter(Boolean);
+  const prose = (draft.prose ?? []).map(p => p.trim()).filter(Boolean);
   const originId = draft.origin?.id?.trim() || null;
-
-  return db.transaction((t) => {
+  return await db.transaction(async t => {
     // Checked rather than left to the foreign key, so a bad origin reads as a
     // sentence about what went wrong instead of a constraint name.
     if (originId) {
-      const [source] = t.select({ id: s.entities.id }).from(s.entities).where(eq(s.entities.id, originId)).limit(1).all();
+      const [source] = await t.select({
+        id: s.entities.id
+      }).from(s.entities).where(eq(s.entities.id, originId)).limit(1);
       if (!source) throw new Error(`Nothing with id ${originId} to have come from: an origin points at what was read`);
     }
-
     const id = ulid(setAt.getTime());
-    t.insert(s.entities).values({ id, kind: "reminder", createdAt: setAt, updatedAt: now }).run();
-    t.insert(s.reminders)
-      .values({
-        id,
-        title,
-        state: draft.state ?? "idle",
-        dueAt: draft.dueAt ?? null,
-        allDay: draft.allDay ?? false,
-        setBy: draft.setBy ?? "agent",
-        setAt,
-        originKind: draft.origin?.kind ?? "manual",
-        originId,
-        originLabel: draft.origin?.label?.trim() || null,
-      })
-      .run();
-
-    writeProse(t, id, { blurb, prose }, setAt);
-    writeMeta(t, id, draft.meta);
+    await t.insert(s.entities).values({
+      id,
+      kind: "reminder",
+      createdAt: setAt,
+      updatedAt: now
+    });
+    await t.insert(s.reminders).values({
+      id,
+      title,
+      state: draft.state ?? "idle",
+      dueAt: draft.dueAt ?? null,
+      allDay: draft.allDay ?? false,
+      setBy: draft.setBy ?? "agent",
+      setAt,
+      originKind: draft.origin?.kind ?? "manual",
+      originId,
+      originLabel: draft.origin?.label?.trim() || null
+    });
+    await writeProse(t, id, {
+      blurb,
+      prose
+    }, setAt);
+    await writeMeta(t, id, draft.meta);
     return id;
   });
 }
@@ -210,30 +205,32 @@ export function createReminder(db: Db, draft: ReminderDraft, now: Date = new Dat
  * merged — there is no sensible way to patch the third paragraph of an
  * explanation in place.
  */
-export function reviseReminder(db: Db, id: string, patch: ReminderRevision, now: Date = new Date()): void {
-  const row = require_(db, id);
+export async function reviseReminder(db: Db, id: string, patch: ReminderRevision, now: Date = new Date()): Promise<void> {
+  const row = await require_(db, id);
   if (isClosed(row)) throw new ReminderSettledError(id, closedAs(row), "revise");
-
   const title = patch.title?.trim();
   if (patch.title != null && !title) throw new Error("A reminder needs a title");
-
-  db.transaction((t) => {
+  await db.transaction(async t => {
     const set: Partial<typeof s.reminders.$inferInsert> = {};
     if (title) set.title = title;
     if (patch.state) set.state = patch.state;
     if (patch.dueAt !== undefined) set.dueAt = patch.dueAt;
     if (patch.allDay !== undefined) set.allDay = patch.allDay;
     if (Object.keys(set).length > 0) {
-      t.update(s.reminders).set(set).where(eq(s.reminders.id, id)).run();
+      await t.update(s.reminders).set(set).where(eq(s.reminders.id, id));
     }
-
     const blurb = patch.blurb?.trim();
-    const prose = patch.prose?.map((p) => p.trim()).filter(Boolean);
+    const prose = patch.prose?.map(p => p.trim()).filter(Boolean);
     if (blurb !== undefined || prose !== undefined) {
-      writeProse(t, id, { blurb, prose }, now, { only: true });
+      await writeProse(t, id, {
+        blurb,
+        prose
+      }, now, {
+        only: true
+      });
     }
-    if (patch.meta !== undefined) writeMeta(t, id, patch.meta);
-    touch(t, id, now);
+    if (patch.meta !== undefined) await writeMeta(t, id, patch.meta);
+    await touch(t, id, now);
   });
 }
 
@@ -244,15 +241,12 @@ export function reviseReminder(db: Db, id: string, patch: ReminderRevision, now:
  * off it is resolved rather than dismissed: something got done, so the thing it
  * was waiting on has an answer.
  */
-export function completeReminder(
-  db: Db,
-  id: string,
-  closing: ReminderClosing = {},
-  now: Date = new Date(),
-): void {
-  const row = require_(db, id);
+export async function completeReminder(db: Db, id: string, closing: ReminderClosing = {}, now: Date = new Date()): Promise<void> {
+  const row = await require_(db, id);
   if (isClosed(row)) throw new ReminderSettledError(id, closedAs(row), "complete");
-  db.transaction((t) => close(t, row, "done", closing, now));
+  await db.transaction(async t => {
+    await close(t, row, "done", closing, now);
+  });
 }
 
 /**
@@ -267,16 +261,15 @@ export function completeReminder(
  * The question hanging off it, if there is one, is dismissed rather than
  * resolved: nobody answered it.
  */
-export function dismissReminder(
-  db: Db,
-  id: string,
-  because: string,
-  now: Date = new Date(),
-): void {
+export async function dismissReminder(db: Db, id: string, because: string, now: Date = new Date()): Promise<void> {
   if (!because.trim()) throw new Error("Say why it is being called off: a reminder that vanishes reads as one you lost");
-  const row = require_(db, id);
+  const row = await require_(db, id);
   if (isClosed(row)) throw new ReminderSettledError(id, closedAs(row), "dismiss");
-  db.transaction((t) => close(t, row, "cancelled", { because }, now));
+  await db.transaction(async t => {
+    await close(t, row, "cancelled", {
+      because
+    }, now);
+  });
 }
 
 /**
@@ -286,34 +279,25 @@ export function dismissReminder(
  * off: a cancelled reminder with a null date would keep drawing a "Due" pair
  * for a date nobody is going to act on.
  */
-function close(
-  t: Tx,
-  row: Row,
-  state: "done" | "cancelled",
-  closing: ReminderClosing,
-  now: Date,
-): void {
+async function close(t: Tx, row: Row, state: "done" | "cancelled", closing: ReminderClosing, now: Date): Promise<void> {
   const by = closing.by ?? "agent";
   const at = closing.at ?? now;
   const because = closing.because?.trim() || undefined;
-
-  t.update(s.reminders)
-    .set({ state, completedAt: at, completedBy: by, completedReason: because ?? null })
-    .where(eq(s.reminders.id, row.id))
-    .run();
-
+  await t.update(s.reminders).set({
+    state,
+    completedAt: at,
+    completedBy: by,
+    completedReason: because ?? null
+  }).where(eq(s.reminders.id, row.id));
   if (row.decisionId) {
     // The buttons are left as they are. Nobody pressed one — the reminder was
     // settled out here in the world — so recording a chosen action would be
     // inventing which word was said.
-    t.update(s.decisions)
-      .set({
-        state: state === "done" ? "resolved" : "dismissed",
-        resolvedAt: at,
-        resolvedBy: by,
-      })
-      .where(eq(s.decisions.id, row.decisionId))
-      .run();
+    await t.update(s.decisions).set({
+      state: state === "done" ? "resolved" : "dismissed",
+      resolvedAt: at,
+      resolvedBy: by
+    }).where(eq(s.decisions.id, row.decisionId));
   }
 
   // `completedReason` holds the sentence but nothing draws it; the trail under
@@ -321,22 +305,19 @@ function close(
   // hence nothing at all when there is no sentence to write — a fabricated
   // "Done." would be the agent putting words in the trail it never said.
   if (because) {
-    t.insert(s.subjectEvents)
-      .values({
-        id: ulid(at.getTime()),
-        subjectId: row.id,
-        at,
-        actor: by,
-        eventKind: state === "done" ? "completed" : "cancelled",
-        text: because,
-      })
-      .run();
+    await t.insert(s.subjectEvents).values({
+      id: ulid(at.getTime()),
+      subjectId: row.id,
+      at,
+      actor: by,
+      eventKind: state === "done" ? "completed" : "cancelled",
+      text: because
+    });
   }
-  touch(t, row.id, now);
+  await touch(t, row.id, now);
 }
 
 /* ── the pieces each write shares ───────────────────────────────────────── */
-
 
 /**
  * The one line and the account.
@@ -345,14 +326,16 @@ function close(
  * it did not mention keeps what it had; without it every slot is written, which
  * is what a fresh reminder wants.
  */
-function writeProse(
-  t: Tx,
-  id: string,
-  text: { blurb?: string; prose?: readonly string[] },
-  now: Date,
-  opts: { only?: boolean } = {},
-): void {
-  writeSlots(t, id, { blurb: text.blurb, account: text.prose }, now, opts);
+async function writeProse(t: Tx, id: string, text: {
+  blurb?: string;
+  prose?: readonly string[];
+}, now: Date, opts: {
+  only?: boolean;
+} = {}): Promise<void> {
+  await writeSlots(t, id, {
+    blurb: text.blurb,
+    account: text.prose
+  }, now, opts);
 }
 
 /**
@@ -367,7 +350,7 @@ function writeProse(
  * index is on (subject, group, ordinal), so leaving old rows behind would make
  * the next write collide rather than overwrite.
  */
-function writeMeta(t: Tx, id: string, pairs: readonly MetaPair[] | undefined): void {
+async function writeMeta(t: Tx, id: string, pairs: readonly MetaPair[] | undefined): Promise<void> {
   if (pairs === undefined) return;
-  writeAttributePairs(t, id, "meta", pairs);
+  await writeAttributePairs(t, id, "meta", pairs);
 }

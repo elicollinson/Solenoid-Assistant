@@ -1,8 +1,8 @@
 // Standing suggestions the agent has formed from watching the work.
 //
 // Waiting on you / Standing / Set aside is DERIVED from status.
-import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import { check } from "drizzle-orm/sqlite-core";
+import { index, integer, pgTable, text } from "drizzle-orm/pg-core";
+import { check } from "drizzle-orm/pg-core";
 import { AUTHOR, inList, ts, tsReq } from "./_shared";
 import { entityId } from "./entities";
 import { decisions } from "./decisions";
@@ -11,7 +11,7 @@ import { workflowInstructions, workflowPermissions, workflows } from "./workflow
 export const RECOMMENDATION_STATUS = ["proposed", "adopted", "declined", "withdrawn", "superseded"] as const;
 export const CONFIDENCE = ["strong", "worth_a_look", "weak"] as const;
 
-export const recommendations = sqliteTable("recommendations", {
+export const recommendations = pgTable("recommendations", {
   id: entityId(),
   title: text().notNull(),
   status: text({ enum: RECOMMENDATION_STATUS }).notNull().default("proposed"),

@@ -6,31 +6,28 @@
 // four lines while claiming to show the run, is worse than one that says which
 // half it is showing.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createDb, runMigrations, ulid, type Db } from "../../db";
+import { ulid, type Db } from "../../db";
+import { createTestDb } from "../../db/test";
 import * as s from "../../db/schema";
 import { syncWorkflowCatalog } from "../../workflows/sync";
 import type { WorkflowRunLogsPayload } from "../../shared/workflows";
 import { logStamp } from "../../db/queries/_format";
 import { createLogRoutes } from "./logs";
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 let runId: string;
 const started = new Date("2026-08-26T10:00:00.000Z");
 
 /** A run with two lines on the record — the runner's own bookkeeping. */
-function seedRun(): string {
-  const [workflow] = db.select().from(s.workflows).limit(1).all();
+async function seedRun(): Promise<string> {
+  const [workflow] = await db.select().from(s.workflows).limit(1);
   const id = ulid(started.getTime());
-  db.insert(s.entities).values({ id, kind: "workflow_run", createdAt: started, updatedAt: started }).run();
-  db.insert(s.workflowRuns)
-    .values({ id, workflowId: workflow!.id, ordinal: 1, trigger: "manual", state: "done", startedAt: started })
-    .run();
-  db.insert(s.runLogs).values({ runId: id, at: started, seq: 0, level: "info", text: "Run 1 started by you." }).run();
-  db.insert(s.runLogs).values({ runId: id, at: started, seq: 1, level: "ok", text: "Run 1 finished in 3s." }).run();
+  await db.insert(s.entities).values({ id, kind: "workflow_run", createdAt: started, updatedAt: started });
+  await db.insert(s.workflowRuns)
+    .values({ id, workflowId: workflow!.id, ordinal: 1, trigger: "manual", state: "done", startedAt: started });
+  await db.insert(s.runLogs).values({ runId: id, at: started, seq: 0, level: "info", text: "Run 1 started by you." });
+  await db.insert(s.runLogs).values({ runId: id, at: started, seq: 1, level: "ok", text: "Run 1 finished in 3s." });
   return id;
 }
 
@@ -55,19 +52,18 @@ const ndjson = (rows: Record<string, unknown>[]) =>
 let previousEndpoint: string | undefined;
 let previousEnabled: string | undefined;
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "solenoid-logs-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  syncWorkflowCatalog(db);
-  runId = seedRun();
+beforeEach(async () => {
+  const ctx = await createTestDb("logs-routes");
+  db = ctx.db;
+  teardown = ctx.teardown;
+  await syncWorkflowCatalog(db);
+  runId = await seedRun();
   previousEndpoint = process.env.VICTORIALOGS_ENDPOINT;
   previousEnabled = process.env.VICTORIALOGS_ENABLED;
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
   if (previousEndpoint == null) delete process.env.VICTORIALOGS_ENDPOINT;
   else process.env.VICTORIALOGS_ENDPOINT = previousEndpoint;
   if (previousEnabled == null) delete process.env.VICTORIALOGS_ENABLED;

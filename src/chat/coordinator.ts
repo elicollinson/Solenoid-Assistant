@@ -168,7 +168,7 @@ function interactiveTurn(conversationId: string): ChatTurn {
     decide: async () => {
       throw new Error("Approvals in this chat are handled by the session, not the tool.");
     },
-    settled: () => {},
+    settled: async () => {},
   };
 }
 
@@ -372,7 +372,7 @@ export class SessionCoordinator {
       if (pending.timer) clearTimeout(pending.timer);
       entry.blockingByInterruptId.delete(interruptId);
       try {
-        this.approvalStore.settle({
+        await this.approvalStore.settle({
           approvalId: pending.decisionId,
           outcome: "expired",
           chosenId: null,
@@ -412,7 +412,7 @@ export class SessionCoordinator {
     actionId: string,
     options?: { now?: Date },
   ): Promise<AnswerDecisionResult> {
-    const found = this.approvalStore.findByChoiceId(actionId);
+    const found = await this.approvalStore.findByChoiceId(actionId);
     if (!found) {
       throw new NoSuchDecisionError(actionId);
     }
@@ -534,13 +534,13 @@ export class SessionCoordinator {
     return ask;
   }
 
-  private askVoiceApproval(
+  private async askVoiceApproval(
     conversationId: string,
     request: VoiceApprovalRequest,
   ): Promise<{ outcome: ApprovalOutcome; decisionId: string | null }> {
     const turn = this.voiceLive.get(conversationId);
     if (this.closed || !turn || request.signal?.aborted) {
-      return Promise.resolve({ outcome: "expired", decisionId: null });
+      return { outcome: "expired", decisionId: null };
     }
 
     const group = request.group ?? groupFromToolName(request.tool);
@@ -548,7 +548,7 @@ export class SessionCoordinator {
       { id: mintOpaqueChoiceId(), label: "Go ahead", stance: "affirm", approves: true },
       { id: mintOpaqueChoiceId(), label: "Not this one", stance: "quiet", approves: false },
     ];
-    const record = this.approvalStore.create({
+    const record = await this.approvalStore.create({
       mode: "blocking",
       tool: request.tool,
       capability: capabilityFor(request.tool),
@@ -580,9 +580,9 @@ export class SessionCoordinator {
 
     return new Promise((resolve) => {
       const onAbort = () =>
-        this.settleVoiceApproval(record.id, "expired", "Cancelled before answer — nothing was written.");
+        void this.settleVoiceApproval(record.id, "expired", "Cancelled before answer — nothing was written.");
       const timer = setTimeout(
-        () => this.settleVoiceApproval(record.id, "expired", "No answer — nothing was written."),
+        () => void this.settleVoiceApproval(record.id, "expired", "No answer — nothing was written."),
         this.approvalTimeoutMs,
       );
       timer.unref?.();
@@ -601,7 +601,7 @@ export class SessionCoordinator {
    * End a waiting voice approval. With `note`, also writes the outcome down
    * (a timeout or a cancel); an answered one was settled by its answer.
    */
-  private settleVoiceApproval(decisionId: string, outcome: ApprovalOutcome, note?: string): void {
+  private async settleVoiceApproval(decisionId: string, outcome: ApprovalOutcome, note?: string): Promise<void> {
     const waiter = this.voiceWaiters.get(decisionId);
     if (!waiter) return;
     this.voiceWaiters.delete(decisionId);
@@ -610,7 +610,7 @@ export class SessionCoordinator {
 
     if (note) {
       try {
-        this.approvalStore.settle({
+        await this.approvalStore.settle({
           approvalId: decisionId, outcome, chosenId: null, settledNote: note, now: new Date(),
         });
       } catch (error) {
@@ -631,22 +631,22 @@ export class SessionCoordinator {
   }
 
   /** What became of a voice write a person allowed: the transcript's outcome line. */
-  recordVoiceExecution(
+  async recordVoiceExecution(
     decisionId: string,
     tool: string,
     result: { ok: boolean; error?: string; durationMs: number },
-  ): void {
+  ): Promise<void> {
     const called = displayName(tool);
     try {
       if (result.ok) {
-        this.approvalStore.recordExecution(
+        await this.approvalStore.recordExecution(
           decisionId,
           { status: "ok", durationMs: result.durationMs },
           `${called} ran and finished.`,
         );
       } else {
         const error = result.error ?? "unknown error";
-        this.approvalStore.recordExecution(
+        await this.approvalStore.recordExecution(
           decisionId,
           { status: "failed", error, durationMs: result.durationMs },
           `${called} was allowed and failed: ${error}`,
@@ -674,7 +674,7 @@ export class SessionCoordinator {
   endVoiceTurn(conversationId: string, options: { announce?: boolean } = {}): void {
     for (const [decisionId, waiter] of [...this.voiceWaiters]) {
       if (waiter.conversationId !== conversationId) continue;
-      this.settleVoiceApproval(decisionId, "expired", "The voice turn ended — nothing was written.");
+      void this.settleVoiceApproval(decisionId, "expired", "The voice turn ended — nothing was written.");
     }
     const had = this.voiceLive.delete(conversationId);
     if (!had && !options.announce) return;
@@ -697,7 +697,7 @@ export class SessionCoordinator {
   async close(): Promise<void> {
     this.closed = true;
     for (const decisionId of [...this.voiceWaiters.keys()]) {
-      this.settleVoiceApproval(decisionId, "expired", "The server stopped — nothing was written.");
+      await this.settleVoiceApproval(decisionId, "expired", "The server stopped — nothing was written.");
     }
     this.voiceLive.clear();
     for (const entry of [...this.entries.values()]) {
@@ -733,7 +733,7 @@ export class SessionCoordinator {
     if (record.scope?.voice === true) {
       if (!this.voiceWaiters.has(record.id)) {
         try {
-          this.approvalStore.settle({
+          await this.approvalStore.settle({
             approvalId: record.id,
             outcome: "expired",
             chosenId: null,
@@ -745,16 +745,16 @@ export class SessionCoordinator {
         }
         throw new NotWaitingError(record.id);
       }
-      this.approvalStore.settle({
+      await this.approvalStore.settle({
         approvalId: record.id, outcome, chosenId: choice.id, settledNote, now,
       });
-      this.settleVoiceApproval(record.id, outcome);
+      await this.settleVoiceApproval(record.id, outcome);
       return { decisionId: record.id, outcome, resumed: true };
     }
 
     // Atomically settle in SQLite BEFORE any await so concurrent double-clicks
     // cannot both pass the open check.
-    this.approvalStore.settle({
+    await this.approvalStore.settle({
       approvalId: record.id,
       outcome,
       chosenId: choice.id,
@@ -842,8 +842,8 @@ export class SessionCoordinator {
     const rechecked = await this.broker.recheckAndAuthorize({
       choiceId: actionId,
       now,
-      resolvePermission: (toolName, _capability, latestRecord) =>
-        this.resolveLivePermission(toolName, latestRecord),
+      resolvePermission: async (toolName, _capability, latestRecord) =>
+        await this.resolveLivePermission(toolName, latestRecord),
       resolveTool: async (toolName) => {
         const tool = await this.resolveExecutableTool(toolName, conversationId);
         if (!tool) return undefined;
@@ -925,11 +925,11 @@ export class SessionCoordinator {
     }
   }
 
-  private resolveLivePermission(toolName: string, record: ApprovalRecord): PermissionMode {
+  private async resolveLivePermission(toolName: string, record: ApprovalRecord): Promise<PermissionMode> {
     const personRules: PermissionRules | undefined =
       this.providedHarness?.settings.approvals.rules ?? this.defaultHarness?.settings.approvals.rules;
 
-    const globalRows = this.db
+    const globalRows = await this.db
       .select({
         capability: s.workflowPermissions.capability,
         mode: s.workflowPermissions.mode,
@@ -940,8 +940,7 @@ export class SessionCoordinator {
           isNull(s.workflowPermissions.workflowId),
           isNull(s.workflowPermissions.retiredAt),
         ),
-      )
-      .all();
+      );
 
     const globalRules: Record<string, PermissionMode> = {};
     for (const row of globalRows) {
@@ -952,7 +951,7 @@ export class SessionCoordinator {
     const workflowId =
       typeof record.scope?.workflowId === "string" ? record.scope.workflowId : undefined;
     if (workflowId) {
-      const wfRows = this.db
+      const wfRows = await this.db
         .select({
           capability: s.workflowPermissions.capability,
           mode: s.workflowPermissions.mode,
@@ -963,8 +962,7 @@ export class SessionCoordinator {
             eq(s.workflowPermissions.workflowId, workflowId),
             isNull(s.workflowPermissions.retiredAt),
           ),
-        )
-        .all();
+        );
       workflowRules = {};
       for (const row of wfRows) {
         workflowRules[row.capability] = row.mode;
@@ -1108,7 +1106,7 @@ export class SessionCoordinator {
       abortOnWriteQuarantine: baseProfile.abortOnWriteQuarantine ?? true,
       onToolSettled: async (info) => {
         await baseProfile.onToolSettled?.(info);
-        this.handleToolSettled(entry, info);
+        await this.handleToolSettled(entry, info);
       },
       ...(baseProfile.subagentApproval === "defer" && !baseProfile.onSubagentDefer
         ? {
@@ -1146,7 +1144,7 @@ export class SessionCoordinator {
     return entry;
   }
 
-  private runSessionTurn(
+  private async runSessionTurn(
     entry: ConversationEntry,
     execute: (onEvent: (event: AGUIEvent) => void, signal: AbortSignal) => Promise<string>,
   ): Promise<void> {
@@ -1156,22 +1154,47 @@ export class SessionCoordinator {
     entry.inFlightCount++;
     // Chat goes first: while a turn runs here, the worker's workflow queue
     // claims nothing new. Never allowed to fail the turn it is making room for.
-    this.chatHold(entry.conversationId, true);
+    // Not awaited here: `execute` below must still be called before any await.
+    const held = this.chatHold(entry.conversationId, true);
 
     const bufferedTerminal: ChatEvent[] = [];
+
+    // Events are translated as they arrive, except from an interrupt on: its
+    // approval rows are written to the database first, so the approval the
+    // screen is sent names the stored decision and its real choice ids. That
+    // write is asynchronous, so the interrupt event and everything after it
+    // queue behind it, in order.
+    let deferred: Promise<void> | null = null;
 
     const onEvent = (aguiEvent: AGUIEvent) => {
       if (entry.closed) return;
 
       this.trackSubagentLifecycle(entry, aguiEvent);
 
-      if (
-        aguiEvent.type === EventType.RUN_FINISHED &&
-        aguiEvent.outcome?.type === "interrupt"
-      ) {
-        this.prepareBlockingApprovals(entry, aguiEvent.outcome.interrupts);
+      const interrupts =
+        aguiEvent.type === EventType.RUN_FINISHED && aguiEvent.outcome?.type === "interrupt"
+          ? aguiEvent.outcome.interrupts
+          : null;
+      if (!interrupts && !deferred) {
+        translate(aguiEvent);
+        return;
       }
+      deferred = (deferred ?? Promise.resolve()).then(async () => {
+        if (interrupts) {
+          try {
+            await this.prepareBlockingApprovals(entry, interrupts);
+          } catch (error) {
+            log.warn("could not record a blocking approval", {
+              conversationId: entry.conversationId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        if (!entry.closed) translate(aguiEvent);
+      });
+    };
 
+    const translate = (aguiEvent: AGUIEvent) => {
       const rawEvents = entry.translator.push(aguiEvent);
       if (!rawEvents.length) return;
 
@@ -1222,10 +1245,12 @@ export class SessionCoordinator {
           }
         },
       )
-      .finally(() => {
+      .finally(async () => {
+        if (deferred) await deferred;
         entry.activeAborts.delete(abort);
         entry.inFlightCount--;
-        if (entry.inFlightCount <= 0) this.chatHold(entry.conversationId, false);
+        await held;
+        if (entry.inFlightCount <= 0) await this.chatHold(entry.conversationId, false);
         if (!entry.closed && bufferedTerminal.length) {
           this.broadcast(entry.conversationId, bufferedTerminal);
         }
@@ -1233,10 +1258,10 @@ export class SessionCoordinator {
       });
   }
 
-  private chatHold(conversationId: string, hold: boolean): void {
+  private async chatHold(conversationId: string, hold: boolean): Promise<void> {
     try {
-      if (hold) holdForChat(this.db, conversationId);
-      else releaseForChat(this.db, conversationId);
+      if (hold) await holdForChat(this.db, conversationId);
+      else await releaseForChat(this.db, conversationId);
     } catch (error) {
       log.warn("could not mark the chat turn for the workflow queue", {
         conversationId,
@@ -1291,10 +1316,10 @@ export class SessionCoordinator {
     }
   }
 
-  private prepareBlockingApprovals(
+  private async prepareBlockingApprovals(
     entry: ConversationEntry,
     interrupts: readonly Interrupt[],
-  ): void {
+  ): Promise<void> {
     const snap = entry.translator.snapshot();
     const said = snap?.said.at(-1)?.trim() || snap?.streamingText.trim() || undefined;
     const pendingById = new Map(
@@ -1322,7 +1347,7 @@ export class SessionCoordinator {
         { id: mintOpaqueChoiceId(), label: "Not this one", stance: "quiet", approves: false },
       ];
 
-      const record = this.approvalStore.create({
+      const record = await this.approvalStore.create({
         mode: "blocking",
         tool,
         capability,
@@ -1338,7 +1363,7 @@ export class SessionCoordinator {
           interruptId: interrupt.id,
           toolCallId,
         },
-        expiresAt: new Date(Date.now() + this.approvalTimeoutMs).toISOString(),
+        expiresAt: new Date(new Date().getTime() + this.approvalTimeoutMs).toISOString(),
       });
 
       const pendingApproval: PendingBlockingApproval = {
@@ -1377,7 +1402,7 @@ export class SessionCoordinator {
     if (!pending || pending.decisionId !== decisionId) return;
 
     try {
-      this.approvalStore.settle({
+      await this.approvalStore.settle({
         approvalId: decisionId,
         outcome: "expired",
         chosenId: null,
@@ -1461,7 +1486,7 @@ export class SessionCoordinator {
     return verdict;
   }
 
-  private handleToolSettled(entry: ConversationEntry, info: ToolSettledInfo): void {
+  private async handleToolSettled(entry: ConversationEntry, info: ToolSettledInfo): Promise<void> {
     const decisionId = entry.decisionIdByToolCallId.get(info.toolCallId);
     if (!decisionId) return;
     entry.decisionIdByToolCallId.delete(info.toolCallId);
@@ -1471,7 +1496,7 @@ export class SessionCoordinator {
 
     const called = displayName(info.tool);
     if (info.responseQuarantined || info.outcome.quarantined) {
-      this.approvalStore.recordExecution(
+      await this.approvalStore.recordExecution(
         decisionId,
         { status: "response_quarantined", durationMs: info.durationMs },
         `${called} ran and finished, but its response was quarantined.`,
@@ -1480,7 +1505,7 @@ export class SessionCoordinator {
     }
 
     if (info.outcome.ok) {
-      this.approvalStore.recordExecution(
+      await this.approvalStore.recordExecution(
         decisionId,
         { status: "ok", durationMs: info.durationMs },
         `${called} ran and finished.`,
@@ -1489,7 +1514,7 @@ export class SessionCoordinator {
     }
 
     const errText = info.outcome.error ?? info.outcome.output;
-    this.approvalStore.recordExecution(
+    await this.approvalStore.recordExecution(
       decisionId,
       { status: "failed", error: errText, durationMs: info.durationMs },
       `${called} was allowed and failed: ${errText}`,

@@ -19,21 +19,24 @@ import { and, asc, eq, gt, isNull, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { ulid, type Db } from "../db";
 import * as s from "../db/schema";
-
 export const DEFAULT_HOLD_MINUTES = 6 * 60;
 export const MAX_HOLD_MINUTES = 24 * 60;
-
 export const holdRequestSchema = z.object({
   holder: z.string().trim().min(1).max(80).regex(/^[\w.:@-]+$/, "letters, digits and . _ : @ - only"),
   reason: z.string().trim().max(200).optional(),
-  minutes: z.number().int().min(1).max(MAX_HOLD_MINUTES).default(DEFAULT_HOLD_MINUTES),
+  minutes: z.number().int().min(1).max(MAX_HOLD_MINUTES).default(DEFAULT_HOLD_MINUTES)
 });
-
-export const releaseRequestSchema = z.object({ holder: holdRequestSchema.shape.holder });
-
+export const releaseRequestSchema = z.object({
+  holder: holdRequestSchema.shape.holder
+});
 export interface InferenceHoldStatus {
   held: boolean;
-  holds: { holder: string; reason: string | null; since: string; expiresAt: string }[];
+  holds: {
+    holder: string;
+    reason: string | null;
+    since: string;
+    expiresAt: string;
+  }[];
   /** Runs written down and not yet started: during a hold, the ones waiting for it to lift. */
   queued: number;
 }
@@ -42,14 +45,8 @@ export interface InferenceHoldStatus {
 const CHAT_HOLDER = "chat:";
 
 /** The holds that are still live: not released and not expired. Chat's own are left out. */
-function liveHolds(db: Db, now: Date) {
-  return db
-    .select()
-    .from(s.inferenceHolds)
-    .where(and(isNull(s.inferenceHolds.releasedAt), gt(s.inferenceHolds.expiresAt, now)))
-    .orderBy(asc(s.inferenceHolds.createdAt))
-    .all()
-    .filter((hold) => !hold.holder.startsWith(CHAT_HOLDER));
+async function liveHolds(db: Db, now: Date) {
+  return (await db.select().from(s.inferenceHolds).where(and(isNull(s.inferenceHolds.releasedAt), gt(s.inferenceHolds.expiresAt, now))).orderBy(asc(s.inferenceHolds.createdAt))).filter(hold => !hold.holder.startsWith(CHAT_HOLDER));
 }
 
 /**
@@ -67,45 +64,42 @@ const CHAT_HOLD_MINUTES = 10;
  * mid-call finish that call. This is its own kind of hold, told apart from
  * the ones another project takes: `inferenceHeld` does not see it.
  */
-export function holdForChat(db: Db, conversationId: string, now: Date = new Date()): void {
-  holdInference(db, { holder: `${CHAT_HOLDER}${conversationId}`, reason: "a chat turn is running", minutes: CHAT_HOLD_MINUTES }, now);
+export async function holdForChat(db: Db, conversationId: string, now: Date = new Date()): Promise<void> {
+  await holdInference(db, {
+    holder: `${CHAT_HOLDER}${conversationId}`,
+    reason: "a chat turn is running",
+    minutes: CHAT_HOLD_MINUTES
+  }, now);
 }
-
-export function releaseForChat(db: Db, conversationId: string, now: Date = new Date()): void {
-  releaseInference(db, `${CHAT_HOLDER}${conversationId}`, now);
+export async function releaseForChat(db: Db, conversationId: string, now: Date = new Date()): Promise<void> {
+  await releaseInference(db, `${CHAT_HOLDER}${conversationId}`, now);
 }
 
 /** Whether any conversation has a turn running. */
-export function chatBusy(db: Db, now: Date = new Date()): boolean {
-  return db
-    .select({ holder: s.inferenceHolds.holder })
-    .from(s.inferenceHolds)
-    .where(and(isNull(s.inferenceHolds.releasedAt), gt(s.inferenceHolds.expiresAt, now)))
-    .all()
-    .some((hold) => hold.holder.startsWith(CHAT_HOLDER));
+export async function chatBusy(db: Db, now: Date = new Date()): Promise<boolean> {
+  return (await db.select({
+    holder: s.inferenceHolds.holder
+  }).from(s.inferenceHolds).where(and(isNull(s.inferenceHolds.releasedAt), gt(s.inferenceHolds.expiresAt, now)))).some(hold => hold.holder.startsWith(CHAT_HOLDER));
 }
 
 /** Whether workflow inference should wait. */
-export function inferenceHeld(db: Db, now: Date = new Date()): boolean {
-  return liveHolds(db, now).length > 0;
+export async function inferenceHeld(db: Db, now: Date = new Date()): Promise<boolean> {
+  return (await liveHolds(db, now)).length > 0;
 }
-
-export function inferenceStatus(db: Db, now: Date = new Date()): InferenceHoldStatus {
-  const holds = liveHolds(db, now);
-  const [queued] = db
-    .select({ n: sql<number>`count(*)` })
-    .from(s.workflowRuns)
-    .where(eq(s.workflowRuns.state, "queued"))
-    .all();
+export async function inferenceStatus(db: Db, now: Date = new Date()): Promise<InferenceHoldStatus> {
+  const holds = await liveHolds(db, now);
+  const [queued] = await db.select({
+    n: sql<number>`count(*)::int`
+  }).from(s.workflowRuns).where(eq(s.workflowRuns.state, "queued"));
   return {
     held: holds.length > 0,
-    holds: holds.map((hold) => ({
+    holds: holds.map(hold => ({
       holder: hold.holder,
       reason: hold.reason,
       since: hold.createdAt.toISOString(),
-      expiresAt: hold.expiresAt.toISOString(),
+      expiresAt: hold.expiresAt.toISOString()
     })),
-    queued: queued?.n ?? 0,
+    queued: queued?.n ?? 0
   };
 }
 
@@ -115,44 +109,47 @@ export function inferenceStatus(db: Db, now: Date = new Date()): InferenceHoldSt
  * Renewing rather than refusing makes the call safe to repeat, so a long eval
  * can simply hold again every few hours to keep its slot.
  */
-export function holdInference(
-  db: Db,
-  request: z.input<typeof holdRequestSchema>,
-  now: Date = new Date(),
-): InferenceHoldStatus {
-  const { holder, reason, minutes } = holdRequestSchema.parse(request);
+export async function holdInference(db: Db, request: z.input<typeof holdRequestSchema>, now: Date = new Date()): Promise<InferenceHoldStatus> {
+  const {
+    holder,
+    reason,
+    minutes
+  } = holdRequestSchema.parse(request);
   const expiresAt = new Date(now.getTime() + minutes * 60_000);
-  db.transaction((t) => {
+  await db.transaction(async t => {
     // A lapsed hold still occupies the holder's unique slot until it is closed.
-    t.update(s.inferenceHolds)
-      .set({ releasedAt: now })
-      .where(and(eq(s.inferenceHolds.holder, holder), isNull(s.inferenceHolds.releasedAt), lte(s.inferenceHolds.expiresAt, now)))
-      .run();
-    const [current] = t
-      .select({ id: s.inferenceHolds.id })
-      .from(s.inferenceHolds)
-      .where(and(eq(s.inferenceHolds.holder, holder), isNull(s.inferenceHolds.releasedAt)))
-      .limit(1)
-      .all();
+    await t.update(s.inferenceHolds).set({
+      releasedAt: now
+    }).where(and(eq(s.inferenceHolds.holder, holder), isNull(s.inferenceHolds.releasedAt), lte(s.inferenceHolds.expiresAt, now)));
+    const [current] = await t.select({
+      id: s.inferenceHolds.id
+    }).from(s.inferenceHolds).where(and(eq(s.inferenceHolds.holder, holder), isNull(s.inferenceHolds.releasedAt))).limit(1);
     if (current) {
-      t.update(s.inferenceHolds)
-        .set({ expiresAt, ...(reason !== undefined ? { reason } : {}) })
-        .where(eq(s.inferenceHolds.id, current.id))
-        .run();
+      await t.update(s.inferenceHolds).set({
+        expiresAt,
+        ...(reason !== undefined ? {
+          reason
+        } : {})
+      }).where(eq(s.inferenceHolds.id, current.id));
     } else {
-      t.insert(s.inferenceHolds)
-        .values({ id: ulid(now.getTime()), holder, reason: reason ?? null, createdAt: now, expiresAt })
-        .run();
+      await t.insert(s.inferenceHolds).values({
+        id: ulid(now.getTime()),
+        holder,
+        reason: reason ?? null,
+        createdAt: now,
+        expiresAt
+      });
     }
   });
   return inferenceStatus(db, now);
 }
 
 /** Release this holder's hold. Releasing one that is not held is not an error. */
-export function releaseInference(db: Db, holder: string, now: Date = new Date()): InferenceHoldStatus {
-  db.update(s.inferenceHolds)
-    .set({ releasedAt: now })
-    .where(and(eq(s.inferenceHolds.holder, releaseRequestSchema.parse({ holder }).holder), isNull(s.inferenceHolds.releasedAt)))
-    .run();
+export async function releaseInference(db: Db, holder: string, now: Date = new Date()): Promise<InferenceHoldStatus> {
+  await db.update(s.inferenceHolds).set({
+    releasedAt: now
+  }).where(and(eq(s.inferenceHolds.holder, releaseRequestSchema.parse({
+    holder
+  }).holder), isNull(s.inferenceHolds.releasedAt)));
   return inferenceStatus(db, now);
 }

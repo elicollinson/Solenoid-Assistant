@@ -28,7 +28,9 @@ import OpenAI from "openai";
 import sharp from "sharp";
 import { z } from "zod";
 import { privateSourceContext } from "../core/privateSourceContext";
-import { initDb, type Db } from "../db";
+import { type Db } from "../db";
+import { rawRun } from "../db/raw";
+import { createTestDb } from "../db/test";
 import { assetPath, candidate, stagePhoto } from "../sources/assets";
 import { consumeScreenshot, modelUnavailable } from "../sources/consumer";
 import { digest } from "../sources/store";
@@ -507,7 +509,8 @@ describe("sources/consumer outage detection for solenoid-engine errors", () => {
     process.env.SOURCE_ASSET_DIR = join(tempDir, "assets");
     process.env.SOURCE_STAGING_DIR = join(tempDir, "staging");
 
-    const db: Db = initDb(join(tempDir, "consumer.db"));
+    const t = await createTestDb("vision-consumer");
+    const db: Db = t.db;
     try {
       const hash = digest(pngBytes);
       const photo = {
@@ -519,34 +522,34 @@ describe("sources/consumer outage detection for solenoid-engine errors", () => {
         hash,
       };
       await stagePhoto(photo, pngBytes, db);
-      expect(candidate(hash, db)).toMatchObject({ status: "pending", attempts: 0 });
+      expect(await candidate(hash, db)).toMatchObject({ status: "pending", attempts: 0 });
 
       // 1. Direct ProviderStalledError must NOT consume an attempt.
       await consumeScreenshot(db, async () => {
         throw new ProviderStalledError("first_byte", 300_000, "omlx");
       });
-      expect(candidate(hash, db)).toMatchObject({ status: "failed", attempts: 0 });
-      expect(candidate(hash, db)!.retry_at).toBeGreaterThan(Date.now());
+      expect(await candidate(hash, db)).toMatchObject({ status: "failed", attempts: 0 });
+      expect((await candidate(hash, db))!.retry_at.getTime()).toBeGreaterThan(Date.now());
       expect(await stat(assetPath(hash, ".png", true))).toBeTruthy();
 
       // 2. Wrapped engine route failure caused by idle stall must NOT consume an attempt.
-      db.$client.query("UPDATE source_candidates SET retry_at=0 WHERE hash=?").run(hash);
+      await rawRun(db, "UPDATE source_candidates SET retry_at=? WHERE hash=?", [new Date(0), hash]);
       await consumeScreenshot(db, async () => {
         throw new AgentRunError("All routes failed", {
           cause: new ProviderStalledError("idle", 60_000, "omlx"),
         });
       });
-      expect(candidate(hash, db)).toMatchObject({ status: "failed", attempts: 0 });
-      expect(candidate(hash, db)!.retry_at).toBeGreaterThan(Date.now());
+      expect(await candidate(hash, db)).toMatchObject({ status: "failed", attempts: 0 });
+      expect((await candidate(hash, db))!.retry_at.getTime()).toBeGreaterThan(Date.now());
 
       // 3. Genuine non-outage error MUST increment attempts so broken inputs cannot loop forever.
-      db.$client.query("UPDATE source_candidates SET retry_at=0 WHERE hash=?").run(hash);
+      await rawRun(db, "UPDATE source_candidates SET retry_at=? WHERE hash=?", [new Date(0), hash]);
       await consumeScreenshot(db, async () => {
         throw new AgentRunError("Structured output failed validation");
       });
-      expect(candidate(hash, db)).toMatchObject({ status: "failed", attempts: 1 });
+      expect(await candidate(hash, db)).toMatchObject({ status: "failed", attempts: 1 });
     } finally {
-      db.$client.close();
+      await t.teardown();
     }
   });
 });

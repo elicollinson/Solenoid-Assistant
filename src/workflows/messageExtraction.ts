@@ -62,7 +62,7 @@ export interface MessageExtractionDependencies {
   okfManager?: Agent;
   retrieveMessages?: (
     params: MessageExtractionParams,
-  ) => TrustedMessageWindowResult;
+  ) => Promise<TrustedMessageWindowResult>;
 }
 
 const NEVER_ABORTED = new AbortController().signal;
@@ -157,7 +157,7 @@ export async function extractMessages(
   const signal = dependencies.signal ?? NEVER_ABORTED;
   ensureActive(signal);
   // Take one chronological snapshot so a long run cannot shift its own window.
-  const retrieved = (dependencies.retrieveMessages ?? readAllTrustedMessageWindow)(params);
+  const retrieved = await (dependencies.retrieveMessages ?? readAllTrustedMessageWindow)(params);
   ensureActive(signal);
   const grouped = groupConversations(retrieved.messages);
   const result: MessageExtractionResult = {

@@ -1,5 +1,6 @@
 // Offline adapter for the saved historical collection snapshot. No network access.
 import { z } from "zod";
+import { sameJson } from "../../utils/sameJson";
 import { and, eq } from "drizzle-orm";
 import { ulid, type Db } from "../index";
 import * as s from "../schema";
@@ -20,15 +21,15 @@ function fileUrl(value: unknown): string {
   const obj = value as { external?: { url?: string }; file?: { url?: string } } | null;
   return obj?.external?.url ?? obj?.file?.url ?? "";
 }
-export function importCollectionSnapshot(db: Db, raw: unknown) {
+export async function importCollectionSnapshot(db: Db, raw: unknown): Promise<{ records: number; imported: number; skipped: number; verified: number }> {
   const snapshot = collectionSnapshotSchema.parse(raw);
   let created = 0, skipped = 0;
-  db.transaction((tx) => {
+  await db.transaction(async (tx) => {
     for (const entry of snapshot.records) {
       const page = entry.page;
-      const receipt = tx.select().from(s.collectionImports).where(eq(s.collectionImports.pageId, page.id)).get();
+      const receipt = (await tx.select().from(s.collectionImports).where(eq(s.collectionImports.pageId, page.id)))[0];
       if (receipt) {
-        if (JSON.stringify(receipt.payload) !== JSON.stringify(entry)) throw new Error(`Previously imported Notion page ${page.id} differs from this snapshot; import rolled back`);
+        if (!sameJson(receipt.payload, entry)) throw new Error(`Previously imported Notion page ${page.id} differs from this snapshot; import rolled back`);
         skipped++;
         continue;
       }
@@ -46,23 +47,26 @@ export function importCollectionSnapshot(db: Db, raw: unknown) {
       if (parsed) parsed.hash = "";
       // Without a source URL, do not conflate same-title historical records.
       const identity = parsed ? `url:${parsed.href}` : `notion:${page.id}`;
-      const existing = tx.select().from(s.collectionItems).where(and(eq(s.collectionItems.collection, entry.collection), eq(s.collectionItems.identity, identity))).get();
+      const existing = (await tx.select().from(s.collectionItems).where(and(eq(s.collectionItems.collection, entry.collection), eq(s.collectionItems.identity, identity))))[0];
       const itemId = existing?.id ?? ulid();
-      if (!existing) tx.insert(s.collectionItems).values({
+      if (!existing) await tx.insert(s.collectionItems).values({
         id: itemId, identity, collection: entry.collection, name,
         type: ({ book: "Book", movie: "Movie", tv: "TV Show", game: "Game", music: "Music" } satisfies Record<Collection, string>)[entry.collection],
         description, url, coverImageUrl, createdAt: now, updatedAt: now,
-      }).run();
-      tx.insert(s.collectionImports).values({ pageId: page.id, itemId, pageUrl: page.url, payload: entry, importedAt: now }).run();
+      });
+      await tx.insert(s.collectionImports).values({ pageId: page.id, itemId, pageUrl: page.url, payload: entry, importedAt: now });
       created++;
     }
   });
   // Verify every source receipt, including rows skipped on repeat imports.
-  const verified = snapshot.records.filter((entry) => {
-    const stored = db.select().from(s.collectionImports).where(eq(s.collectionImports.pageId, entry.page.id)).get();
-    return stored && JSON.stringify(stored.payload) === JSON.stringify(entry);
-  }).length;
+  const verified = (
+    await Promise.all(
+      snapshot.records.map(async (entry) => {
+        const stored = (await db.select().from(s.collectionImports).where(eq(s.collectionImports.pageId, entry.page.id)))[0];
+        return stored && sameJson(stored.payload, entry);
+      }),
+    )
+  ).filter(Boolean).length;
   if (verified !== snapshot.records.length) throw new Error("Import verification failed: a previously imported record differs from this snapshot; its original data and user edits were preserved");
   return { records: snapshot.records.length, imported: created, skipped, verified };
 }
-

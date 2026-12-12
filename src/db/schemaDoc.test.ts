@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { sqliteTable, text, integer } from "drizzle-orm/sqlite-core";
+import { pgTable, text, integer } from "drizzle-orm/pg-core";
 import { describeTable, type ColumnNotes } from "./schemaDoc";
 import * as s from "./schema";
 
-const parent = sqliteTable("parent", { id: text().primaryKey() });
+const parent = pgTable("parent", { id: text().primaryKey() });
 
-const widget = sqliteTable("widget", {
+const widget = pgTable("widget", {
   id: text().primaryKey().references(() => parent.id),
   title: text().notNull(),
   status: text({ enum: ["open", "closed"] }).notNull().default("open"),

@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatMessage, ChatOptions, ChatProvider } from "@elicollinson/solenoid-engine";
 import { eq } from "drizzle-orm";
-import { createDb, runMigrations, ulid, type Db } from "../../db";
+import { ulid, type Db } from "../../db";
+import { createTestDb } from "../../db/test";
 import * as s from "../../db/schema";
 import { ensureBuiltinSkills } from "../../db/skills";
 import { assetPath } from "../../sources/assets";
@@ -78,14 +79,15 @@ export interface TestWorld {
   dir: string;
   model: ScriptedModel;
   runtime: WorkflowRuntime;
-  workflow: typeof s.workflows.$inferSelect;
+  /** The screenshot-ingestion row as it stands now: read each time, since approving and editing change it. */
+  workflow(): Promise<typeof s.workflows.$inferSelect>;
   notified: Array<{ id: string; title: string }>;
   /** Put a collected screenshot in the source store, captured `hoursAgo` before `now`. */
-  addScreenshot(uuid: string, hoursAgo?: number): void;
+  addScreenshot(uuid: string, hoursAgo?: number): Promise<void>;
   /** Ask for a run of screenshot-ingestion and let the queue come to rest. */
   run(args?: Record<string, unknown>): Promise<string>;
   /** The run row the screen draws. */
-  runRow(runId: string): typeof s.workflowRuns.$inferSelect;
+  runRow(runId: string): Promise<typeof s.workflowRuns.$inferSelect>;
   close(): Promise<void>;
 }
 
@@ -97,13 +99,13 @@ export const NOW = new Date("2026-11-30T15:00:00Z");
  * any row, since every catalogued workflow ships with a permission already
  * seeded and counts of them would be counting that.
  */
-export function addPlainWorkflow(db: Db, slug: string, now: Date = new Date()): string {
+export async function addPlainWorkflow(db: Db, slug: string, now: Date = new Date()): Promise<string> {
   const id = ulid(now.getTime());
-  db.insert(s.entities).values({ id, kind: "workflow", createdAt: now, updatedAt: now }).run();
-  db.insert(s.workflows).values({ id, slug, name: slug, triggerKind: "schedule", createdAt: now }).run();
-  db.insert(s.workflowSchedules)
+  await db.insert(s.entities).values({ id, kind: "workflow", createdAt: now, updatedAt: now });
+  await db.insert(s.workflows).values({ id, slug, name: slug, triggerKind: "schedule", createdAt: now });
+  await db.insert(s.workflowSchedules)
     .values({ id: ulid(now.getTime()), workflowId: id, rrule: "FREQ=DAILY;BYHOUR=7;BYMINUTE=0", label: "Daily, 07:00", enabled: true })
-    .run();
+    ;
   return id;
 }
 
@@ -117,11 +119,11 @@ export async function testWorld(options: Partial<WorkflowRuntimeOptions> = {}): 
   process.env.SOURCE_ASSET_DIR = join(dir, "assets");
   mkdirSync(process.env.SOURCE_ASSET_DIR, { recursive: true });
 
-  const db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  syncWorkflowCatalog(db, NOW);
-  ensureBuiltinSkills(db, NOW);
-  linkCatalogSkills(db, NOW);
+  const t = await createTestDb("workflows-v2-world");
+  const db = t.db;
+  await syncWorkflowCatalog(db, NOW);
+  await ensureBuiltinSkills(db, NOW);
+  await linkCatalogSkills(db, NOW);
 
   const model = new ScriptedModel();
   const notified: TestWorld["notified"] = [];
@@ -135,37 +137,39 @@ export async function testWorld(options: Partial<WorkflowRuntimeOptions> = {}): 
     ...options,
   });
 
-  const workflow = () => db.select().from(s.workflows).where(eq(s.workflows.slug, "screenshot-ingestion")).get()!;
+  const workflow = async () => (await db.select().from(s.workflows).where(eq(s.workflows.slug, "screenshot-ingestion")))[0]!;
   const ids: string[] = [];
+  let closed = false;
 
   return {
     db,
     dir,
     model,
     runtime,
-    get workflow() {
-      return workflow();
-    },
+    workflow,
     notified,
-    addScreenshot(uuid, hoursAgo = 1) {
+    async addScreenshot(uuid, hoursAgo = 1) {
       // Each screenshot is its own bytes, so each has its own hash.
       const bytes = Buffer.concat([PIXEL, Buffer.from(uuid)]);
       const hash = createHash("sha256").update(bytes).digest("hex");
       const date = new Date(NOW.getTime() - hoursAgo * 3600_000).toISOString();
       writeFileSync(assetPath(hash, ".png"), bytes);
-      putRecord("photos", uuid, { uuid, filename: `${uuid}.png`, date, width: 1, height: 1, hash, extension: ".png" }, date, db);
+      await putRecord("photos", uuid, { uuid, filename: `${uuid}.png`, date, width: 1, height: 1, hash, extension: ".png" }, date, db);
       ids.push(uuid);
-      completeInventory("photos", ids, "2026-01-01T00:00:00.000Z", NOW.toISOString(), db);
+      await completeInventory("photos", ids, "2026-01-01T00:00:00.000Z", NOW.toISOString(), db);
     },
     async run(args = { start: new Date(NOW.getTime() - 24 * 3600_000).toISOString(), end: NOW.toISOString() }) {
-      const { runId } = requestSkillRun(db, workflow(), args, { now: NOW });
+      const { runId } = await requestSkillRun(db, await workflow(), args, { now: NOW });
       await runtime.queue.idle();
       return runId;
     },
-    runRow: (runId) => db.select().from(s.workflowRuns).where(eq(s.workflowRuns.id, runId)).get()!,
+    runRow: async (runId) => (await db.select().from(s.workflowRuns).where(eq(s.workflowRuns.id, runId)))[0]!,
     async close() {
+      // A file's afterEach closes the last world again after a test that made none.
+      if (closed) return;
+      closed = true;
       await runtime.close();
-      db.$client.close();
+      await t.teardown();
       if (previousAssets === undefined) delete process.env.SOURCE_ASSET_DIR;
       else process.env.SOURCE_ASSET_DIR = previousAssets;
       rmSync(dir, { recursive: true, force: true });

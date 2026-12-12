@@ -7,17 +7,15 @@
 // group, and the briefing has no writing section for a model to read as an
 // offer. A write tool arriving here later should break this file.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createDb, runMigrations, ulid, type Db } from "../db";
+import { ulid, type Db } from "../db";
+import { createTestDb } from "../db/test";
 import * as s from "../db/schema";
 import type { AgentTool } from "../core/tools";
 import { readOnly, renderBriefing, type ToolGroup } from "../core/toolGroups";
 import { activityGroup } from "./activity";
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 let group: ToolGroup;
 
 /** Exercise a tool the way Agent.invokeTool does: validate at the boundary,
@@ -35,9 +33,9 @@ const toolNamed = (name: string): AgentTool => {
 const DAY = 86_400_000;
 const NOW = new Date("2026-08-28T12:00:00.000Z");
 
-function entity(kind: (typeof s.ENTITY_KIND)[number], at: Date): string {
+async function entity(kind: (typeof s.ENTITY_KIND)[number], at: Date): Promise<string> {
   const id = ulid(at.getTime());
-  db.insert(s.entities).values({ id, kind, createdAt: at, updatedAt: at }).run();
+  await db.insert(s.entities).values({ id, kind, createdAt: at, updatedAt: at });
   return id;
 }
 
@@ -46,9 +44,9 @@ function entity(kind: (typeof s.ENTITY_KIND)[number], at: Date): string {
  * shape every seeded entry has, because an entry with nothing behind it is not
  * a thing this product writes.
  */
-function seedEntry(over: Partial<typeof s.activityItems.$inferInsert> = {}, occurredAt = NOW): string {
-  const workflowId = entity("workflow", occurredAt);
-  db.insert(s.workflows)
+async function seedEntry(over: Partial<typeof s.activityItems.$inferInsert> = {}, occurredAt = NOW): Promise<string> {
+  const workflowId = await entity("workflow", occurredAt);
+  await db.insert(s.workflows)
     .values({
       id: workflowId,
       slug: `wf-${workflowId}`,
@@ -56,10 +54,10 @@ function seedEntry(over: Partial<typeof s.activityItems.$inferInsert> = {}, occu
       triggerKind: "on_demand",
       createdAt: occurredAt,
     })
-    .run();
+    ;
 
-  const runId = entity("workflow_run", occurredAt);
-  db.insert(s.workflowRuns)
+  const runId = await entity("workflow_run", occurredAt);
+  await db.insert(s.workflowRuns)
     .values({
       id: runId,
       workflowId,
@@ -72,10 +70,10 @@ function seedEntry(over: Partial<typeof s.activityItems.$inferInsert> = {}, occu
       startedAt: occurredAt,
       durationMs: 41_000,
     })
-    .run();
-  db.insert(s.runSteps)
+    ;
+  await db.insert(s.runSteps)
     .values({
-      id: entity("run_step", occurredAt),
+      id: await entity("run_step", occurredAt),
       runId,
       ordinal: 0,
       name: "gmail.draft",
@@ -85,11 +83,11 @@ function seedEntry(over: Partial<typeof s.activityItems.$inferInsert> = {}, occu
       toolName: "gmail.draft",
       durationMs: 1_900,
     })
-    .run();
+    ;
 
-  const itemId = entity("activity_item", occurredAt);
-  const decisionId = entity("decision", occurredAt);
-  db.insert(s.decisions)
+  const itemId = await entity("activity_item", occurredAt);
+  const decisionId = await entity("decision", occurredAt);
+  await db.insert(s.decisions)
     .values({
       id: decisionId,
       subjectId: itemId,
@@ -99,9 +97,9 @@ function seedEntry(over: Partial<typeof s.activityItems.$inferInsert> = {}, occu
       blocking: true,
       openedAt: occurredAt,
     })
-    .run();
+    ;
 
-  db.insert(s.activityItems)
+  await db.insert(s.activityItems)
     .values({
       id: itemId,
       occurredAt,
@@ -119,9 +117,9 @@ function seedEntry(over: Partial<typeof s.activityItems.$inferInsert> = {}, occu
       progressTotal: 11,
       ...over,
     })
-    .run();
+    ;
 
-  db.insert(s.narratives)
+  await db.insert(s.narratives)
     .values([
       {
         id: ulid(),
@@ -140,9 +138,9 @@ function seedEntry(over: Partial<typeof s.activityItems.$inferInsert> = {}, occu
         generatedAt: occurredAt,
       },
     ])
-    .run();
+    ;
 
-  db.insert(s.actions)
+  await db.insert(s.actions)
     .values({
       id: ulid(),
       subjectId: itemId,
@@ -154,21 +152,20 @@ function seedEntry(over: Partial<typeof s.activityItems.$inferInsert> = {}, occu
       effect: { tool: "gmail.send" },
       createdAt: occurredAt,
     })
-    .run();
+    ;
 
   return itemId;
 }
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "activity-tools-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+beforeEach(async () => {
+  const t = await createTestDb("activity-tools");
+  db = t.db;
+  teardown = t.teardown;
   group = activityGroup({ db });
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
 });
 
 describe("the group", () => {
@@ -242,25 +239,26 @@ describe("read-only", () => {
 
 describe("activity_list", () => {
   test("returns the feed newest first, with the first paragraph of each account", async () => {
-    const older = seedEntry({ title: "Q3 vendor reconciliation" }, new Date(NOW.getTime() - DAY));
-    const newer = seedEntry();
+    const older = await seedEntry({ title: "Q3 vendor reconciliation" }, new Date(NOW.getTime() - DAY));
+    const newer = await seedEntry();
 
     const out = await call(toolNamed("activity_list"));
+    const rows = await Promise.all(out.rows);
     expect(out.count).toBe(2);
-    expect(out.rows.map((r: any) => r.id)).toEqual([newer, older]);
-    expect(out.rows[0].account).toBe("I drafted a reply agreeing to the March 1 start.");
-    expect(out.rows[0].progress).toEqual({ value: 6, total: 11 });
+    expect(rows.map((r: any) => r.id)).toEqual([newer, older]);
+    expect(rows[0].account).toBe("I drafted a reply agreeing to the March 1 start.");
+    expect(rows[0].progress).toEqual({ value: 6, total: 11 });
   });
 
   test("leaves out what the person cleared away, unless asked", async () => {
-    seedEntry({ dismissedAt: NOW });
+    await seedEntry({ dismissedAt: NOW });
     expect((await call(toolNamed("activity_list"))).count).toBe(0);
     expect((await call(toolNamed("activity_list"), { includeDismissed: true })).count).toBe(1);
   });
 
   test("filters by state, by unread and by window", async () => {
-    seedEntry({ state: "done", readAt: NOW }, new Date(NOW.getTime() - 3 * DAY));
-    seedEntry({ state: "attention" });
+    await seedEntry({ state: "done", readAt: NOW }, new Date(NOW.getTime() - 3 * DAY));
+    await seedEntry({ state: "attention" });
 
     expect((await call(toolNamed("activity_list"), { state: "attention" })).count).toBe(1);
     expect((await call(toolNamed("activity_list"), { unreadOnly: true })).count).toBe(1);
@@ -277,7 +275,7 @@ describe("activity_list", () => {
 
 describe("activity_read", () => {
   test("carries the whole account and what the entry points at", async () => {
-    const id = seedEntry();
+    const id = await seedEntry();
     const out = await call(toolNamed("activity_read"), { id });
 
     expect(out.account).toEqual([

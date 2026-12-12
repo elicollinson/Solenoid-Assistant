@@ -88,15 +88,15 @@ function filterBy(filter: ActivityFilter): SQL | undefined {
  * An action that was pressed, or whose decision is settled, is not drawn — and
  * an entry with nothing to press is one that may fold into a repeat.
  */
-function liveActions(db: Db, subjectIds?: readonly string[]) {
+async function liveActions(db: Db, subjectIds?: readonly string[]) {
   const open = new Set(
-    db.select({ id: s.decisions.id }).from(s.decisions).where(eq(s.decisions.state, "open")).all().map((d) => d.id),
+    (await db.select({ id: s.decisions.id }).from(s.decisions).where(eq(s.decisions.state, "open"))).map((d) => d.id),
   );
   const where = subjectIds
     ? and(isNull(s.actions.invokedAt), inArray(s.actions.subjectId, [...subjectIds]))
     : isNull(s.actions.invokedAt);
   const bySubject = new Map<string, HomeAction[]>();
-  for (const a of db.select().from(s.actions).where(where).orderBy(asc(s.actions.ordinal)).all()) {
+  for (const a of await db.select().from(s.actions).where(where).orderBy(asc(s.actions.ordinal))) {
     if (a.decisionId && !open.has(a.decisionId)) continue;
     const list = bySubject.get(a.subjectId) ?? [];
     list.push({ id: a.id, label: a.label, stance: a.stance, effectKind: a.effectKind, effect: a.effect, decisionId: a.decisionId });
@@ -124,16 +124,16 @@ interface Run<R> {
  * entries are full and the next row would start another. A run is never split
  * across two pages, because the page only ends where the message changes.
  */
-function fold<R extends Shape>(
-  read: (after: Cursor | null) => R[],
+async function fold<R extends Shape>(
+  read: (after: Cursor | null) => Promise<R[]>,
   start: Cursor | null,
   limit: number,
   keyOf: (row: R) => string | null,
-): { runs: Run<R>[]; next: string | null } {
+): Promise<{ runs: Run<R>[]; next: string | null }> {
   const runs: Run<R>[] = [];
   let after = start;
   for (;;) {
-    const rows = read(after);
+    const rows = await read(after);
     for (const row of rows) {
       const key = keyOf(row);
       const last = runs.at(-1);
@@ -172,16 +172,16 @@ function span(newest: Date, oldest: Date): string {
  * The entries' prose and buttons — read for the entries on this page only.
  * Tool calls are read when asked for (loadActivityToolCalls).
  */
-function draw(db: Db, rows: readonly Row[], open: ReadonlySet<string>, actions: Map<string, HomeAction[]>): HomeFeedItem[] {
+async function draw(db: Db, rows: readonly Row[], open: ReadonlySet<string>, actions: Map<string, HomeAction[]>): Promise<HomeFeedItem[]> {
   if (!rows.length) return [];
   const ids = rows.map((r) => r.id);
 
   const accounts = new Map<string, string>();
-  for (const n of db
+  for (const n of await db
     .select({ subjectId: s.narratives.subjectId, text: s.narratives.text })
     .from(s.narratives)
     .where(and(eq(s.narratives.slot, "account"), inArray(s.narratives.subjectId, ids)))
-    .all()) {
+    ) {
     accounts.set(n.subjectId, n.text);
   }
 
@@ -225,14 +225,14 @@ export interface ActivityQuery {
 }
 
 /** One page of the feed, repeats folded. */
-export function loadActivity(db: Db, query: ActivityQuery = {}): ActivityPage {
+export async function loadActivity(db: Db, query: ActivityQuery = {}): Promise<ActivityPage> {
   const now = query.now ?? new Date();
   const limit = clampLimit(query.limit);
   const where = filterBy(query.filter ?? "all");
-  const { open, bySubject } = liveActions(db);
+  const { open, bySubject } = await liveActions(db);
   const withButtons = new Set(bySubject.keys());
 
-  const { runs, next } = fold<Row>(
+  const { runs, next } = await fold<Row>(
     (after) =>
       db
         .select()
@@ -240,13 +240,13 @@ export function loadActivity(db: Db, query: ActivityQuery = {}): ActivityPage {
         .where(and(isNull(s.activityItems.dismissedAt), where, after ? olderThan(after) : undefined))
         .orderBy(...FEED_ORDER)
         .limit(BATCH)
-        .all(),
+        ,
     query.before ? parseCursor(query.before) : null,
     limit,
     (row) => repeatKey(row, open, withButtons),
   );
 
-  const drawn = draw(db, runs.map((r) => r.rows[0]!), open, bySubject);
+  const drawn = await draw(db, runs.map((r) => r.rows[0]!), open, bySubject);
   const entries: ActivityEntry[] = runs.map((run, i) => {
     const newest = run.rows[0]!;
     const oldest = run.rows.at(-1)!;
@@ -264,10 +264,10 @@ export function loadActivity(db: Db, query: ActivityQuery = {}): ActivityPage {
 
 /** The rows of one repeat, newest first: the entries between `from` and
  *  `through` (inclusive) that still say what `from` says. */
-export function repeatRows(db: Db, from: string, through: string): { where: SQL } | null {
+export async function repeatRows(db: Db, from: string, through: string): Promise<{ where: SQL } | null> {
   const first = parseCursor(from);
   const last = parseCursor(through);
-  const [head] = db.select().from(s.activityItems).where(eq(s.activityItems.id, first.id)).limit(1).all();
+  const [head] = await db.select().from(s.activityItems).where(eq(s.activityItems.id, first.id)).limit(1);
   if (!head) return null;
   const t = s.activityItems;
   return {
@@ -292,23 +292,23 @@ export interface RepeatQuery {
 }
 
 /** One page of what a repeat folded away, each entry on its own. */
-export function loadActivityRepeat(db: Db, query: RepeatQuery): ActivityPage {
+export async function loadActivityRepeat(db: Db, query: RepeatQuery): Promise<ActivityPage> {
   const now = query.now ?? new Date();
   const limit = clampLimit(query.limit);
-  const range = repeatRows(db, query.from, query.through);
+  const range = await repeatRows(db, query.from, query.through);
   if (!range) return { entries: [], next: null };
   const before = query.before ? parseCursor(query.before) : null;
 
-  const rows = db
+  const rows = await db
     .select()
     .from(s.activityItems)
     .where(and(range.where, before ? olderThan(before) : undefined))
     .orderBy(...FEED_ORDER)
     .limit(limit + 1)
-    .all();
+    ;
   const page = rows.slice(0, limit);
-  const { open, bySubject } = liveActions(db, page.map((r) => r.id));
-  const drawn = draw(db, page, open, bySubject);
+  const { open, bySubject } = await liveActions(db, page.map((r) => r.id));
+  const drawn = await draw(db, page, open, bySubject);
   return {
     entries: drawn.map((item, i) => ({ section: sectionLabel(page[i]!.occurredAt, now), item, repeat: null })),
     next: rows.length > limit ? cursorOf(page.at(-1)!) : null,
@@ -320,12 +320,12 @@ export function loadActivityRepeat(db: Db, query: RepeatQuery): ActivityPage {
  * one. Reads only the columns that decide folding, so it stays cheap for the
  * rail even when the table is long.
  */
-export function countActivityEntries(db: Db): number {
-  const { open, bySubject } = liveActions(db);
+export async function countActivityEntries(db: Db): Promise<number> {
+  const { open, bySubject } = await liveActions(db);
   const withButtons = new Set(bySubject.keys());
   let count = 0;
   let previous: string | null | undefined;
-  for (const row of db
+  for (const row of await db
     .select({
       id: s.activityItems.id,
       occurredAt: s.activityItems.occurredAt,
@@ -338,7 +338,7 @@ export function countActivityEntries(db: Db): number {
     .from(s.activityItems)
     .where(isNull(s.activityItems.dismissedAt))
     .orderBy(...FEED_ORDER)
-    .all()) {
+    ) {
     const key = repeatKey(row, open, withButtons);
     if (key == null || key !== previous) count++;
     previous = key;
@@ -350,27 +350,27 @@ export function countActivityEntries(db: Db): number {
 export const TOOL_CALL_LIMIT = 100;
 
 /** The tool calls of the run behind one entry, or null for no such entry. */
-export function loadActivityToolCalls(db: Db, itemId: string): HomeToolCallsPayload | null {
-  const [item] = db
+export async function loadActivityToolCalls(db: Db, itemId: string): Promise<HomeToolCallsPayload | null> {
+  const [item] = await db
     .select({ runId: s.activityItems.runId })
     .from(s.activityItems)
     .where(eq(s.activityItems.id, itemId))
     .limit(1)
-    .all();
+    ;
   if (!item) return null;
   if (!item.runId) return { calls: [], more: 0 };
-  const steps = db
+  const steps = await db
     .select({ name: s.runSteps.name, detail: s.runSteps.detail, durationMs: s.runSteps.durationMs })
     .from(s.runSteps)
     .where(and(eq(s.runSteps.isTool, true), eq(s.runSteps.runId, item.runId)))
     .orderBy(asc(s.runSteps.ordinal))
     .limit(TOOL_CALL_LIMIT + 1)
-    .all();
-  const [{ n } = { n: 0 }] = db
-    .select({ n: sql<number>`count(*)` })
+    ;
+  const [{ n } = { n: 0 }] = await db
+    .select({ n: sql<number>`count(*)::int` })
     .from(s.runSteps)
     .where(and(eq(s.runSteps.isTool, true), eq(s.runSteps.runId, item.runId)))
-    .all();
+    ;
   return {
     calls: steps.slice(0, TOOL_CALL_LIMIT).map((step) => ({ name: step.name, arg: step.detail, duration: duration(step.durationMs) })),
     more: Math.max(0, n - TOOL_CALL_LIMIT),

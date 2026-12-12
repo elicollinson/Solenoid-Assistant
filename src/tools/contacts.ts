@@ -35,25 +35,17 @@ import * as s from "../db/schema";
 import { describeTable } from "../db/schemaDoc";
 import type { ToolGroupContext } from "./groups";
 import { limit } from "./_shared";
-
 export const lookupContactTool = defineTool({
   name: "lookup_contact",
   kind: "read",
-  description:
-    "Ask the collected Contacts snapshot whether it knows a phone number or email address, and what it calls " +
-    "them. Use it to tell a stranger's handle from someone the user actually knows, before you decide how " +
-    "much weight to give what that handle sent. Read-only and it stores nothing: a hit means the handle is " +
-    "in the user's Contacts, NOT that this app holds a participant for it and NOT that anything was " +
-    "enrolled — contacts_read answers the stored question, and nothing here can create a record. Phone " +
-    "numbers may be given in any common format; short codes have too few digits to match anything. If Contacts have not been collected, the call fails rather than answering not known.",
+  description: "Ask the collected Contacts snapshot whether it knows a phone number or email address, and what it calls " + "them. Use it to tell a stranger's handle from someone the user actually knows, before you decide how " + "much weight to give what that handle sent. Read-only and it stores nothing: a hit means the handle is " + "in the user's Contacts, NOT that this app holds a participant for it and NOT that anything was " + "enrolled — contacts_read answers the stored question, and nothing here can create a record. Phone " + "numbers may be given in any common format; short codes have too few digits to match anything. If Contacts have not been collected, the call fails rather than answering not known.",
   schema: z.object({
-    handle: z
-      .string()
-      .min(1)
-      .describe("Phone number (any format, e.g. '+19375551234' or '(937) 555-1234') or email address"),
+    handle: z.string().min(1).describe("Phone number (any format, e.g. '+19375551234' or '(937) 555-1234') or email address")
   }),
-  execute: ({ handle }) => {
-    const gate = getTrustGate();
+  execute: async ({
+    handle
+  }) => {
+    const gate = await getTrustGate();
     return {
       handle,
       trusted: gate.isTrusted(handle),
@@ -62,9 +54,9 @@ export const lookupContactTool = defineTool({
       // sees this object should still not mistake it for a stored row.
       source: "collected_contacts",
       stored: false,
-      contactsLoaded: gate.size(),
+      contactsLoaded: gate.size()
     };
-  },
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -76,21 +68,8 @@ type Handle = typeof s.participantHandles.$inferSelect;
 
 /** How a handle string found its participant — worth saying, because the second
  *  way is a guess about country codes rather than an exact match. */
-type MatchKind = "exact" | "last_ten_digits";
-
-const trustSchema = z
-  .enum(s.TRUST_STATE)
-  .describe(
-    "Return only participants in this state. 'unknown' is the one worth asking for on its own: it is every " +
-      "identity nobody has vouched for.",
-  );
-
-const kindSchema = z
-  .enum(s.PARTICIPANT_KIND)
-  .describe(
-    "Return only this kind of identity. 'self' is the user and 'agent' is you; both are trusted by " +
-      "construction and neither is a counterparty.",
-  );
+const trustSchema = z.enum(s.TRUST_STATE).describe("Return only participants in this state. 'unknown' is the one worth asking for on its own: it is every " + "identity nobody has vouched for.");
+const kindSchema = z.enum(s.PARTICIPANT_KIND).describe("Return only this kind of identity. 'self' is the user and 'agent' is you; both are trusted by " + "construction and neither is a counterparty.");
 
 /**
  * The handle values worth trying for a raw string, most exact first.
@@ -105,14 +84,8 @@ function handleCandidates(raw: string): string[] {
   const normalised = trimmed.includes("@") ? normalizeEmail(trimmed) : normalizePhone(trimmed);
   return [...new Set([normalised, trimmed].filter((value): value is string => Boolean(value)))];
 }
-
-function handlesFor(db: Db, participantId: string): Handle[] {
-  return db
-    .select()
-    .from(s.participantHandles)
-    .where(eq(s.participantHandles.participantId, participantId))
-    .orderBy(asc(s.participantHandles.kind), asc(s.participantHandles.value))
-    .all();
+async function handlesFor(db: Db, participantId: string): Promise<Handle[]> {
+  return await db.select().from(s.participantHandles).where(eq(s.participantHandles.participantId, participantId)).orderBy(asc(s.participantHandles.kind), asc(s.participantHandles.value));
 }
 
 /**
@@ -122,49 +95,48 @@ function handlesFor(db: Db, participantId: string): Handle[] {
  * fifty is fifty round trips to answer a question one query answers. Same
  * ordering, so a row reads identically whichever way it was fetched.
  */
-function handlesByParticipant(db: Db, participantIds: readonly string[]): Map<string, Handle[]> {
+async function handlesByParticipant(db: Db, participantIds: readonly string[]): Promise<Map<string, Handle[]>> {
   const grouped = new Map<string, Handle[]>();
   if (!participantIds.length) return grouped;
-
-  for (const handle of db
-    .select()
-    .from(s.participantHandles)
-    .where(inArray(s.participantHandles.participantId, [...participantIds]))
-    .orderBy(asc(s.participantHandles.kind), asc(s.participantHandles.value))
-    .all()) {
+  for (const handle of await db.select().from(s.participantHandles).where(inArray(s.participantHandles.participantId, [...participantIds])).orderBy(asc(s.participantHandles.kind), asc(s.participantHandles.value))) {
     const held = grouped.get(handle.participantId);
-    if (held) held.push(handle);
-    else grouped.set(handle.participantId, [handle]);
+    if (held) held.push(handle); else grouped.set(handle.participantId, [handle]);
   }
   return grouped;
 }
 
 /** The participant a handle string belongs to, or nothing — which is an answer. */
-function resolveHandle(
-  db: Db,
-  raw: string,
-): { participant: Participant; handle: Handle; matchedOn: MatchKind } | null {
-  const rows = (where: SQL) =>
-    db
-      .select({ participant: s.participants, handle: s.participantHandles })
-      .from(s.participantHandles)
-      .innerJoin(s.participants, eq(s.participants.id, s.participantHandles.participantId))
-      .where(where)
-      .limit(1)
-      .all();
+interface ResolvedHandle {
+  participant: Participant;
+  handle: Handle;
+  matchedOn: "exact" | "last_ten_digits";
+}
 
+async function resolveHandle(db: Db, raw: string): Promise<ResolvedHandle | null> {
+  const rows = async (where: SQL) => await db.select({
+    participant: s.participants,
+    handle: s.participantHandles
+  }).from(s.participantHandles).innerJoin(s.participants, eq(s.participants.id, s.participantHandles.participantId)).where(where).limit(1);
   const candidates = handleCandidates(raw);
-  const exact = candidates.length ? rows(inArray(s.participantHandles.value, candidates)) : [];
+  const exact = candidates.length ? await rows(inArray(s.participantHandles.value, candidates)) : [];
   const hit = exact[0];
-  if (hit) return { participant: hit.participant, handle: hit.handle, matchedOn: "exact" };
+  if (hit) return {
+    participant: hit.participant,
+    handle: hit.handle,
+    matchedOn: "exact"
+  };
 
   // The same secondary key the trust gate uses (../contacts/trustGate.ts): a
   // number written without its country code still finds its person. Never for
   // short codes, which have too few digits to identify anybody.
   const last10 = lastTenDigits(raw);
   if (!last10) return null;
-  const loose = rows(like(s.participantHandles.value, `%${last10}`))[0];
-  return loose ? { participant: loose.participant, handle: loose.handle, matchedOn: "last_ten_digits" } : null;
+  const loose = (await rows(like(s.participantHandles.value, `%${last10}`)))[0];
+  return loose ? {
+    participant: loose.participant,
+    handle: loose.handle,
+    matchedOn: "last_ten_digits"
+  } : null;
 }
 
 /** One participant as the model is shown it. Dates go out as ISO 8601. */
@@ -177,15 +149,14 @@ function present(participant: Participant, handles: readonly Handle[]) {
     okfUri: participant.okfUri,
     orgLabel: participant.orgLabel,
     knownSince: participant.createdAt.toISOString(),
-    handles: handles.map((handle) => ({
+    handles: handles.map(handle => ({
       kind: handle.kind,
       value: handle.value,
       isPrimary: handle.isPrimary,
-      verifiedAt: handle.verifiedAt?.toISOString() ?? null,
-    })),
+      verifiedAt: handle.verifiedAt?.toISOString() ?? null
+    }))
   };
 }
-
 export interface ContactTools {
   list: AgentTool;
   read: AgentTool;
@@ -194,87 +165,63 @@ export interface ContactTools {
   /** Every tool. There is no read-only subset because there are no writes. */
   all: AgentTool[];
 }
-
 export function createContactTools(db: Db): ContactTools {
   const list = defineTool({
     name: "contacts_list",
     kind: "read",
-    description:
-      "List the people and organisations this app holds a record of, with the trust state attached to each " +
-      "one and the handles they are known by. Filter by trust to ask the question that matters — 'who has " +
-      "reached me that nobody vouched for' is contacts_list with trust 'unknown'. This is this app's own " +
-      "record and not the user's address book: somebody in macOS Contacts who has never appeared in a " +
-      "conversation here will not be in this list, and lookup_contact is what answers that instead. Use it " +
-      "to get your bearings before reasoning about a counterparty; when you already have a handle or an id, " +
-      "contacts_read is the direct route and this is the wasteful one.",
+    description: "List the people and organisations this app holds a record of, with the trust state attached to each " + "one and the handles they are known by. Filter by trust to ask the question that matters — 'who has " + "reached me that nobody vouched for' is contacts_list with trust 'unknown'. This is this app's own " + "record and not the user's address book: somebody in macOS Contacts who has never appeared in a " + "conversation here will not be in this list, and lookup_contact is what answers that instead. Use it " + "to get your bearings before reasoning about a counterparty; when you already have a handle or an id, " + "contacts_read is the direct route and this is the wasteful one.",
     schema: z.object({
       trust: trustSchema.optional(),
       kind: kindSchema.optional(),
-      limit: limit({ keeps: "the first alphabetically" }),
+      limit: limit({
+        keeps: "the first alphabetically"
+      })
     }),
-    execute: ({ trust, kind, limit }) => {
-      const filters = [
-        ...(trust ? [eq(s.participants.trustState, trust)] : []),
-        ...(kind ? [eq(s.participants.kind, kind)] : []),
-      ];
-      const rows = db
-        .select()
-        .from(s.participants)
-        .where(filters.length ? and(...filters) : undefined)
-        .orderBy(asc(s.participants.displayName))
-        // One over the limit, so "there are more" is known rather than guessed.
-        .limit(limit + 1)
-        .all();
+    execute: async ({
+      trust,
+      kind,
+      limit
+    }) => {
+      const filters = [...(trust ? [eq(s.participants.trustState, trust)] : []), ...(kind ? [eq(s.participants.kind, kind)] : [])];
+      const rows = await db.select().from(s.participants).where(filters.length ? and(...filters) : undefined).orderBy(asc(s.participants.displayName))
+      // One over the limit, so "there are more" is known rather than guessed.
+      .limit(limit + 1);
       const shown = rows.slice(0, limit);
-      const handles = handlesByParticipant(db, shown.map((participant) => participant.id));
+      const handles = await handlesByParticipant(db, shown.map(participant => participant.id));
       return {
         count: shown.length,
         truncated: rows.length > limit,
-        rows: shown.map((participant) => present(participant, handles.get(participant.id) ?? [])),
+        rows: shown.map(participant => present(participant, handles.get(participant.id) ?? []))
       };
-    },
+    }
   });
-
   const read = defineTool({
     name: "contacts_read",
     kind: "read",
-    description:
-      "Read one participant in full: their trust state, every handle they are known by, and what this app " +
-      "calls them. Takes exactly one of `id` or `handle`. Given a handle it normalises first (E.164 for " +
-      "phone numbers, lowercased for email) and falls back to the last ten digits, so a number written in " +
-      "another format still finds its person — do not try to match a raw handle yourself against what a " +
-      "list returned. This is the tool to reach for the moment you have a sender's handle and are about to " +
-      "reason about what they said, because the trust state is what decides how much of it you may act on. " +
-      "A handle nobody has ever seen answers found: false, which is a real and useful answer meaning " +
-      "'unknown' — it is not an invitation to look somewhere else, and nothing here creates a record.",
-    schema: z
-      .object({
-        id: z
-          .string()
-          .min(1)
-          .optional()
-          .describe("The participant's id, as carried by contacts_list rows and by conversation records."),
-        handle: z
-          .string()
-          .min(1)
-          .optional()
-          .describe(
-            "A phone number, email address or iMessage handle as it appeared, in any format. Normalised " +
-              "for you before it is matched.",
-          ),
-      })
-      .refine((args) => Boolean(args.id) !== Boolean(args.handle), {
-        message: "Give exactly one of `id` or `handle`.",
-      }),
-    execute: ({ id, handle }) => {
+    description: "Read one participant in full: their trust state, every handle they are known by, and what this app " + "calls them. Takes exactly one of `id` or `handle`. Given a handle it normalises first (E.164 for " + "phone numbers, lowercased for email) and falls back to the last ten digits, so a number written in " + "another format still finds its person — do not try to match a raw handle yourself against what a " + "list returned. This is the tool to reach for the moment you have a sender's handle and are about to " + "reason about what they said, because the trust state is what decides how much of it you may act on. " + "A handle nobody has ever seen answers found: false, which is a real and useful answer meaning " + "'unknown' — it is not an invitation to look somewhere else, and nothing here creates a record.",
+    schema: z.object({
+      id: z.string().min(1).optional().describe("The participant's id, as carried by contacts_list rows and by conversation records."),
+      handle: z.string().min(1).optional().describe("A phone number, email address or iMessage handle as it appeared, in any format. Normalised " + "for you before it is matched.")
+    }).refine(args => Boolean(args.id) !== Boolean(args.handle), {
+      message: "Give exactly one of `id` or `handle`."
+    }),
+    execute: async ({
+      id,
+      handle
+    }) => {
       if (id) {
-        const participant = db.select().from(s.participants).where(eq(s.participants.id, id)).limit(1).all()[0];
-        return participant
-          ? { found: true as const, ...present(participant, handlesFor(db, participant.id)) }
-          : { found: false as const, id, error: `No participant with id ${id}` };
+        const participant = (await db.select().from(s.participants).where(eq(s.participants.id, id)).limit(1))[0];
+        return participant ? {
+          found: true as const,
+          ...present(participant, await handlesFor(db, participant.id))
+        } : {
+          found: false as const,
+          id,
+          error: `No participant with id ${id}`
+        };
       }
       const raw = handle!;
-      const match = resolveHandle(db, raw);
+      const match = await resolveHandle(db, raw);
       if (!match) {
         return {
           found: false as const,
@@ -282,19 +229,23 @@ export function createContactTools(db: Db): ContactTools {
           tried: handleCandidates(raw),
           // Not a gap in the record. `unknown` IS the record for a handle
           // nobody has ever resolved, and guidance says what that means.
-          trustState: "unknown" as const,
+          trustState: "unknown" as const
         };
       }
       return {
         found: true as const,
         matchedOn: match.matchedOn,
         matchedHandle: match.handle.value,
-        ...present(match.participant, handlesFor(db, match.participant.id)),
+        ...present(match.participant, await handlesFor(db, match.participant.id))
       };
-    },
+    }
   });
-
-  return { list, read, lookup: lookupContactTool, all: [list, read, lookupContactTool] };
+  return {
+    list,
+    read,
+    lookup: lookupContactTool,
+    all: [list, read, lookupContactTool]
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -308,20 +259,12 @@ export function createContactTools(db: Db): ContactTools {
  */
 const SPINE: FieldDoc[] = describeTable(s.participants, {
   id: "This app's id for the identity. Conversations, calendar rows and evidence links all point at it.",
-  kind:
-    "What the identity is. 'self' is the user and 'agent' is you — neither is a counterparty. 'org' is a " +
-    "company or a service rather than a person, which is usually why its messages read like nobody wrote them.",
-  displayName:
-    "What this app calls them. It came from the address book, from a conversation or from a seed, so treat " +
-    "it as a label rather than as proof of who somebody is.",
-  okfUri:
-    "The memory object this identity is the same person as — 'okf:contact/marta'. Present only for people " +
-    "the knowledge base already knows something about.",
+  kind: "What the identity is. 'self' is the user and 'agent' is you — neither is a counterparty. 'org' is a " + "company or a service rather than a person, which is usually why its messages read like nobody wrote them.",
+  displayName: "What this app calls them. It came from the address book, from a conversation or from a seed, so treat " + "it as a label rather than as proof of who somebody is.",
+  okfUri: "The memory object this identity is the same person as — 'okf:contact/marta'. Present only for people " + "the knowledge base already knows something about.",
   orgLabel: "Where they work or what they represent, when that is known and worth saying.",
-  trustState:
-    "How much of what they send may be acted on, and the reason to open this group at all. Never a comment " +
-    "on how pleasant somebody is: see the trust states below, and read 'unknown' and 'blocked' literally.",
-  createdAt: "When this app first made a record of them — not when the user met them.",
+  trustState: "How much of what they send may be acted on, and the reason to open this group at all. Never a comment " + "on how pleasant somebody is: see the trust states below, and read 'unknown' and 'blocked' literally.",
+  createdAt: "When this app first made a record of them — not when the user met them."
 });
 
 /**
@@ -333,13 +276,9 @@ const HANDLES: FieldDoc[] = describeTable(s.participantHandles, {
   id: null,
   participantId: null,
   kind: "Which sort of handle it is. 'phone' and 'email' are normalised; the rest are stored as they arrived.",
-  value:
-    "The handle itself, stored normalised — E.164 for phones, lowercased for email. Matching a raw string " +
-    "from a message body against this misses silently, so pass handles to contacts_read and let it normalise.",
+  value: "The handle itself, stored normalised — E.164 for phones, lowercased for email. Matching a raw string " + "from a message body against this misses silently, so pass handles to contacts_read and let it normalise.",
   isPrimary: "The one to use when you have to pick, not a statement about which is genuine.",
-  verifiedAt:
-    "When somebody confirmed this handle really is theirs. Null is the common case and means nobody has, " +
-    "which is not the same as it being wrong.",
+  verifiedAt: "When somebody confirmed this handle really is theirs. Null is the common case and means nobody has, " + "which is not the same as it being wrong."
 });
 
 /**
@@ -350,44 +289,32 @@ const HANDLES: FieldDoc[] = describeTable(s.participantHandles, {
  * book answering a question. The label carries that, and the briefing renders
  * it right next to the stored shape so the two cannot be read as one thing.
  */
-const LOOKUP: FieldDoc[] = [
-  {
-    name: "trusted",
-    type: "boolean",
-    required: true,
-    note:
-      "Whether the address book knows this handle. It is the user's own list of people, so a true here is " +
-      "the strongest evidence available that a stranger is not one — and still no evidence about who is " +
-      "holding the phone.",
-  },
-  {
-    name: "name",
-    type: "text",
-    required: false,
-    note: "What the address book calls them, or null when it knows the handle but has no usable name for it.",
-  },
-  {
-    name: "source",
-    type: "text",
-    required: true,
-    note: "Always 'collected_contacts'. Here so the answer cannot be mistaken for a participant record.",
-  },
-  {
-    name: "stored",
-    type: "boolean",
-    required: true,
-    note: "Always false. Looking a handle up changes nothing and enrols nobody.",
-  },
-  {
-    name: "contactsLoaded",
-    type: "counts",
-    required: true,
-    note:
-      "How many phones and emails the address book yielded. A tiny number here means the lookup is nearly " +
-      "blind, and a 'not known' from it is worth much less.",
-  },
-];
-
+const LOOKUP: FieldDoc[] = [{
+  name: "trusted",
+  type: "boolean",
+  required: true,
+  note: "Whether the address book knows this handle. It is the user's own list of people, so a true here is " + "the strongest evidence available that a stranger is not one — and still no evidence about who is " + "holding the phone."
+}, {
+  name: "name",
+  type: "text",
+  required: false,
+  note: "What the address book calls them, or null when it knows the handle but has no usable name for it."
+}, {
+  name: "source",
+  type: "text",
+  required: true,
+  note: "Always 'collected_contacts'. Here so the answer cannot be mistaken for a participant record."
+}, {
+  name: "stored",
+  type: "boolean",
+  required: true,
+  note: "Always false. Looking a handle up changes nothing and enrols nobody."
+}, {
+  name: "contactsLoaded",
+  type: "counts",
+  required: true,
+  note: "How many phones and emails the address book yielded. A tiny number here means the lookup is nearly " + "blind, and a 'not known' from it is worth much less."
+}];
 const GUIDANCE = `
 trustState is what this group is for. It hangs off the participant and never off
 the handle, and it answers one question: how much of what this person sent may
@@ -425,7 +352,6 @@ A miss is a real answer. contacts_read on a handle nobody has seen says so, and
 that is where it stops: enrolling somebody, or deciding they are trusted, is a
 person's decision and none of these tools can make it.
 `;
-
 const PURPOSE = `
 Two different things answer "who is this?", and these tools keep them apart on
 purpose.
@@ -467,22 +393,20 @@ export function contactsGroup(context: ToolGroupContext): ToolGroup {
   return defineToolGroup({
     name: "contacts",
     title: "Contacts",
-    summary:
-      "Who a handle belongs to and how far they are trusted — this app's own people, and the macOS address " +
-      "book that says whether a number is a stranger's.",
+    summary: "Who a handle belongs to and how far they are trusted — this app's own people, and the macOS address " + "book that says whether a number is a stranger's.",
     purpose: PURPOSE,
     guidance: GUIDANCE,
     shape: {
       singular: "participant",
       spine: SPINE,
-      related: [
-        { label: "Handles — one row per address they are reachable at", fields: HANDLES },
-        {
-          label: "What lookup_contact answers with — the collected Contacts snapshot, not a row in this database",
-          fields: LOOKUP,
-        },
-      ],
+      related: [{
+        label: "Handles — one row per address they are reachable at",
+        fields: HANDLES
+      }, {
+        label: "What lookup_contact answers with — the collected Contacts snapshot, not a row in this database",
+        fields: LOOKUP
+      }]
     },
-    tools: tools.all,
+    tools: tools.all
   });
 }

@@ -175,7 +175,7 @@ export async function ingestScreenshotWindow(
   try {
     for (const photo of photos) {
       dependencies.signal?.throwIfAborted();
-      if (collectionSourceExists(db, photo.uuid) || processedReceipts[photo.uuid]) {
+      if (await collectionSourceExists(db, photo.uuid) || processedReceipts[photo.uuid]) {
         alreadyDone++;
         continue;
       }

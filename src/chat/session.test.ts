@@ -12,7 +12,9 @@ import { join } from "node:path";
 import { ChatAgent } from "../agents/chat";
 import type { ChatMessage, ChatOptions, ChatProvider } from "../core/providers";
 import { defineTool } from "../core/tools";
-import { createDb, runMigrations, type Db } from "../db";
+import { type Db } from "../db";
+import { createTestDb } from "../db/test";
+import { rawGet } from "../db/raw";
 import { loadChat } from "../db/queries/chat";
 import { startConversation } from "../db/mutations/chat";
 import { NotWaitingError, answerApproval, isHeld, runChatTurn } from "./session";
@@ -35,17 +37,19 @@ class ScriptedProvider implements ChatProvider {
 
 let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 let conversationId: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "chat-session-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  conversationId = startConversation(db);
+  const t = await createTestDb("chat-session");
+  db = t.db;
+  teardown = t.teardown;
+  conversationId = await startConversation(db);
 });
 
-afterEach(() => {
-  db.$client.close();
+afterEach(async () => {
+  await teardown();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -96,7 +100,7 @@ describe("a turn that only reads", () => {
     });
     expect(events.at(-1)).toMatchObject({ type: "message", body: "Nothing is due today." });
 
-    const chat = loadChat(db, conversationId);
+    const chat = await loadChat(db, conversationId);
     expect(chat.turns.map((turn) => turn.by)).toEqual(["user", "agent"]);
     // The loader is not drawn as a tool call — it did no work.
     expect(chat.turns[1]?.toolSummary).toBe("1 tool call · reminders.list");
@@ -124,7 +128,7 @@ describe("a turn that wants to write", () => {
       if (event.type === "approval") {
         // The bubble is a real row before the stream mentions it, so a reload
         // right here finds the same question and the same two buttons.
-        const reloaded = loadChat(db, conversationId);
+        const reloaded = await loadChat(db, conversationId);
         const open = reloaded.turns.find((turn) => turn.approval?.state === "open");
         expect(open?.approval?.choices.map((choice) => choice.label)).toEqual([
           "Go ahead",
@@ -134,7 +138,7 @@ describe("a turn that wants to write", () => {
         expect(isHeld(event.decisionId)).toBe(true);
 
         const goAhead = event.actions.find((action) => action.stance === "affirm")!;
-        expect(answerApproval(db, goAhead.id)).toMatchObject({ outcome: "approved" });
+        expect(await answerApproval(db, goAhead.id)).toMatchObject({ outcome: "approved" });
       }
     }
 
@@ -146,7 +150,7 @@ describe("a turn that wants to write", () => {
     });
     expect(seen.at(-1)).toMatchObject({ type: "message" });
 
-    const chat = loadChat(db, conversationId);
+    const chat = await loadChat(db, conversationId);
     const bubble = chat.turns.find((turn) => turn.approval)!;
     expect(bubble.approval).toMatchObject({ state: "resolved" });
     // Two sentences and two writes: which button, written the moment it was
@@ -183,7 +187,7 @@ describe("a turn that wants to write", () => {
       seen.push(event);
       if (event.type === "approval") {
         const goAhead = event.actions.find((action) => action.stance === "affirm")!;
-        answerApproval(db, goAhead.id);
+        await answerApproval(db, goAhead.id);
       }
     }
 
@@ -196,7 +200,7 @@ describe("a turn that wants to write", () => {
     });
     expect(seen.at(-1)).toMatchObject({ type: "error" });
 
-    const chat = loadChat(db, conversationId);
+    const chat = await loadChat(db, conversationId);
     const approval = chat.turns.find((turn) => turn.approval)?.approval;
     expect(approval).toMatchObject({ state: "resolved" });
     expect(approval?.settled).toContain("record.external_receipt ran and finished");
@@ -213,16 +217,16 @@ describe("a turn that wants to write", () => {
       seen.push(event);
       if (event.type === "approval") {
         const no = event.actions.find((action) => action.stance === "quiet")!;
-        expect(answerApproval(db, no.id)).toMatchObject({ outcome: "declined" });
+        expect(await answerApproval(db, no.id)).toMatchObject({ outcome: "declined" });
       }
     }
 
     expect(seen.find((e) => e.type === "settled")).toMatchObject({ outcome: "declined" });
     // No `tool` event at all: the call never ran, so there is nothing to draw.
     expect(seen.filter((e) => e.type === "tool")).toEqual([]);
-    expect(db.$client.query("select count(*) as n from reminders").get()).toMatchObject({ n: 0 });
+    expect(await rawGet<{ n: number }>(db, "select count(*)::int as n from reminders")).toMatchObject({ n: 0 });
 
-    const chat = loadChat(db, conversationId);
+    const chat = await loadChat(db, conversationId);
     const settled = chat.turns.find((turn) => turn.approval)?.approval?.settled ?? "";
     expect(settled).toContain('You said "Not this one"');
     // Nothing about a call, because there was no call. The second sentence is
@@ -239,7 +243,7 @@ describe("a turn that wants to write", () => {
     expect(seen.find((e) => e.type === "settled")).toMatchObject({ outcome: "expired" });
     expect(seen.filter((e) => e.type === "tool")).toEqual([]);
 
-    const chat = loadChat(db, conversationId);
+    const chat = await loadChat(db, conversationId);
     expect(chat.turns.find((turn) => turn.approval)?.approval).toMatchObject({
       state: "expired",
       settled: "No answer — nothing was written.",
@@ -289,7 +293,7 @@ describe("answering something nobody is holding", () => {
     for await (const event of events) {
       if (event.type === "approval") {
         actionId = event.actions[0]!.id;
-        answerApproval(db, actionId);
+        await answerApproval(db, actionId);
       }
     }
     // The run has finished and let go, so the second attempt cannot find it.

@@ -16,7 +16,7 @@ export const logPageSchema = z.object({
 export type LogPageInput = z.infer<typeof logPageSchema>;
 export const quoteLog = (s: string) => JSON.stringify(s);
 export function logBounds(input: Pick<LogPageInput, "from" | "to">) {
-  const to = input.to ? Date.parse(input.to) : Date.now();
+  const to = input.to ? Date.parse(input.to) : new Date().getTime();
   const from = input.from ? Date.parse(input.from) : to - 3600000;
   if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to || to - from > 7 * 86400000)
     throw new Error("Log range must be increasing and no longer than seven days; use successive windows for longer runs.");

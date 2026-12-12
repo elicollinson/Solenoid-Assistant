@@ -19,7 +19,6 @@ import * as s from "../../db/schema";
 import { getSkillBySlug, type SkillRecord } from "../../db/skills";
 import { WORKFLOW_CATALOG, catalogEntry } from "../catalog";
 import { resolvePermission } from "../permissions";
-
 type Workflow = typeof s.workflows.$inferSelect;
 
 /** One skill of a workflow's tree, as the approval shows it. */
@@ -34,11 +33,14 @@ export interface TreeSkill {
   approvedRevision: number | null;
   enabled: boolean;
   toolGroups: string[];
-  capabilities: Array<{ capability: string; mode: "allow" | "ask" | "deny"; answered: boolean }>;
+  capabilities: Array<{
+    capability: string;
+    mode: "allow" | "ask" | "deny";
+    answered: boolean;
+  }>;
   maxSteps: number;
   problems: string[];
 }
-
 export interface WorkflowTree {
   skills: TreeSkill[];
   /** Why it cannot run as it stands. Empty when it can. */
@@ -48,38 +50,48 @@ export interface WorkflowTree {
 }
 
 /** The skill a workflow's runs are runs of: its own, else the one its catalog entry names. */
-export function workflowSkill(db: Db, workflow: Pick<Workflow, "skillId" | "slug">): SkillRecord | undefined {
+export async function workflowSkill(db: Db, workflow: Pick<Workflow, "skillId" | "slug">): Promise<SkillRecord | undefined> {
   if (workflow.skillId) {
-    const [row] = db.select({ slug: s.skills.slug }).from(s.skills).where(eq(s.skills.id, workflow.skillId)).limit(1).all();
-    return row ? getSkillBySlug(db, row.slug, { includeDisabled: true }) : undefined;
+    const [row] = await db.select({
+      slug: s.skills.slug
+    }).from(s.skills).where(eq(s.skills.id, workflow.skillId)).limit(1);
+    return row ? getSkillBySlug(db, row.slug, {
+      includeDisabled: true
+    }) : undefined;
   }
   const named = catalogEntry(workflow.slug)?.skill;
-  return named ? getSkillBySlug(db, named, { includeDisabled: true }) : undefined;
+  return named ? getSkillBySlug(db, named, {
+    includeDisabled: true
+  }) : undefined;
 }
 
 /** Whether a workflow has a skill behind it, which is what makes it something that can run. */
-export const isSkillWorkflow = (db: Db, workflow: Pick<Workflow, "skillId" | "slug">): boolean =>
-  workflowSkill(db, workflow) !== undefined;
+export async function isSkillWorkflow(db: Db, workflow: Pick<Workflow, "skillId" | "slug">): Promise<boolean> {
+  return (await workflowSkill(db, workflow)) !== undefined;
+}
 
 /** The tree a workflow's approval covers, and what stands between it and a run. */
-export function workflowTree(db: Db, workflow: Workflow): WorkflowTree | undefined {
-  const parent = workflowSkill(db, workflow);
+export async function workflowTree(db: Db, workflow: Workflow): Promise<WorkflowTree | undefined> {
+  const parent = await workflowSkill(db, workflow);
   if (!parent) return undefined;
   const approved = workflow.approvedTree ?? {};
   const blockers: string[] = [];
   let approvable = true;
-
-  const describe = (skill: SkillRecord, role: TreeSkill["role"]): TreeSkill => {
+  const describe = async (skill: SkillRecord, role: TreeSkill["role"]): Promise<TreeSkill> => {
     const problems = skillDefinitionProblems(skill);
-    const capabilities = skill.capabilities.map((capability) => {
-      const resolved = resolvePermission(db, workflow.id, capability);
+    const capabilities = await Promise.all(skill.capabilities.map(async capability => {
+      const resolved = await resolvePermission(db, workflow.id, capability);
       const answered = resolved.scope !== "default" && resolved.mode !== "ask";
       if (!answered) {
         blockers.push(`"${capability}" (declared by ${skill.slug}) has no allow or deny yet`);
         approvable = false;
       }
-      return { capability, mode: resolved.mode, answered };
-    });
+      return {
+        capability,
+        mode: resolved.mode,
+        answered
+      };
+    }));
     if (!skill.enabled) {
       blockers.push(`the skill ${skill.slug} is switched off`);
       approvable = false;
@@ -89,8 +101,7 @@ export function workflowTree(db: Db, workflow: Workflow): WorkflowTree | undefin
       approvable = false;
     }
     const approvedRevision = approved[skill.slug] ?? null;
-    if (approvedRevision === null) blockers.push(`the skill ${skill.slug} has not been approved for this workflow`);
-    else if (approvedRevision !== skill.revision) blockers.push(`the skill ${skill.slug} has changed since it was approved`);
+    if (approvedRevision === null) blockers.push(`the skill ${skill.slug} has not been approved for this workflow`);else if (approvedRevision !== skill.revision) blockers.push(`the skill ${skill.slug} has changed since it was approved`);
     return {
       slug: skill.slug,
       title: skill.title,
@@ -102,23 +113,27 @@ export function workflowTree(db: Db, workflow: Workflow): WorkflowTree | undefin
       toolGroups: skill.toolGroups,
       capabilities,
       maxSteps: skill.maxSteps,
-      problems,
+      problems
     };
   };
-
-  const skills = [describe(parent, "parent")];
+  const skills = [await describe(parent, "parent")];
   for (const slug of parent.subagentSkills) {
-    const child = getSkillBySlug(db, slug, { includeDisabled: true });
+    const child = await getSkillBySlug(db, slug, {
+      includeDisabled: true
+    });
     if (!child) {
       blockers.push(`the skill ${slug}, which ${parent.slug} may queue, does not exist`);
       approvable = false;
       continue;
     }
-    skills.push(describe(child, "subagent"));
+    skills.push(await describe(child, "subagent"));
   }
-  return { skills, blockers, approvable };
+  return {
+    skills,
+    blockers,
+    approvable
+  };
 }
-
 export class NotApprovableError extends Error {
   constructor(slug: string, blockers: readonly string[]) {
     super(`Workflow "${slug}" cannot be approved yet: ${blockers.join("; ")}.`);
@@ -131,17 +146,20 @@ export class NotApprovableError extends Error {
  * Refused while a capability is unanswered or a skill is missing, off or
  * unsound, because approving would not make it runnable.
  */
-export function approveWorkflowTree(db: Db, slug: string, now: Date = new Date()): WorkflowTree {
-  const [workflow] = db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
+export async function approveWorkflowTree(db: Db, slug: string, now: Date = new Date()): Promise<WorkflowTree> {
+  const [workflow] = await db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1);
   if (!workflow) throw new NotApprovableError(slug, ["there is no such workflow"]);
-  const tree = workflowTree(db, workflow);
+  const tree = await workflowTree(db, workflow);
   if (!tree) throw new NotApprovableError(slug, ["it is not run by a skill"]);
   if (!tree.approvable) throw new NotApprovableError(slug, tree.blockers);
-  db.update(s.workflows)
-    .set({ approvedTree: Object.fromEntries(tree.skills.map((skill) => [skill.slug, skill.revision])), approvedAt: now })
-    .where(eq(s.workflows.id, workflow.id))
-    .run();
-  return workflowTree(db, { ...workflow, approvedTree: Object.fromEntries(tree.skills.map((skill) => [skill.slug, skill.revision])) })!;
+  await db.update(s.workflows).set({
+    approvedTree: Object.fromEntries(tree.skills.map(skill => [skill.slug, skill.revision])),
+    approvedAt: now
+  }).where(eq(s.workflows.id, workflow.id));
+  return (await workflowTree(db, {
+    ...workflow,
+    approvedTree: Object.fromEntries(tree.skills.map(skill => [skill.slug, skill.revision]))
+  }))!;
 }
 
 /**
@@ -153,23 +171,28 @@ export function approveWorkflowTree(db: Db, slug: string, now: Date = new Date()
  * it is the work this build ships, under the permissions the row already has.
  * An edit to either skill afterwards asks for approval again.
  */
-export function linkCatalogSkills(db: Db, now: Date = new Date()): { linked: string[] } {
+export async function linkCatalogSkills(db: Db, now: Date = new Date()): Promise<{ linked: string[] }> {
   const linked: string[] = [];
   for (const entry of WORKFLOW_CATALOG) {
-    const [workflow] = db.select().from(s.workflows).where(eq(s.workflows.slug, entry.slug)).limit(1).all();
-    const skill = getSkillBySlug(db, entry.skill, { includeDisabled: true });
+    const [workflow] = await db.select().from(s.workflows).where(eq(s.workflows.slug, entry.slug)).limit(1);
+    const skill = await getSkillBySlug(db, entry.skill, {
+      includeDisabled: true
+    });
     if (!workflow || !skill || workflow.skillId) continue;
-    const tree = workflowTree(db, { ...workflow, skillId: skill.id });
-    db.update(s.workflows)
-      .set({
-        skillId: skill.id,
-        ...(workflow.approvedTree || !tree
-          ? {}
-          : { approvedTree: Object.fromEntries(tree.skills.map((item) => [item.slug, item.revision])), approvedAt: now }),
+    const tree = await workflowTree(db, {
+      ...workflow,
+      skillId: skill.id
+    });
+    await db.update(s.workflows).set({
+      skillId: skill.id,
+      ...(workflow.approvedTree || !tree ? {} : {
+        approvedTree: Object.fromEntries(tree.skills.map(item => [item.slug, item.revision])),
+        approvedAt: now
       })
-      .where(eq(s.workflows.id, workflow.id))
-      .run();
+    }).where(eq(s.workflows.id, workflow.id));
     linked.push(entry.slug);
   }
-  return { linked };
+  return {
+    linked
+  };
 }

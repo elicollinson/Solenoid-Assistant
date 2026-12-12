@@ -20,7 +20,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join, resolve } from "node:path";
 
 const DIR = resolve("data/drill");
-const DB = join(DIR, "drill.db");
+// The drill database is a throwaway Postgres database on the local test container.
+const DB = process.env.DRILL_DATABASE_URL ?? "postgres://postgres:solenoid-test@localhost:55432/solenoid_drill";
 const ASSETS = join(DIR, "assets");
 const MODE_FILE = join(DIR, "mode");
 const PORT = 8799;
@@ -70,10 +71,10 @@ if (command === "setup") {
   const { assetPath } = await import("../src/sources/assets");
   const { completeInventory, putRecord } = await import("../src/sources/store");
 
-  const db = initDb(DB);
-  syncWorkflowCatalog(db);
-  ensureBuiltinSkills(db);
-  linkCatalogSkills(db);
+  const db = await initDb(DB);
+  await syncWorkflowCatalog(db);
+  await ensureBuiltinSkills(db);
+  await linkCatalogSkills(db);
 
   // One transparent pixel, made distinct per screenshot so each has its own hash.
   const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
@@ -87,11 +88,11 @@ if (command === "setup") {
     // Spread back over the last few hours, oldest first, inside the default 24-hour window.
     const date = new Date(now - (count - i + 1) * 10 * 60_000).toISOString();
     writeFileSync(assetPath(hash, ".png"), bytes);
-    putRecord("photos", uuid, { uuid, filename: `${uuid}.png`, date, width: 1, height: 1, hash, extension: ".png" }, date, db);
+    await putRecord("photos", uuid, { uuid, filename: `${uuid}.png`, date, width: 1, height: 1, hash, extension: ".png" }, date, db);
     ids.push(uuid);
   }
-  completeInventory("photos", ids, new Date(now - 7 * 24 * 3600_000).toISOString(), new Date(now).toISOString(), db);
-  db.$client.close();
+  await completeInventory("photos", ids, new Date(now - 7 * 24 * 3600_000).toISOString(), new Date(now).toISOString(), db);
+  await db.$client.close();
 
   console.log(`Drill database at ${DB} with ${count} stand-in screenshots.\n`);
   console.log("In every terminal you use for the drill, set:\n");
@@ -205,26 +206,30 @@ if (command === "setup") {
 } else if (command === "status") {
   Object.assign(process.env, ENV);
   const { createDb } = await import("../src/db");
+  const { rawGet, rawAll } = await import("../src/db/raw");
   const db = createDb(DB);
-  const run = db.$client.query("SELECT id, ordinal, state, error FROM workflow_runs ORDER BY rowid DESC LIMIT 1").get() as
-    | { id: string; ordinal: number; state: string; error: string | null }
-    | null;
+  const run = await rawGet<{ id: string; ordinal: number; state: string; error: string | null }>(
+    db,
+    "SELECT id, ordinal, state, error FROM workflow_runs ORDER BY started_at DESC NULLS LAST, id DESC LIMIT 1",
+  );
   if (!run) {
     console.log("No run yet.");
   } else {
-    const rows = db.$client
-      .query("SELECT role, key, state, attempts, error, pause FROM agent_runs WHERE root_id = ?1 ORDER BY created_at, rowid")
-      .all(run.id) as Array<{ role: string; key: string; state: string; attempts: number; error: string | null; pause: string | null }>;
+    const rows = await rawAll<{ role: string; key: string; state: string; attempts: number; error: string | null; pause: string | null }>(
+      db,
+      "SELECT role, key, state, attempts, error, pause FROM agent_runs WHERE root_id = ? ORDER BY created_at, id",
+      [run.id],
+    );
     console.log(`Run ${run.ordinal} is "${run.state}" on the screen${run.error ? ` (${run.error})` : ""}.`);
     for (const row of rows) {
       const aside = row.pause ? `paused on ${(JSON.parse(row.pause) as { capability: string }).capability}` : (row.error ?? "");
       console.log(`  ${row.role.padEnd(6)} ${row.key.padEnd(12)} ${row.state.padEnd(10)} attempts ${row.attempts}  ${aside}`);
     }
-    const saved = db.$client.query("SELECT COUNT(*) AS n FROM collection_sources").get() as { n: number };
-    const open = db.$client.query("SELECT title FROM decisions WHERE state = 'open'").all() as { title: string }[];
-    console.log(`Saved to Collections: ${saved.n}. Open questions: ${open.length ? open.map((q) => q.title).join("; ") : "none"}.`);
+    const saved = await rawGet<{ n: number }>(db, "SELECT COUNT(*) AS n FROM collection_sources");
+    const open = await rawAll<{ title: string }>(db, "SELECT title FROM decisions WHERE state = 'open'");
+    console.log(`Saved to Collections: ${saved?.n ?? 0}. Open questions: ${open.length ? open.map((q) => q.title).join("; ") : "none"}.`);
   }
-  db.$client.close();
+  await db.$client.close();
 } else if (command === "revoke" || command === "edit-skill" || command === "skill-off" || command === "skill-on" || command === "drop") {
   // The things a person or the agent would do through the screen or chat, done
   // directly so a drill can be timed against a run in flight.
@@ -235,24 +240,24 @@ if (command === "setup") {
   const { putRecord } = await import("../src/sources/store");
   const db = createDb(DB);
   if (command === "revoke") {
-    revokeWorkflowPermission(db, "screenshot-ingestion", "collections.write");
+    await revokeWorkflowPermission(db, "screenshot-ingestion", "collections.write");
     console.log('Retired the collections.write rule for screenshot-ingestion. A save now has no answer and will pause.');
   } else if (command === "edit-skill") {
-    const before = getSkillBySlug(db, "ingest-screenshot", { includeDisabled: true })!;
-    const edited = updateSkill(db, "ingest-screenshot", { instructions: `${before.instructions}\n\nEdited for a drill at ${new Date().toISOString()}.` });
+    const before = await getSkillBySlug(db, "ingest-screenshot", { includeDisabled: true });
+    const edited = await updateSkill(db, "ingest-screenshot", { instructions: `${before!.instructions}\n\nEdited for a drill at ${new Date().toISOString()}.` });
     console.log(`ingest-screenshot is now at revision ${edited.revision}. Queued subagents will fail as "skill changed", and the workflow needs approving again.`);
   } else if (command === "skill-off" || command === "skill-on") {
-    updateSkill(db, "ingest-screenshot", { enabled: command === "skill-on" });
+    await updateSkill(db, "ingest-screenshot", { enabled: command === "skill-on" });
     console.log(`ingest-screenshot is switched ${command === "skill-on" ? "on" : "off"}.`);
   } else {
     if (!argument) {
       console.error("Which screenshot? For example: drop drill-003");
       process.exit(1);
     }
-    putRecord("photos", argument, null, new Date().toISOString(), db);
+    await putRecord("photos", argument, null, new Date().toISOString(), db);
     console.log(`${argument} is gone from the source store.`);
   }
-  db.$client.close();
+  await db.$client.close();
 } else {
   console.error("Usage: bun run scripts/workflow-drill.ts setup [count] | model | set <mode> | status | revoke | edit-skill | skill-off | skill-on | drop <uuid>");
   process.exit(1);

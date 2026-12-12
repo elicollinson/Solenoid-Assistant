@@ -2,7 +2,7 @@
 // email addresses and calendar attendees, and hangs them off the OKF contact
 // object — so "Marta Reyes" is one thing across texts, mail, calendar and
 // memory.
-import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { boolean, check, index, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { TRUST_STATE, inList, ts, tsReq } from "./_shared";
 import { entityId } from "./entities";
@@ -10,7 +10,7 @@ import { entityId } from "./entities";
 export const PARTICIPANT_KIND = ["person", "org", "agent", "system", "self"] as const;
 export const HANDLE_KIND = ["phone", "email", "imessage", "handle", "other"] as const;
 
-export const participants = sqliteTable("participants", {
+export const participants = pgTable("participants", {
   id: entityId(),
   kind: text({ enum: PARTICIPANT_KIND }).notNull(),
   displayName: text().notNull(),
@@ -25,13 +25,13 @@ export const participants = sqliteTable("participants", {
   index("participants_okf").on(t.okfUri).where(sql`${t.okfUri} is not null`),
 ]);
 
-export const participantHandles = sqliteTable("participant_handles", {
+export const participantHandles = pgTable("participant_handles", {
   id: text().primaryKey(),
   participantId: text().notNull().references(() => participants.id, { onDelete: "cascade" }),
   kind: text({ enum: HANDLE_KIND }).notNull(),
   /** E.164 for phones, lowercased for email. Normalise before writing. */
   value: text().notNull(),
-  isPrimary: integer({ mode: "boolean" }).notNull().default(false),
+  isPrimary: boolean().notNull().default(false),
   verifiedAt: ts(),
 }, (t) => [
   check("participant_handles_kind_check", inList(t.kind, HANDLE_KIND)),

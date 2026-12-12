@@ -3,11 +3,9 @@
 // column renamed on the server or a prop dropped in the kit fails here rather
 // than in a browser.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { createDb, runMigrations, type Db } from "../../../src/db";
+import { type Db } from "../../../src/db";
+import { createTestDb } from "../../../src/db/test";
 import { loadCalendar, loadCalendarItem, type CalendarPayload } from "../../../src/db/queries/calendar";
 import { seedDesignFixtures } from "../../../src/db/seed/design";
 import { zonedTime } from "../../../src/db/seed/time";
@@ -15,7 +13,7 @@ import { CalendarDetail } from "./CalendarDetail";
 import { CalendarView } from "./CalendarView";
 import type { CalendarItem } from "./api";
 
-let dir: string;
+let teardown: () => Promise<void>;
 let db: Db;
 let week: CalendarPayload;
 
@@ -33,30 +31,29 @@ const weekMarkup = (selected: string | null = null) =>
     <CalendarView calendar={week} selected={selected} detailOpen={selected != null} onOpen={noop} />,
   );
 
-const asideMarkup = (title: string) => {
+const asideMarkup = async (title: string) => {
   const item = block(title);
-  const data = loadCalendarItem(db, item.id, MORNING);
+  const data = await loadCalendarItem(db, item.id, MORNING);
   if (!data) throw new Error(`"${title}" did not load`);
   return renderToStaticMarkup(
     <CalendarDetail item={item} detail={{ status: "ready", data }} onClose={noop} onInvoke={noop} />,
   );
 };
 
-beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "solenoid-calendar-render-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  seedDesignFixtures(db, { now: MORNING });
-  week = loadCalendar(db, MORNING);
+beforeAll(async () => {
+  const t = await createTestDb("calendar-render");
+  db = t.db;
+  teardown = t.teardown;
+  await seedDesignFixtures(db, { now: MORNING });
+  week = await loadCalendar(db, MORNING);
 });
 
-afterAll(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterAll(async () => {
+  await teardown();
 });
 
 describe("the canvas", () => {
-  test("draws the header, the counted line, the range and both modes", () => {
+  test("draws the header, the counted line, the range and both modes", async () => {
     const html = weekMarkup();
     expect(html).toContain("Calendar");
     expect(html).toContain("Five of my runs and two of your commitments.");
@@ -64,18 +61,18 @@ describe("the canvas", () => {
     for (const mode of ["Week", "Day"]) expect(html).toContain(`>${mode}<`);
   });
 
-  test("names the four kinds under their swatches", () => {
+  test("names the four kinds under their swatches", async () => {
     const html = weekMarkup();
     for (const label of ["yours", "my runs", "reminders", "held"]) expect(html).toContain(`>${label}<`);
   });
 
-  test("heads every day of the week, today in the accent", () => {
+  test("heads every day of the week, today in the accent", async () => {
     const html = weekMarkup();
     for (const day of ["Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Mon"]) expect(html).toContain(`>${day}<`);
     expect(html).toContain('color:var(--accent)">25<');
   });
 
-  test("draws all four kinds, each with the plane its kind has", () => {
+  test("draws all four kinds, each with the plane its kind has", async () => {
     const html = weekMarkup();
     expect(html).toContain("Latham quarter review");
     expect(html).toContain("vendor-reconciliation");
@@ -85,7 +82,7 @@ describe("the canvas", () => {
     expect(html).toContain("1px dashed var(--line-strong)");
   });
 
-  test("a run is machine output and reads as one", () => {
+  test("a run is machine output and reads as one", async () => {
     const html = weekMarkup();
     expect(html).toContain("run 14 · step 6/11");
     // Mono for the title too, which is what tells a run from a commitment
@@ -96,21 +93,21 @@ describe("the canvas", () => {
     expect(html).not.toContain("weekdays · 06:00");
   });
 
-  test("the hours run down the side and the now-line sits on today", () => {
+  test("the hours run down the side and the now-line sits on today", async () => {
     const html = weekMarkup();
     for (const hour of ["06", "10", "14", "18", "22"]) expect(html).toContain(`>${hour}</span>`);
     expect(html).toContain("border-top:1px solid var(--accent)");
   });
 
-  test("the canvas gives up the third column when something is open", () => {
+  test("the canvas gives up the third column when something is open", async () => {
     expect(weekMarkup()).toContain("grid-column:2 / span 2");
     expect(weekMarkup(block("Latham quarter review").id)).toContain("grid-column:2");
   });
 });
 
 describe("one thing on it", () => {
-  test("an event says what it is, when, and why it is there", () => {
-    const html = asideMarkup("Latham quarter review");
+  test("an event says what it is, when, and why it is there", async () => {
+    const html = await asideMarkup("Latham quarter review");
     expect(html).toContain(">yours<");
     expect(html).toContain("Today, 10:00 – 11:30");
     expect(html).toContain("Why it is here");
@@ -121,8 +118,8 @@ describe("one thing on it", () => {
     expect(html).not.toContain("Where this came from");
   });
 
-  test("a run offers the way back to the workflow that ran it", () => {
-    const html = asideMarkup("vendor-reconciliation");
+  test("a run offers the way back to the workflow that ran it", async () => {
+    const html = await asideMarkup("vendor-reconciliation");
     expect(html).toContain(">my run<");
     expect(html).toContain(">running<");
     expect(html).toContain("Today, from 06:12");
@@ -130,22 +127,22 @@ describe("one thing on it", () => {
     expect(html).toContain("Workflow · Q3 vendor reconciliation");
   });
 
-  test("a reminder is the one Reminders holds, not a second copy of it", () => {
-    const html = asideMarkup("Call Marta back");
+  test("a reminder is the one Reminders holds, not a second copy of it", async () => {
+    const html = await asideMarkup("Call Marta back");
     expect(html).toContain(">reminder<");
     expect(html).toContain("She called on Tuesday while you were out.");
     expect(html).toContain("Reminder · Call Marta back");
   });
 
-  test("a held slot says who offered it and what taking it would do", () => {
-    const html = asideMarkup("Boiler service — first slot");
+  test("a held slot says who offered it and what taking it would do", async () => {
+    const html = await asideMarkup("Boiler service — first slot");
     expect(html).toContain(">held slot<");
     expect(html).toContain("Fenwick Heating");
     expect(html).toContain("Take this one");
     expect(html).toContain("Take Friday instead");
   });
 
-  test("while it is still being read, the block it came from carries the header", () => {
+  test("while it is still being read, the block it came from carries the header", async () => {
     const html = renderToStaticMarkup(
       <CalendarDetail item={block("Latham quarter review")} detail={{ status: "loading" }} onClose={noop} onInvoke={noop} />,
     );
@@ -155,7 +152,7 @@ describe("one thing on it", () => {
     expect(html).not.toContain("Why it is here");
   });
 
-  test("a read that fails says so where the account would have been", () => {
+  test("a read that fails says so where the account would have been", async () => {
     const html = renderToStaticMarkup(
       <CalendarDetail
         item={block("Standup")}

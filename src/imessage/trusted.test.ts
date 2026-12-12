@@ -61,8 +61,8 @@ beforeAll(() => {
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("fetchTrustedMessages", () => {
-  test("drops unknown senders, keeps own, enriches senderName", () => {
-    const { messages, totalInWindow, droppedUntrusted } = fetchTrustedMessages({
+  test("drops unknown senders, keeps own, enriches senderName", async () => {
+    const { messages, totalInWindow, droppedUntrusted } = await fetchTrustedMessages({
       start: atDate(0),
       end: atDate(300),
       gate,
@@ -75,8 +75,8 @@ describe("fetchTrustedMessages", () => {
     expect(messages[1]!.sender).toBe("me");
   });
 
-  test("window bounds are inclusive on both ends", () => {
-    const { messages } = fetchTrustedMessages({
+  test("window bounds are inclusive on both ends", async () => {
+    const { messages } = await fetchTrustedMessages({
       start: atDate(60),
       end: atDate(180),
       gate,
@@ -85,8 +85,8 @@ describe("fetchTrustedMessages", () => {
     expect(messages.map((m) => m.sourceId)).toEqual(["g-me", "g-ada-2"]);
   });
 
-  test("includeOwn: false returns only incoming trusted messages", () => {
-    const { messages, droppedUntrusted } = fetchTrustedMessages({
+  test("includeOwn: false returns only incoming trusted messages", async () => {
+    const { messages, droppedUntrusted } = await fetchTrustedMessages({
       start: atDate(0),
       end: atDate(300),
       includeOwn: false,
@@ -98,14 +98,12 @@ describe("fetchTrustedMessages", () => {
     expect(droppedUntrusted).toBe(1);
   });
 
-  test("start defaults to 24h before end", () => {
-    const { messages } = fetchTrustedMessages({ end: atDate(300), gate, dbPath });
+  test("start defaults to 24h before end", async () => {
+    const { messages } = await fetchTrustedMessages({ end: atDate(300), gate, dbPath });
     expect(messages).toHaveLength(3); // whole fixture is well within 24h of end
   });
 
-  test("throws when start is after end", () => {
-    expect(() =>
-      fetchTrustedMessages({ start: atDate(300), end: atDate(0), gate, dbPath }),
-    ).toThrow(/start .* after end/);
+  test("throws when start is after end", async () => {
+    await expect(fetchTrustedMessages({ start: atDate(300), end: atDate(0), gate, dbPath })).rejects.toThrow(/start .* after end/);
   });
 });

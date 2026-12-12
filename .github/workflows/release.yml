@@ -25,6 +25,18 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_PASSWORD: solenoid-test
+          POSTGRES_DB: solenoid_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -36,7 +48,12 @@ jobs:
 
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
+      # On the Mini the suite runs through dbproxy against the real server; a
+      # runner cannot reach it, so it gets a throwaway one. Each test file
+      # works in a schema of its own either way (src/db/test.ts).
       - run: bun test
+        env:
+          TEST_DATABASE_URL: postgres://postgres:solenoid-test@localhost:5432/solenoid_test
 
   image:
     needs: quality

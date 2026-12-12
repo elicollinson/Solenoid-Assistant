@@ -19,10 +19,9 @@ x-app-env: &app-env
   # what keeps it on the host's loopback. See the HOST comment in .env.example.
   HOST: "0.0.0.0"
   PORT: "3000"
-  # Inside the container the database lives on a named volume, not a bind
-  # mount: SQLite locking across the macOS/VM filesystem boundary is not
-  # reliable, and this file is opened by two containers at once.
-  DATABASE_URL: /app/data/solenoid.db
+  # The `postgres` service below. This stack is self-contained; the mini-cloud
+  # deployment instead points DATABASE_URL at dbproxy on the Mini.
+  DATABASE_URL: postgres://solenoid_app:solenoid-local@postgres:5432/solenoid
   PHOENIX_COLLECTOR_ENDPOINT: http://phoenix:6006
   # Structured logs. Inside the compose network this is a service name; on
   # the host (`bun start`) the default in .env.example reaches the published
@@ -80,10 +79,31 @@ x-app: &app
   logging: *logging
 
 services:
-  # One-shot, so the server and the worker do not race each other applying the
-  # same migrations to the same file on a cold start.
+  # PostgreSQL with pgvector; pg_trgm and unaccent ship with it. The password
+  # is local to this compose network and no port is published.
+  postgres:
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: solenoid_app
+      POSTGRES_PASSWORD: solenoid-local
+      POSTGRES_DB: solenoid
+    volumes:
+      - solenoid-postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U solenoid_app -d solenoid"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    logging: *logging
+
+  # One-shot. The server and the worker also migrate at boot, under a lock;
+  # this makes a failed migration fail the start rather than the first request.
   migrate:
     <<: *app
+    depends_on:
+      postgres:
+        condition: service_healthy
     command: ["bun", "run", "scripts/db-migrate.ts"]
     restart: "no"
 
@@ -176,4 +196,5 @@ services:
 
 volumes:
   solenoid-data:
+  solenoid-postgres:
   victorialogs-data:

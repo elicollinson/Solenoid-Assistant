@@ -49,11 +49,10 @@ export class NoSuchWorkflowPermissionError extends Error {
  * forging a decision nobody made.
  */
 export interface Authorship {
-  by?: (typeof s.AUTHOR)[number];
+  by?: typeof s.AUTHOR[number];
 }
-
-function require_(db: Db, slug: string): typeof s.workflows.$inferSelect {
-  const [workflow] = db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
+async function require_(db: Db, slug: string): Promise<typeof s.workflows.$inferSelect> {
+  const [workflow] = await db.select().from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1);
   if (!workflow) throw new NoSuchWorkflowError(slug);
   return workflow;
 }
@@ -77,24 +76,18 @@ export interface PauseOptions extends Authorship {
  * timestamp is the answer to "since when", and answering it again with today's
  * date would lose the only fact it carries.
  */
-export function setWorkflowPaused(
-  db: Db,
-  slug: string,
-  paused: boolean,
-  now: Date = new Date(),
-  options: PauseOptions = {},
-): void {
-  const workflow = require_(db, slug);
-  if ((workflow.pausedAt != null) === paused) return;
-
-  db.update(s.workflows)
-    .set(
-      paused
-        ? { pausedAt: now, pausedBy: options.by ?? "user", pauseReason: options.reason?.trim() || null }
-        : { pausedAt: null, pausedBy: null, pauseReason: null },
-    )
-    .where(eq(s.workflows.id, workflow.id))
-    .run();
+export async function setWorkflowPaused(db: Db, slug: string, paused: boolean, now: Date = new Date(), options: PauseOptions = {}): Promise<void> {
+  const workflow = await require_(db, slug);
+  if (workflow.pausedAt != null === paused) return;
+  await db.update(s.workflows).set(paused ? {
+    pausedAt: now,
+    pausedBy: options.by ?? "user",
+    pauseReason: options.reason?.trim() || null
+  } : {
+    pausedAt: null,
+    pausedBy: null,
+    pauseReason: null
+  }).where(eq(s.workflows.id, workflow.id));
 }
 
 /**
@@ -108,46 +101,27 @@ export function setWorkflowPaused(
  * the way it was set up" is the absence of an instruction, not an instruction
  * saying so.
  */
-export function setWorkflowInstructions(
-  db: Db,
-  slug: string,
-  text: string,
-  now: Date = new Date(),
-  options: Authorship = {},
-): void {
-  const workflow = require_(db, slug);
+export async function setWorkflowInstructions(db: Db, slug: string, text: string, now: Date = new Date(), options: Authorship = {}): Promise<void> {
+  const workflow = await require_(db, slug);
   const trimmed = text.trim();
-
-  const [active] = db
-    .select()
-    .from(s.workflowInstructions)
-    .where(and(eq(s.workflowInstructions.workflowId, workflow.id), isNull(s.workflowInstructions.retiredAt)))
-    .orderBy(desc(s.workflowInstructions.version))
-    .limit(1)
-    .all();
-
+  const [active] = await db.select().from(s.workflowInstructions).where(and(eq(s.workflowInstructions.workflowId, workflow.id), isNull(s.workflowInstructions.retiredAt))).orderBy(desc(s.workflowInstructions.version)).limit(1);
   if (active?.text === trimmed) return;
-
-  db.transaction((t) => {
+  await db.transaction(async t => {
     if (active) {
-      t.update(s.workflowInstructions)
-        .set({ retiredAt: now })
-        .where(eq(s.workflowInstructions.id, active.id))
-        .run();
+      await t.update(s.workflowInstructions).set({
+        retiredAt: now
+      }).where(eq(s.workflowInstructions.id, active.id));
     }
     if (!trimmed) return;
-
-    t.insert(s.workflowInstructions)
-      .values({
-        id: ulid(now.getTime()),
-        workflowId: workflow.id,
-        text: trimmed,
-        authoredBy: options.by ?? "user",
-        version: (active?.version ?? 0) + 1,
-        effectiveFrom: now,
-        supersedesId: active?.id ?? null,
-      })
-      .run();
+    await t.insert(s.workflowInstructions).values({
+      id: ulid(now.getTime()),
+      workflowId: workflow.id,
+      text: trimmed,
+      authoredBy: options.by ?? "user",
+      version: (active?.version ?? 0) + 1,
+      effectiveFrom: now,
+      supersedesId: active?.id ?? null
+    });
   });
 }
 
@@ -163,33 +137,27 @@ export function setWorkflowInstructions(
  * a superseded summary is not part of why any run did anything. Empty text
  * removes it, and the pane draws nothing rather than a stale line.
  */
-export function setWorkflowSummary(db: Db, slug: string, text: string, now: Date = new Date()): void {
-  const workflow = require_(db, slug);
+export async function setWorkflowSummary(db: Db, slug: string, text: string, now: Date = new Date()): Promise<void> {
+  const workflow = await require_(db, slug);
   const trimmed = text.trim();
-
-  db.transaction((t) => {
+  await db.transaction(async t => {
     // Delete then insert rather than upsert: `narratives_slot_unique` is on
     // (subject, slot, surface, ordinal), so a row already written for one
     // surface would collide with the "any" copy this writes instead of being
     // replaced by it. Clearing the slot outright is the only way to end up with
     // exactly one summary.
-    t.delete(s.narratives)
-      .where(and(eq(s.narratives.subjectId, workflow.id), eq(s.narratives.slot, "summary")))
-      .run();
+    await t.delete(s.narratives).where(and(eq(s.narratives.subjectId, workflow.id), eq(s.narratives.slot, "summary")));
     if (!trimmed) return;
-
-    t.insert(s.narratives)
-      .values({
-        id: ulid(now.getTime()),
-        subjectId: workflow.id,
-        slot: "summary",
-        surface: "any",
-        ordinal: 0,
-        text: trimmed,
-        authoredBy: "agent",
-        generatedAt: now,
-      })
-      .run();
+    await t.insert(s.narratives).values({
+      id: ulid(now.getTime()),
+      subjectId: workflow.id,
+      slot: "summary",
+      surface: "any",
+      ordinal: 0,
+      text: trimmed,
+      authoredBy: "agent",
+      generatedAt: now
+    });
   });
 }
 
@@ -219,45 +187,42 @@ export interface ScheduleChange {
  * "Unscheduled" while the reason it stopped running went unrecorded; the way to
  * stop a workflow is `setWorkflowPaused`, which says who did it and when.
  */
-export function setWorkflowSchedule(db: Db, slug: string, change: ScheduleChange, now: Date = new Date()): void {
-  const workflow = require_(db, slug);
+export async function setWorkflowSchedule(db: Db, slug: string, change: ScheduleChange, now: Date = new Date()): Promise<void> {
+  const workflow = await require_(db, slug);
   const rrule = change.rrule.trim();
   const cadence = change.cadence.trim();
   if (!rrule) throw new Error("A schedule needs an rrule: pause the workflow rather than emptying its rule");
   if (!cadence) throw new Error("A schedule needs a cadence in words: it is what the table shows instead of the rule");
-
-  const [existing] = db
-    .select()
-    .from(s.workflowSchedules)
-    .where(eq(s.workflowSchedules.workflowId, workflow.id))
-    .limit(1)
-    .all();
-
+  const [existing] = await db.select().from(s.workflowSchedules).where(eq(s.workflowSchedules.workflowId, workflow.id)).limit(1);
   if (!existing) {
-    db.insert(s.workflowSchedules)
-      .values({
-        id: ulid(now.getTime()),
-        workflowId: workflow.id,
-        rrule,
-        label: cadence,
-        ...(change.tz ? { tz: change.tz } : {}),
-        ...(change.jitterSecs === undefined ? {} : { jitterSecs: change.jitterSecs }),
-      })
-      .run();
-    return;
-  }
-
-  const moved = existing.rrule !== rrule || (change.tz !== undefined && change.tz !== existing.tz);
-  db.update(s.workflowSchedules)
-    .set({
+    await db.insert(s.workflowSchedules).values({
+      id: ulid(now.getTime()),
+      workflowId: workflow.id,
       rrule,
       label: cadence,
-      ...(change.tz ? { tz: change.tz } : {}),
-      ...(change.jitterSecs === undefined ? {} : { jitterSecs: change.jitterSecs }),
-      ...(moved ? { nextRunAt: null } : {}),
-    })
-    .where(eq(s.workflowSchedules.id, existing.id))
-    .run();
+      ...(change.tz ? {
+        tz: change.tz
+      } : {}),
+      ...(change.jitterSecs === undefined ? {} : {
+        jitterSecs: change.jitterSecs
+      })
+    });
+    return;
+  }
+  const moved = existing.rrule !== rrule || change.tz !== undefined && change.tz !== existing.tz;
+  await db.update(s.workflowSchedules).set({
+    rrule,
+    label: cadence,
+    ...(change.tz ? {
+      tz: change.tz
+    } : {}),
+    ...(change.jitterSecs === undefined ? {} : {
+      jitterSecs: change.jitterSecs
+    }),
+    ...(moved ? {
+      nextRunAt: null
+    } : {})
+  }).where(eq(s.workflowSchedules.id, existing.id));
 }
 
 /** A workflow somebody made: a skill, a name for it, and the parameters every run of it gets. */
@@ -267,7 +232,7 @@ export interface NewWorkflow {
   /** The slug of the skill a run of it is a run of. */
   skill: string;
   params?: Record<string, unknown>;
-  createdBy?: (typeof s.ACTOR)[number];
+  createdBy?: typeof s.ACTOR[number];
 }
 
 /**
@@ -276,29 +241,59 @@ export interface NewWorkflow {
  * It arrives able to run only once a person has approved its tree: nothing
  * here approves anything, grants anything or schedules anything.
  */
-export function createWorkflow(db: Db, input: NewWorkflow, now: Date = new Date()): { id: string; slug: string } {
+export async function createWorkflow(db: Db, input: NewWorkflow, now: Date = new Date()): Promise<{
+  id: string;
+  slug: string;
+}> {
   const slug = input.slug.trim().toLowerCase();
   const name = input.name.trim();
   if (!/^[a-z][a-z0-9-]{1,63}$/.test(slug)) throw new Error("A workflow's slug is lowercase letters, digits and hyphens, starting with a letter");
   if (!name) throw new Error("A workflow needs a name: it is what the Workflows table shows");
-  const [taken] = db.select({ id: s.workflows.id }).from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1).all();
+  const [taken] = await db.select({
+    id: s.workflows.id
+  }).from(s.workflows).where(eq(s.workflows.slug, slug)).limit(1);
   if (taken) throw new Error(`There is already a workflow called ${slug}`);
-  const [skill] = db.select({ id: s.skills.id }).from(s.skills).where(eq(s.skills.slug, input.skill)).limit(1).all();
+  const [skill] = await db.select({
+    id: s.skills.id
+  }).from(s.skills).where(eq(s.skills.slug, input.skill)).limit(1);
   if (!skill) throw new Error(`There is no skill called ${input.skill}: save the skill first`);
-
   const id = ulid(now.getTime());
-  db.transaction((t) => {
-    t.insert(s.entities).values({ id, kind: "workflow", createdAt: now, updatedAt: now }).run();
-    t.insert(s.workflows)
-      .values({ id, slug, name, triggerKind: "on_demand", enabled: true, createdAt: now, skillId: skill.id, params: input.params ?? {} })
-      .run();
+  await db.transaction(async t => {
+    await t.insert(s.entities).values({
+      id,
+      kind: "workflow",
+      createdAt: now,
+      updatedAt: now
+    });
+    await t.insert(s.workflows).values({
+      id,
+      slug,
+      name,
+      triggerKind: "on_demand",
+      enabled: true,
+      createdAt: now,
+      skillId: skill.id,
+      params: input.params ?? {}
+    });
     const versionId = ulid(now.getTime());
-    t.insert(s.workflowVersions)
-      .values({ id: versionId, workflowId: id, version: 1, config: { cadence: "On demand" }, createdAt: now, createdBy: input.createdBy ?? "user" })
-      .run();
-    t.update(s.workflows).set({ currentVersionId: versionId }).where(eq(s.workflows.id, id)).run();
+    await t.insert(s.workflowVersions).values({
+      id: versionId,
+      workflowId: id,
+      version: 1,
+      config: {
+        cadence: "On demand"
+      },
+      createdAt: now,
+      createdBy: input.createdBy ?? "user"
+    });
+    await t.update(s.workflows).set({
+      currentVersionId: versionId
+    }).where(eq(s.workflows.id, id));
   });
-  return { id, slug };
+  return {
+    id,
+    slug
+  };
 }
 
 /** A run to start once, at a time still to come. */
@@ -306,43 +301,56 @@ export interface OneOffRunRequest {
   runAt: Date;
   /** What to run it with. Checked against the skill's inputs when the run starts. */
   args?: Record<string, unknown>;
-  createdBy?: (typeof s.ACTOR)[number];
+  createdBy?: typeof s.ACTOR[number];
 }
 
 /**
  * Ask for one run of a workflow at a later time. The repeating schedule, if
  * there is one, is left as it is: this is one more run, not a change of rule.
  */
-export function scheduleOneOffRun(db: Db, slug: string, request: OneOffRunRequest, now: Date = new Date()): { id: string; runAt: Date } {
-  const workflow = require_(db, slug);
+export async function scheduleOneOffRun(db: Db, slug: string, request: OneOffRunRequest, now: Date = new Date()): Promise<{
+  id: string;
+  runAt: Date;
+}> {
+  const workflow = await require_(db, slug);
   if (Number.isNaN(request.runAt.getTime())) throw new Error("A one-off run needs a real date and time");
   if (request.runAt.getTime() <= now.getTime()) throw new Error("A one-off run needs a time still to come: to run it now, run it");
   const id = ulid(now.getTime());
-  db.insert(s.workflowOneOffRuns)
-    .values({ id, workflowId: workflow.id, runAt: request.runAt, args: request.args ?? {}, createdAt: now, createdBy: request.createdBy ?? "user" })
-    .run();
-  return { id, runAt: request.runAt };
+  await db.insert(s.workflowOneOffRuns).values({
+    id,
+    workflowId: workflow.id,
+    runAt: request.runAt,
+    args: request.args ?? {},
+    createdAt: now,
+    createdBy: request.createdBy ?? "user"
+  });
+  return {
+    id,
+    runAt: request.runAt
+  };
 }
 
 /** Call off a one-off run that has not started. False when there is none by that id still waiting. */
-export function cancelOneOffRun(db: Db, id: string, now: Date = new Date()): boolean {
-  const changed = db
-    .update(s.workflowOneOffRuns)
-    .set({ cancelledAt: now })
-    .where(and(eq(s.workflowOneOffRuns.id, id), isNull(s.workflowOneOffRuns.firedAt), isNull(s.workflowOneOffRuns.cancelledAt)))
-    .returning({ id: s.workflowOneOffRuns.id })
-    .all();
+export async function cancelOneOffRun(db: Db, id: string, now: Date = new Date()): Promise<boolean> {
+  const changed = await db.update(s.workflowOneOffRuns).set({
+    cancelledAt: now
+  }).where(and(eq(s.workflowOneOffRuns.id, id), isNull(s.workflowOneOffRuns.firedAt), isNull(s.workflowOneOffRuns.cancelledAt))).returning({
+    id: s.workflowOneOffRuns.id
+  });
   return changed.length > 0;
 }
 
 /** The one-off runs of a workflow still waiting for their time, soonest first. */
-export function pendingOneOffRuns(db: Db, workflowId: string): Array<{ id: string; runAt: Date; args: Record<string, unknown> }> {
-  return db
-    .select({ id: s.workflowOneOffRuns.id, runAt: s.workflowOneOffRuns.runAt, args: s.workflowOneOffRuns.args })
-    .from(s.workflowOneOffRuns)
-    .where(and(eq(s.workflowOneOffRuns.workflowId, workflowId), isNull(s.workflowOneOffRuns.firedAt), isNull(s.workflowOneOffRuns.cancelledAt)))
-    .orderBy(asc(s.workflowOneOffRuns.runAt))
-    .all();
+export async function pendingOneOffRuns(db: Db, workflowId: string): Promise<Array<{
+  id: string;
+  runAt: Date;
+  args: Record<string, unknown>;
+}>> {
+  return await db.select({
+    id: s.workflowOneOffRuns.id,
+    runAt: s.workflowOneOffRuns.runAt,
+    args: s.workflowOneOffRuns.args
+  }).from(s.workflowOneOffRuns).where(and(eq(s.workflowOneOffRuns.workflowId, workflowId), isNull(s.workflowOneOffRuns.firedAt), isNull(s.workflowOneOffRuns.cancelledAt))).orderBy(asc(s.workflowOneOffRuns.runAt));
 }
 
 /** One thing a workflow may do, and how far it may go doing it. */
@@ -352,7 +360,7 @@ export interface PermissionGrant extends Authorship {
   capability: string;
   /** "allow" runs it unaccompanied; "ask" opens a gate the run waits on;
    *  "deny" refuses outright. */
-  mode: (typeof s.PERMISSION_MODE)[number];
+  mode: typeof s.PERMISSION_MODE[number];
   /** The ceiling, in USD cents, where the capability is one with a number on
    *  it. Meaningless on one that has none, and left null there. */
   limitAmountCents?: number;
@@ -373,34 +381,24 @@ export interface PermissionGrant extends Authorship {
  * everything at once, which is not a thing to reach through a tool pointed at
  * one workflow.
  */
-export function grantWorkflowPermission(
-  db: Db,
-  slug: string,
-  grant: PermissionGrant,
-  now: Date = new Date(),
-): void {
-  const workflow = require_(db, slug);
+export async function grantWorkflowPermission(db: Db, slug: string, grant: PermissionGrant, now: Date = new Date()): Promise<void> {
+  const workflow = await require_(db, slug);
   const capability = grant.capability.trim();
   if (!capability) throw new Error("A permission needs a capability: it is the thing being allowed or refused");
-
-  db.transaction((t) => {
-    t.update(s.workflowPermissions)
-      .set({ retiredAt: now })
-      .where(livePermission(workflow.id, capability))
-      .run();
-
-    t.insert(s.workflowPermissions)
-      .values({
-        id: ulid(now.getTime()),
-        workflowId: workflow.id,
-        capability,
-        mode: grant.mode,
-        limitAmountCents: grant.limitAmountCents ?? null,
-        okfPolicyUri: grant.okfPolicyUri?.trim() || null,
-        createdAt: now,
-        createdBy: grant.by ?? "user",
-      })
-      .run();
+  await db.transaction(async t => {
+    await t.update(s.workflowPermissions).set({
+      retiredAt: now
+    }).where(livePermission(workflow.id, capability));
+    await t.insert(s.workflowPermissions).values({
+      id: ulid(now.getTime()),
+      workflowId: workflow.id,
+      capability,
+      mode: grant.mode,
+      limitAmountCents: grant.limitAmountCents ?? null,
+      okfPolicyUri: grant.okfPolicyUri?.trim() || null,
+      createdAt: now,
+      createdBy: grant.by ?? "user"
+    });
   });
 }
 
@@ -412,21 +410,17 @@ export function grantWorkflowPermission(
  * absence of one. Use `grantWorkflowPermission` with mode "deny" to refuse
  * something outright.
  */
-export function revokeWorkflowPermission(db: Db, slug: string, capability: string, now: Date = new Date()): void {
-  const workflow = require_(db, slug);
+export async function revokeWorkflowPermission(db: Db, slug: string, capability: string, now: Date = new Date()): Promise<void> {
+  const workflow = await require_(db, slug);
   const wanted = capability.trim();
-
-  const [live] = db.select().from(s.workflowPermissions).where(livePermission(workflow.id, wanted)).limit(1).all();
+  const [live] = await db.select().from(s.workflowPermissions).where(livePermission(workflow.id, wanted)).limit(1);
   if (!live) throw new NoSuchWorkflowPermissionError(slug, wanted);
-
-  db.update(s.workflowPermissions).set({ retiredAt: now }).where(eq(s.workflowPermissions.id, live.id)).run();
+  await db.update(s.workflowPermissions).set({
+    retiredAt: now
+  }).where(eq(s.workflowPermissions.id, live.id));
 }
 
 /** The one un-retired rule for a capability, if there is one. */
 function livePermission(workflowId: string, capability: string) {
-  return and(
-    eq(s.workflowPermissions.workflowId, workflowId),
-    eq(s.workflowPermissions.capability, capability),
-    isNull(s.workflowPermissions.retiredAt),
-  );
+  return and(eq(s.workflowPermissions.workflowId, workflowId), eq(s.workflowPermissions.capability, capability), isNull(s.workflowPermissions.retiredAt));
 }

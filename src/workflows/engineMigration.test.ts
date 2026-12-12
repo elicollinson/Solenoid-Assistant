@@ -36,7 +36,8 @@ import {
   type LogAttributes,
 } from "../core/logger";
 import { applyRunGuidance, withRunGuidance } from "../core/runGuidance";
-import { createDb, runMigrations, type Db } from "../db";
+import { type Db } from "../db";
+import { createTestDb } from "../db/test";
 import { grantWorkflowPermission } from "../db/mutations/workflows";
 import * as s from "../db/schema";
 import { BUILTIN_SKILLS } from "../skills/builtins";
@@ -166,6 +167,7 @@ function listActiveTsFiles(dirPath: string, exclude: readonly string[] = []): st
 
 let tempDir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 const savedEnvKeys = [
   "NODE_ENV",
   "MODEL_ARMOR_ENABLED",
@@ -180,11 +182,12 @@ const savedEnvKeys = [
 ] as const;
 let savedEnv: Record<string, string | undefined>;
 
-beforeEach(() => {
+beforeEach(async () => {
   tempDir = mkdtempSync(join(tmpdir(), "engine-migration-"));
-  db = createDb(join(tempDir, "test.db"));
-  runMigrations(db);
-  syncWorkflowCatalog(db);
+  const t = await createTestDb("engine-migration");
+  db = t.db;
+  teardown = t.teardown;
+  await syncWorkflowCatalog(db);
   savedEnv = Object.fromEntries(savedEnvKeys.map((k) => [k, process.env[k]]));
 });
 
@@ -196,7 +199,7 @@ afterEach(async () => {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
   }
-  db.$client.close();
+  await teardown();
   rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -368,17 +371,17 @@ describe("architectural & dependency cleanliness", () => {
     // 1. Default (`ask`) refuses, with nobody here to ask; read runs, write does not.
     await runOneWrite("Dentist");
     expect(executed).toEqual(["read"]);
-    expect(db.select().from(s.decisions).all()).toHaveLength(0);
+    expect(await db.select().from(s.decisions)).toHaveLength(0);
 
     // 2. Explicit `deny` on `google-calendar.write` refuses write; read still bypasses gating!
     executed.length = 0;
-    grantWorkflowPermission(db, "log-monitoring", { capability: "google-calendar.write", mode: "deny" });
+    await grantWorkflowPermission(db, "log-monitoring", { capability: "google-calendar.write", mode: "deny" });
     await runOneWrite("Blocked");
     expect(executed).toEqual(["read"]);
 
     // 3. Explicit `allow` executes write once.
     executed.length = 0;
-    grantWorkflowPermission(db, "log-monitoring", { capability: "google-calendar.write", mode: "allow" });
+    await grantWorkflowPermission(db, "log-monitoring", { capability: "google-calendar.write", mode: "allow" });
     await runOneWrite("Allowed");
     expect(executed).toEqual(["read", "write:Allowed"]);
   });
@@ -765,7 +768,7 @@ describe("message-extraction quarantine containment & withRunGuidance isolation"
         intake,
         grader,
         okfManager,
-        retrieveMessages: () => ({
+        retrieveMessages: async () => ({
           returned: 3,
           totalTrustedInWindow: 3,
           totalInWindow: 3,
@@ -795,7 +798,7 @@ describe("message-extraction quarantine containment & withRunGuidance isolation"
           intake: createImessageConversationAgent(testConfig),
           grader,
           okfManager,
-          retrieveMessages: () => ({
+          retrieveMessages: async () => ({
             returned: 1,
             totalTrustedInWindow: 1,
             totalInWindow: 1,

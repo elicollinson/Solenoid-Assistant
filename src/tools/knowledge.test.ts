@@ -12,13 +12,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTool } from "../core/tools";
 import { readOnly, renderBriefing, type ToolGroup } from "../core/toolGroups";
-import { createDb, runMigrations, type Db } from "../db";
+import type { Db } from "../db";
+import { createTestDb } from "../db/test";
 import { reindexOkf } from "../db/okf/reindex";
 import { writeOkfFixture } from "../db/seed/okfBundle";
 import { zonedTime } from "../db/seed/time";
 import { knowledgeGroup } from "./knowledge";
 
 let dir: string;
+let teardown: () => Promise<void>;
 let db: Db;
 let group: ToolGroup;
 
@@ -34,14 +36,13 @@ async function call(name: string, args: unknown = {}): Promise<unknown> {
 
 beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), "knowledge-tools-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+  ({ db, teardown } = await createTestDb("knowledge-tools"));
   await reindexOkf(db, { root: writeOkfFixture(join(dir, "okf")), now: MORNING });
   group = knowledgeGroup({ db, okf: { root: join(dir, "okf"), actor: "test" } });
 });
 
-afterAll(() => {
-  db.$client.close();
+afterAll(async () => {
+  await teardown();
   rmSync(dir, { recursive: true, force: true });
 });
 

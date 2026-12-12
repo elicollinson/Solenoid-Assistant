@@ -5,7 +5,7 @@
 // content and metadata so built-in and user-created skills share one record.
 import type { SkillInputField, SkillOutputField } from "@elicollinson/solenoid-engine";
 import { sql } from "drizzle-orm";
-import { check, index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { check, index, integer, pgTable, text } from "drizzle-orm/pg-core";
 import { boolTrue, inList, json, tsReq } from "./_shared";
 
 export const SKILL_SOURCE = ["builtin", "user"] as const;
@@ -14,7 +14,7 @@ export type SkillSource = (typeof SKILL_SOURCE)[number];
 export const ON_FLAGGED_OUTPUT = ["withhold", "stop"] as const;
 export type OnFlaggedOutput = (typeof ON_FLAGGED_OUTPUT)[number];
 
-export const skills = sqliteTable(
+export const skills = pgTable(
   "skills",
   {
     id: text().primaryKey(),

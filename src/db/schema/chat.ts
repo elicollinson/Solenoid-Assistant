@@ -11,7 +11,7 @@
 // conversation that transcribes it — and a module that imports both is cleaner
 // than two modules importing each other.
 import { sql } from "drizzle-orm";
-import { index, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { index, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
 import { decisions } from "./decisions";
 import { messages } from "./conversations";
 import { workflowRuns } from "./workflows";
@@ -20,7 +20,7 @@ import { workflowRuns } from "./workflows";
  * 1:1 extension of `messages`. Only turns the agent authored have a row, and
  * only when the turn does more than speak.
  */
-export const agentTurns = sqliteTable("agent_turns", {
+export const agentTurns = pgTable("agent_turns", {
   messageId: text().primaryKey().references(() => messages.id, { onDelete: "cascade" }),
   /**
    * The turn where the agent put something to you and stopped. The bubble's

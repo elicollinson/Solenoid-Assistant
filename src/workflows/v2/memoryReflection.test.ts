@@ -54,9 +54,9 @@ async function world(): Promise<void> {
   w = await testWorld({ reflection: { root, neighbors } });
   w.model.scripts.set("memory-reflection", parent);
 }
-const workflow = () => w.db.select().from(s.workflows).where(eq(s.workflows.slug, "okf-reflection")).get()!;
+const workflow = async () => (await w.db.select().from(s.workflows).where(eq(s.workflows.slug, "okf-reflection")).limit(1))[0]!;
 async function run(): Promise<string> {
-  const { runId } = requestSkillRun(w.db, workflow(), {}, { now: NOW });
+  const { runId } = await requestSkillRun(w.db, await workflow(), {}, { now: NOW });
   await w.runtime.queue.idle();
   return runId;
 }
@@ -78,7 +78,7 @@ describe("memory reflection as skills", () => {
       step === 0 ? call("okf_save_reflection", { group: given(opening).group, synthesis: synthesisOf(given(opening)) }) : call("submit_result", { outcome: "saved" }),
     );
     const runId = await run();
-    expect(w.runRow(runId).state).toBe("done");
+    expect((await w.runRow(runId)).state).toBe("done");
     const saved = await overview();
     expect(saved).toContain("enjoyed a long one in April");
     expect(saved).toContain("> In March Dad preferred short movies.");
@@ -92,8 +92,8 @@ describe("memory reflection as skills", () => {
 
     // A second run finds the overview current and queues nothing.
     const again = await run();
-    expect(w.runRow(again).state).toBe("done");
-    expect(w.db.select().from(s.agentRuns).where(eq(s.agentRuns.rootId, again)).all()).toHaveLength(1);
+    expect((await w.runRow(again)).state).toBe("done");
+    expect(await w.db.select().from(s.agentRuns).where(eq(s.agentRuns.rootId, again))).toHaveLength(1);
   });
 
   test("a synthesis with a quote that is not in its source is refused and nothing is written", async () => {
@@ -105,7 +105,7 @@ describe("memory reflection as skills", () => {
       return call("submit_result", { outcome: "kept_separate", reason: "The save was refused." });
     });
     const runId = await run();
-    expect(w.runRow(runId).state).toBe("done");
+    expect((await w.runRow(runId)).state).toBe("done");
     expect(refusal).toContain("unsupported source evidence");
     expect(await overview()).toBeUndefined();
     expect(await Bun.file(join(root, "memories/preferences.md")).text()).not.toContain("Related overview");

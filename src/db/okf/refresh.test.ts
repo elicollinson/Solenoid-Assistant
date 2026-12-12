@@ -1,9 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Elysia } from "elysia";
-import { initDb, type Db } from "../index";
+import type { Db } from "../index";
+import { createTestDb } from "../test";
 import { createUiRoutes } from "../../http/routes/ui";
 import { writeOkfFixture } from "../seed/okfBundle";
 import { createKnowledgeRefresh } from "./refresh";
@@ -12,11 +13,17 @@ import { loadKnowledgeObject } from "../queries/knowledge";
 
 let dir: string;
 let db: Db;
-afterEach(() => { db?.$client.close(); if (dir) rmSync(dir, { recursive: true, force: true }); });
+let teardown: () => Promise<void>;
+
+beforeEach(async () => {
+  const t = await createTestDb("knowledge-refresh");
+  db = t.db;
+  teardown = t.teardown;
+});
+afterEach(async () => { await teardown(); if (dir) rmSync(dir, { recursive: true, force: true }); });
 
 function setup() {
   dir = mkdtempSync(join(tmpdir(), "knowledge-refresh-"));
-  db = initDb(join(dir, "db.sqlite"));
   const root = writeOkfFixture(join(dir, "okf"));
   const refresh = createKnowledgeRefresh(root);
   const app = new Elysia().use(createUiRoutes(() => db, refresh));
@@ -30,7 +37,7 @@ test("list bootstraps an empty projection and detail re-reads subsequent file ed
   const list = await response.json() as KnowledgePayload;
   expect(list.rows).toHaveLength(5);
   const row = list.rows[0]!;
-  const record = loadKnowledgeObject(db, row.id)!;
+  const record = (await loadKnowledgeObject(db, row.id))!;
   const path = join(root, record.path.replace(/^okf\//, ""));
   writeFileSync(path, readFileSync(path, "utf8") + "\n## A later update\nNewly written detail.\n");
   const detail = await app.handle(new Request(`http://localhost/api/knowledge/${row.id}`));

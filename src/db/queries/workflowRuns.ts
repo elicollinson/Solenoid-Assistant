@@ -176,15 +176,15 @@ export function runSubagents(children: readonly HeadlessRun[]): WorkflowSubagent
 }
 
 /** The parent and children of a run, when the run is a skill's. */
-export function agentRunsOf(db: Db, runId: string): { parent: HeadlessRun; children: HeadlessRun[] } | undefined {
+export async function agentRunsOf(db: Db, runId: string): Promise<{ parent: HeadlessRun; children: HeadlessRun[] } | undefined> {
   const store = new DrizzleQueueStore(db);
-  const parent = store.get(runId);
-  return parent ? { parent, children: store.list({ rootId: runId, role: "child" }) } : undefined;
+  const parent = await store.get(runId);
+  return parent ? { parent, children: await store.list({ rootId: runId, role: "child" }) } : undefined;
 }
 
 /** The skill tree behind a workflow, as the approval shows it. Null for one with no skill behind it. */
-export function skillTreeOf(db: Db, workflow: typeof s.workflows.$inferSelect): WorkflowSkillTree | null {
-  const tree = workflowTree(db, workflow);
+export async function skillTreeOf(db: Db, workflow: typeof s.workflows.$inferSelect): Promise<WorkflowSkillTree | null> {
+  const tree = await workflowTree(db, workflow);
   if (!tree) return null;
   return {
     skills: tree.skills.map((skill) => ({

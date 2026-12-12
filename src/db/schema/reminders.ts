@@ -3,7 +3,7 @@
 // Overdue / Today / This week / Someday is DERIVED from dueAt at query time
 // (Someday = dueAt is null). A stored "Today" is wrong by morning.
 import { sql } from "drizzle-orm";
-import { check, index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { boolean, check, index, pgTable, text } from "drizzle-orm/pg-core";
 import { APP_TZ, AUTHOR, inList, ts, tsReq } from "./_shared";
 import { entityId, entityRefNull } from "./entities";
 import { decisions } from "./decisions";
@@ -12,14 +12,14 @@ import { workflowInstructions } from "./workflows";
 export const REMINDER_STATE = ["attention", "running", "done", "idle", "cancelled"] as const;
 export const REMINDER_ORIGIN = ["okf", "conversation", "message", "workflow", "screenshot", "manual"] as const;
 
-export const reminders = sqliteTable("reminders", {
+export const reminders = pgTable("reminders", {
   id: entityId(),
   title: text().notNull(),
   state: text({ enum: REMINDER_STATE }).notNull().default("idle"),
   /** Null = "Someday" / "No date". */
   dueAt: ts(),
   dueTz: text().notNull().default(APP_TZ),
-  allDay: integer({ mode: "boolean" }).notNull().default(false),
+  allDay: boolean().notNull().default(false),
   setBy: text({ enum: AUTHOR }).notNull().default("agent"),
   setAt: tsReq(),
   /** "from okf:vendor/ferris-terms" / "from thread/9a44" / "set by me" */

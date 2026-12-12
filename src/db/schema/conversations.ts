@@ -6,7 +6,7 @@
 // the search, evidence and pinning code for no gain. A workflow run's
 // transcript is also a conversation, channel = 'agent_chat'.
 import { sql } from "drizzle-orm";
-import { check, index, integer, primaryKey, sqliteTable, text, uniqueIndex, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
+import { boolean, check, index, integer, primaryKey, pgTable, text, uniqueIndex, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { SAFETY_STATE, TRUST_STATE, inList, json, ts, tsReq } from "./_shared";
 import { entityId } from "./entities";
 import { participants } from "./people";
@@ -14,7 +14,7 @@ import { participants } from "./people";
 export const CHANNEL = ["imessage", "sms", "email", "agent_chat", "call", "other"] as const;
 export type Channel = (typeof CHANNEL)[number];
 
-export const conversations = sqliteTable("conversations", {
+export const conversations = pgTable("conversations", {
   id: entityId(),
   channel: text({ enum: CHANNEL }).notNull(),
   /** chat_identifier for iMessage, threadId for Gmail. */
@@ -23,7 +23,7 @@ export const conversations = sqliteTable("conversations", {
   subject: text(),
   /** "Fenwick Heating · +44 7700 900412" */
   counterpartyLabel: text(),
-  isGroup: integer({ mode: "boolean" }).notNull().default(false),
+  isGroup: boolean().notNull().default(false),
   startedAt: ts(),
   lastMessageAt: ts(),
   messageCount: integer().notNull().default(0),
@@ -31,7 +31,7 @@ export const conversations = sqliteTable("conversations", {
   trustState: text({ enum: TRUST_STATE }).notNull().default("unknown"),
   safetyState: text({ enum: SAFETY_STATE }).notNull().default("unscreened"),
   model: text(),
-  voiceInvoked: integer({ mode: "boolean" }).notNull().default(false),
+  voiceInvoked: boolean().notNull().default(false),
   archivedAt: ts(),
 }, (t) => [
   check("conversations_channel_check", inList(t.channel, CHANNEL)),
@@ -43,7 +43,7 @@ export const conversations = sqliteTable("conversations", {
 
 export const PARTICIPANT_ROLE = ["me", "them", "agent", "cc", "bcc", "organizer"] as const;
 
-export const conversationParticipants = sqliteTable("conversation_participants", {
+export const conversationParticipants = pgTable("conversation_participants", {
   conversationId: text().notNull().references(() => conversations.id, { onDelete: "cascade" }),
   participantId: text().notNull().references(() => participants.id, { onDelete: "cascade" }),
   role: text({ enum: PARTICIPANT_ROLE }).notNull().default("them"),
@@ -55,7 +55,7 @@ export const conversationParticipants = sqliteTable("conversation_participants",
 export const DIRECTION = ["inbound", "outbound", "system"] as const;
 export const BODY_FORMAT = ["text", "html", "markdown"] as const;
 
-export const messages = sqliteTable("messages", {
+export const messages = pgTable("messages", {
   id: entityId(),
   conversationId: text().notNull().references(() => conversations.id, { onDelete: "cascade" }),
   /** message.guid from chat.db — the dedup key across overlapping reads. */
@@ -67,10 +67,10 @@ export const messages = sqliteTable("messages", {
   body: text().notNull().default(""),
   bodyFormat: text({ enum: BODY_FORMAT }).notNull().default("text"),
   service: text(),
-  hasAttachments: integer({ mode: "boolean" }).notNull().default(false),
-  replyToId: text().references((): AnySQLiteColumn => messages.id, { onDelete: "set null" }),
+  hasAttachments: boolean().notNull().default(false),
+  replyToId: text().references((): AnyPgColumn => messages.id, { onDelete: "set null" }),
   /** A draft the agent wrote and is holding for you. */
-  isDraft: integer({ mode: "boolean" }).notNull().default(false),
+  isDraft: boolean().notNull().default(false),
   draftedByRunId: text(),
   sentBy: text({ enum: ["user", "agent"] as const }),
   safetyState: text({ enum: SAFETY_STATE }).notNull().default("unscreened"),
@@ -82,11 +82,11 @@ export const messages = sqliteTable("messages", {
   uniqueIndex("messages_external").on(t.conversationId, t.externalId),
   index("messages_conversation_seq").on(t.conversationId, t.seq),
   index("messages_sent_at").on(t.sentAt),
-  index("messages_draft").on(t.conversationId).where(sql`${t.isDraft} = 1`),
+  index("messages_draft").on(t.conversationId).where(sql`${t.isDraft} = true`),
 ]);
 
 /** 1:1 extension. Only rows whose conversation.channel = 'email'. */
-export const emailMessages = sqliteTable("email_messages", {
+export const emailMessages = pgTable("email_messages", {
   messageId: text().primaryKey().references(() => messages.id, { onDelete: "cascade" }),
   rfcMessageId: text(),
   inReplyTo: text(),
@@ -104,7 +104,7 @@ export const emailMessages = sqliteTable("email_messages", {
   labels: json<string[]>().notNull().default(sql`'[]'`),
 });
 
-export const attachments = sqliteTable("attachments", {
+export const attachments = pgTable("attachments", {
   id: entityId(),
   messageId: text().notNull().references(() => messages.id, { onDelete: "cascade" }),
   filename: text().notNull(),

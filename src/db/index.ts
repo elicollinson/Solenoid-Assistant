@@ -1,67 +1,85 @@
 // The database handle.
 //
-// One SQLite file, opened in WAL mode with foreign keys on. Foreign keys are
-// OFF by default in SQLite and are per-connection, not per-database, so every
-// connection must turn them on or the entity supertype enforces nothing.
-import { Database } from "bun:sqlite";
-import { drizzle, type BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
-import { migrate } from "drizzle-orm/bun-sqlite/migrator";
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+// Postgres via Bun's built-in SQL client (drizzle-orm/bun-sql). Connections
+// are lazy: the client connects on the first query and the connection pool is
+// the driver's. Migrations are applied explicitly at boot by the server, the
+// worker and the migrate script (`await runMigrations(getDb())`) — getDb()
+// only opens the handle.
+import { SQL } from "bun";
+import { drizzle, type BunSQLDatabase } from "drizzle-orm/bun-sql";
+import { migrate } from "drizzle-orm/bun-sql/migrator";
 import * as schema from "./schema";
 
 export * as schema from "./schema";
 export { ulid, okfObjectId, okfFieldId, okfFieldIds } from "./ids";
 
-export type Db = BunSQLiteDatabase<typeof schema> & { $client: Database };
+export type Db = BunSQLDatabase<typeof schema> & { $client: SQL };
 
-export const DEFAULT_DB_PATH = process.env.DATABASE_URL ?? "./data/solenoid.db";
+export const DEFAULT_DATABASE_URL =
+  process.env.DATABASE_URL ?? "postgres://postgres:postgres@localhost:5432/solenoid";
 const MIGRATIONS_FOLDER = "./drizzle";
 
-/** Open a connection and apply the pragmas that must hold on every one of them. */
-export function openSqlite(path: string = DEFAULT_DB_PATH): Database {
-  if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-  const sqlite = new Database(path, { create: true });
-
-  sqlite.exec("PRAGMA journal_mode = WAL");
-  sqlite.exec("PRAGMA foreign_keys = ON");
-  sqlite.exec("PRAGMA busy_timeout = 5000");
-  // Enforce the CHECK on the supertype rather than trusting callers.
-  sqlite.exec("PRAGMA synchronous = NORMAL");
-
-  return sqlite;
+/**
+ * Open a connection handle. The connection opens lazily on first query.
+ * `searchPath` is sent as a startup parameter, so every pooled connection gets
+ * it (dbproxy forwards it); the tests use it to work in a schema of their own.
+ */
+export function openDb(url: string = DEFAULT_DATABASE_URL, opts: { searchPath?: string; max?: number } = {}): Db {
+  const client = new SQL(url, {
+    ...(opts.searchPath ? { connection: { search_path: opts.searchPath } } : {}),
+    ...(opts.max ? { max: opts.max } : {}),
+  });
+  return drizzle({ client, schema, casing: "snake_case" }) as Db;
 }
 
-export function createDb(path: string = DEFAULT_DB_PATH): Db {
-  const sqlite = openSqlite(path);
-  return drizzle({ client: sqlite, schema, casing: "snake_case" }) as Db;
-}
-
-/** Apply every pending migration. Safe to call on every boot. */
-export function runMigrations(db: Db, folder: string = MIGRATIONS_FOLDER): void {
+/**
+ * Apply every pending migration. Safe to call on every boot. The migration
+ * SQL names no schema, so it lands in the connection's current schema, and the
+ * applied-migrations table is kept there with it: `public` for the
+ * application, and a schema of its own for each test file.
+ */
+export async function runMigrations(db: Db, folder: string = MIGRATIONS_FOLDER): Promise<void> {
+  // The server and the worker both migrate at boot and may start together.
+  // A session lock, held on a connection of its own, makes the second wait
+  // for the first and then find nothing left to apply.
+  const lock = await db.$client.reserve();
   try {
-    migrate(db, { migrationsFolder: folder });
-  } catch {
-    // The server and the worker boot together and both migrate. Drizzle reads
-    // which migrations are applied before it takes the write lock, so the
-    // slower one replays what the faster one just committed and fails (its
-    // transaction rolls back). Reading again sees them applied; a migration
-    // that is really broken fails again here.
-    migrate(db, { migrationsFolder: folder });
+    const [row] = (await lock.unsafe(
+      "SELECT current_schema() AS schema, pg_advisory_lock(hashtext('solenoid-migrate:' || current_schema())) AS locked",
+    )) as { schema: string }[];
+    await migrate(db, { migrationsFolder: folder, migrationsSchema: row!.schema });
+  } finally {
+    await lock.unsafe("SELECT pg_advisory_unlock(hashtext('solenoid-migrate:' || current_schema()))").catch(() => {});
+    lock.release();
   }
 }
 
 /** A migrated database, ready to use. The normal entry point. */
-export function initDb(path: string = DEFAULT_DB_PATH): Db {
-  const db = createDb(path);
-  runMigrations(db);
+export async function initDb(url: string = DEFAULT_DATABASE_URL): Promise<Db> {
+  const db = openDb(url);
+  await runMigrations(db);
   return db;
+}
+
+/** An unmigrated handle, for the migrate script and tests. */
+export function createDb(url: string = DEFAULT_DATABASE_URL): Db {
+  return openDb(url);
 }
 
 let shared: Db | undefined;
 
-/** The process-wide handle, opened and migrated on first use. */
+/** The process-wide handle. Opened lazily; migrations run at boot, not here. */
 export function getDb(): Db {
-  shared ??= initDb();
+  shared ??= openDb();
   return shared;
+}
+
+/** Cheap reachability probe for health checks. Never throws. */
+export async function pingDb(db: Db): Promise<{ ok: boolean; error: string | null }> {
+  try {
+    await db.execute("SELECT 1");
+    return { ok: true, error: null };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }

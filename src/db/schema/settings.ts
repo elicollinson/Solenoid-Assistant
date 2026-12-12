@@ -13,7 +13,7 @@
 // are not settings: they live in a table with no column a key could be returned
 // from.
 import { sql } from "drizzle-orm";
-import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { boolean, check, index, integer, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
 import { ACTOR, AUTHOR, bool, boolTrue, inList, json, ts, tsReq } from "./_shared";
 import { workflowRuns } from "./workflows";
 
@@ -31,7 +31,7 @@ export const SETTING_SOURCE = [
  * unset one carries an amber mark and a count on the tab. The registry also
  * gives `connection_checks` something real to point at.
  */
-export const settings = sqliteTable("settings", {
+export const settings = pgTable("settings", {
   key: text().primaryKey(),
   /** Null is "nothing here yet", which is a state the screen draws. */
   value: json<unknown>(),
@@ -62,7 +62,7 @@ export const SECRET_STORAGE = ["env", "keychain", "file"] as const;
  * would have nowhere to read it from. `hint` is at most the last four
  * characters: enough to tell two keys apart, useless as a key.
  */
-export const secrets = sqliteTable("secrets", {
+export const secrets = pgTable("secrets", {
   /** "openrouter.apiKey" */
   key: text().primaryKey(),
   /** "OpenRouter" — what the row is called on screen. */
@@ -78,7 +78,7 @@ export const secrets = sqliteTable("secrets", {
   setBy: text({ enum: AUTHOR }),
   /** "Used forty seconds ago" is this against the clock, never a stored phrase. */
   lastUsedAt: ts(),
-  lastUsedOk: integer({ mode: "boolean" }),
+  lastUsedOk: boolean(),
   retiredAt: ts(),
 }, (t) => [
   check("secrets_storage_check", inList(t.storage, SECRET_STORAGE)),
@@ -99,7 +99,7 @@ export const STRUCTURED_STRATEGY = ["native", "two-stage"] as const;
  * `ordinal` is unique, so a reorder renumbers the whole chain in one
  * transaction rather than swapping two rows and hoping.
  */
-export const modelRoutes = sqliteTable("model_routes", {
+export const modelRoutes = pgTable("model_routes", {
   id: text().primaryKey(),
   ordinal: integer().notNull(),
   provider: text({ enum: MODEL_PROVIDER }).notNull(),
@@ -137,7 +137,7 @@ export const ROUTE_OUTCOME = ["ok", "failed", "skipped"] as const;
  * `routeId` nulls rather than cascades: deleting a route from the chain is an
  * edit, and it should not quietly reduce last week's failover count to zero.
  */
-export const routeAttempts = sqliteTable("route_attempts", {
+export const routeAttempts = pgTable("route_attempts", {
   id: text().primaryKey(),
   routeId: text().references(() => modelRoutes.id, { onDelete: "set null" }),
   at: tsReq(),
@@ -164,7 +164,7 @@ export const CHECK_KIND = ["probe", "read", "write"] as const;
  * relative to now — so what is stored is an instant and a duration, and the
  * sentence is built when the screen is drawn.
  */
-export const connectionChecks = sqliteTable("connection_checks", {
+export const connectionChecks = pgTable("connection_checks", {
   id: text().primaryKey(),
   /** The setting that names what was reached: "tavily.search". */
   settingKey: text().notNull().references(() => settings.key, { onDelete: "cascade" }),

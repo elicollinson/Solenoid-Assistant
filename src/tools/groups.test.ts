@@ -10,7 +10,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ToolBelt, loaderName, renderBriefing, renderLoaderDescription } from "../core/toolGroups";
-import { createDb, runMigrations, type Db } from "../db";
+import { type Db } from "../db";
+import { createTestDb } from "../db/test";
 import * as s from "../db/schema";
 import {
   NoSuchToolGroupError,
@@ -19,22 +20,24 @@ import {
   type ToolGroupContext,
 } from "./groups";
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
+let okfDir: string;
 let context: ToolGroupContext;
 
 const NAMES = Object.keys(TOOL_GROUP_CATALOG);
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "groups-catalog-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  context = { db, okf: { root: join(dir, "okf"), actor: "catalog/test" } };
+beforeEach(async () => {
+  const t = await createTestDb("groups-catalog");
+  db = t.db;
+  teardown = t.teardown;
+  okfDir = mkdtempSync(join(tmpdir(), "groups-catalog-okf-"));
+  context = { db, okf: { root: join(okfDir, "okf"), actor: "catalog/test" } };
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
+  rmSync(okfDir, { recursive: true, force: true });
 });
 
 describe("the catalog", () => {
@@ -115,18 +118,18 @@ describe("all ten together", () => {
   // write that row could have their text redacted out of the injection screen's
   // view. Two contexts, two databases, byte-identical output — which asserting
   // renderBriefing(g) === renderBriefing(g) never could.
-  test("no group's briefing depends on the data it is built against", () => {
+  test("no group's briefing depends on the data it is built against", async () => {
     const second = mkdtempSync(join(tmpdir(), "groups-catalog-alt-"));
     try {
-      const otherDb = createDb(join(second, "other.db"));
-      runMigrations(otherDb);
+      const t2 = await createTestDb("groups-catalog-alt");
+      const otherDb = t2.db;
       // Something in the tables, so an accidental read would show up as a diff.
       const now = new Date();
       const id = "01JQTESTACTIVITYITEM00000";
-      otherDb.insert(s.entities)
-        .values({ id, kind: "activity_item", createdAt: now, updatedAt: now }).run();
-      otherDb.insert(s.activityItems)
-        .values({ id, occurredAt: now, title: "A row that must not reach a briefing", state: "done" }).run();
+      await otherDb.insert(s.entities)
+        .values({ id, kind: "activity_item", createdAt: now, updatedAt: now });
+      await otherDb.insert(s.activityItems)
+        .values({ id, occurredAt: now, title: "A row that must not reach a briefing", state: "done" });
 
       const other: ToolGroupContext = {
         db: otherDb,
@@ -138,7 +141,7 @@ describe("all ten together", () => {
         expect(renderBriefing(b)).toBe(renderBriefing(a));
         expect(renderLoaderDescription(b)).toBe(renderLoaderDescription(a));
       }
-      otherDb.$client.close();
+      await t2.teardown();
     } finally {
       rmSync(second, { recursive: true, force: true });
     }

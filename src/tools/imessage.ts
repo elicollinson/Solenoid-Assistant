@@ -88,27 +88,27 @@ export interface TrustedMessageWindowResult {
   messages: TrustedMessageView[];
 }
 
-export function readTrustedMessageWindow(
+export async function readTrustedMessageWindow(
   params: ReadTrustedMessageWindowParams = {},
-): TrustedMessageWindowResult {
+): Promise<TrustedMessageWindowResult> {
   const limit = params.limit ?? 200;
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
     throw new RangeError("iMessage read limit must be an integer between 1 and 500");
   }
-  const result = readAllTrustedMessageWindow(params);
+  const result = await readAllTrustedMessageWindow(params);
   const messages = result.messages.slice(-limit);
   return { ...result, returned: messages.length, messages };
 }
 
 /** Complete chronological snapshot for workflows; model-facing tools stay bounded. */
-export function readAllTrustedMessageWindow(
+export async function readAllTrustedMessageWindow(
   params: ReadWindow = {},
-): TrustedMessageWindowResult {
+): Promise<TrustedMessageWindowResult> {
   const { start, end } = resolveWindow(params);
   // Trusted-only by design (spec contactsRead §3): there is deliberately no
   // parameter to include unknown senders — an injected prompt must not be
   // able to ask its way past the trust boundary.
-  const { messages, totalInWindow, droppedUntrusted } = fetchTrustedMessages({ start, end });
+  const { messages, totalInWindow, droppedUntrusted } = await fetchTrustedMessages({ start, end });
   return {
     returned: messages.length,
     totalTrustedInWindow: messages.length,
@@ -239,13 +239,13 @@ export interface IndexConversationsParams extends ReadWindow {
  * participant name comes from the address book on this machine, and the rest
  * are integers and timestamps.
  */
-export function indexConversations(params: IndexConversationsParams = {}): ConversationIndexResult {
+export async function indexConversations(params: IndexConversationsParams = {}): Promise<ConversationIndexResult> {
   const { start, end } = resolveWindow(params);
   const limit = params.limit ?? 50;
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
     throw new RangeError("iMessage conversation limit must be an integer between 1 and 200");
   }
-  const { messages, totalInWindow, droppedUntrusted } = fetchTrustedMessages({ start, end });
+  const { messages, totalInWindow, droppedUntrusted } = await fetchTrustedMessages({ start, end });
 
   interface Bucket extends Omit<ConversationIndexRow, "participants"> {
     // A map so a participant seen twenty times is one entry, and so the first
@@ -368,7 +368,7 @@ export function createReadImessagesTool(window?: ReadWindow): AgentTool {
       kind: "read",
       description: BASE_DESCRIPTION + boundNotice(start, end),
       schema: z.object({ limit: limitSchema }),
-      execute: ({ limit }) => forAgent(readTrustedMessageWindow({ start, end, limit })),
+      execute: async ({ limit }) => forAgent(await readTrustedMessageWindow({ start, end, limit })),
     });
   }
 
@@ -377,8 +377,8 @@ export function createReadImessagesTool(window?: ReadWindow): AgentTool {
     kind: "read",
     description: BASE_DESCRIPTION,
     schema: z.object({ ...openWindowShape, limit: limitSchema }),
-    execute: ({ limit, ...time }) =>
-      forAgent(readTrustedMessageWindow({ ...chosenWindow(time), limit })),
+    execute: async ({ limit, ...time }) =>
+      forAgent(await readTrustedMessageWindow({ ...chosenWindow(time), limit })),
   });
 }
 
@@ -398,7 +398,7 @@ export function createListConversationsTool(window?: ReadWindow): AgentTool {
       kind: "read",
       description: INDEX_DESCRIPTION + boundNotice(start, end),
       schema: z.object({ limit: conversationLimitSchema }),
-      execute: ({ limit }) => indexConversations({ start, end, limit }),
+      execute: async ({ limit }) => indexConversations({ start, end, limit }),
     });
   }
 
@@ -407,7 +407,7 @@ export function createListConversationsTool(window?: ReadWindow): AgentTool {
     kind: "read",
     description: INDEX_DESCRIPTION,
     schema: z.object({ ...openWindowShape, limit: conversationLimitSchema }),
-    execute: ({ limit, ...time }) => indexConversations({ ...chosenWindow(time), limit }),
+    execute: async ({ limit, ...time }) => indexConversations({ ...chosenWindow(time), limit }),
   });
 }
 

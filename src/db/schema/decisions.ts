@@ -6,14 +6,14 @@
 // Not this one" in the feed, and the two-billing-address conflict in memory.
 // They are the same object, so they are one table.
 import { sql } from "drizzle-orm";
-import { check, index, integer, sqliteTable, text, uniqueIndex, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
+import { boolean, check, index, integer, pgTable, text, uniqueIndex, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { ACTOR, inList, json, ts, tsReq } from "./_shared";
 import { entityId, entityRef, entityRefOwned } from "./entities";
 
 export const DECISION_STATE = ["open", "resolved", "dismissed", "expired", "superseded"] as const;
 export const RESOLVED_BY = ["user", "agent", "timeout", "system"] as const;
 
-export const decisions = sqliteTable("decisions", {
+export const decisions = pgTable("decisions", {
   id: entityId(),
   /** What it is about: a run, a reminder, a recommendation, an OKF conflict. */
   subjectId: entityRefOwned(),
@@ -21,14 +21,14 @@ export const decisions = sqliteTable("decisions", {
   body: text(),
   state: text({ enum: DECISION_STATE }).notNull().default("open"),
   /** Does the run sit stopped on this, or is it merely waiting. */
-  blocking: integer({ mode: "boolean" }).notNull().default(false),
+  blocking: boolean().notNull().default(false),
   openedAt: tsReq(),
   dueAt: ts(),
   resolvedAt: ts(),
   resolvedBy: text({ enum: RESOLVED_BY }),
   /** Set by UPDATE after the options exist. See the write-order note below. */
   chosenActionId: text(),
-  supersededById: text().references((): AnySQLiteColumn => decisions.id, { onDelete: "set null" }),
+  supersededById: text().references((): AnyPgColumn => decisions.id, { onDelete: "set null" }),
 }, (t) => [
   check("decisions_state_check", inList(t.state, DECISION_STATE)),
   // The hot path for every "needs you" count in the product.
@@ -59,7 +59,7 @@ export type ActionEffect =
  * workflow", "Trace", "Retry that step". Same table, so the feed renders one
  * row type and the model authors both the same way.
  */
-export const actions = sqliteTable("actions", {
+export const actions = pgTable("actions", {
   id: text().primaryKey(),
   subjectId: entityRef(),
   decisionId: text().references(() => decisions.id, { onDelete: "cascade" }),
@@ -69,9 +69,9 @@ export const actions = sqliteTable("actions", {
   stance: text({ enum: ACTION_STANCE }).notNull().default("neutral"),
   effectKind: text({ enum: ACTION_EFFECT_KIND }).notNull(),
   effect: json<ActionEffect>().notNull().default(sql`'{}'`),
-  enabled: integer({ mode: "boolean" }).notNull().default(true),
-  destructive: integer({ mode: "boolean" }).notNull().default(false),
-  requiresConfirmation: integer({ mode: "boolean" }).notNull().default(false),
+  enabled: boolean().notNull().default(true),
+  destructive: boolean().notNull().default(false),
+  requiresConfirmation: boolean().notNull().default(false),
   /**
    * A model-authored action whose effect is gmail.send must not fire twice
    * because a row re-rendered or a tap double-fired. The unique index below is

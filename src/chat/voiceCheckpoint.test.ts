@@ -1,9 +1,6 @@
 // Surface 6 — Gemini Live Voice Checkpoint Persistence, Bidirectional Voice <-> Typed Chat
 // Handoff, 24-Turn Checkpoint Restore (incl. Extended Thinking Reconnect), and Concurrency Guard.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { Message } from "@ag-ui/core";
 import {
   InteractionStatus,
@@ -27,7 +24,9 @@ import {
   type ExternalTurnInput,
 } from "@elicollinson/solenoid-engine";
 import { loadRuntimeConfig } from "../core/config";
-import { createDb, runMigrations, type Db } from "../db";
+import { type Db } from "../db";
+import { createTestDb } from "../db/test";
+import { rawAll } from "../db/raw";
 import * as s from "../db/schema";
 import { DrizzleCheckpointStore } from "../db/chatCheckpoints";
 import { startConversation } from "../db/mutations/chat";
@@ -125,16 +124,16 @@ interface ClientContentPayload {
   turnComplete: boolean;
 }
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 let conversationId: string;
 let activeCoordinators: SessionCoordinator[];
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "voice-checkpoint-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  conversationId = startConversation(db);
+beforeEach(async () => {
+  const t = await createTestDb("voice-checkpoint");
+  db = t.db;
+  teardown = t.teardown;
+  conversationId = await startConversation(db);
   activeCoordinators = [];
 });
 
@@ -146,8 +145,7 @@ afterEach(async () => {
       // Ignore cleanup errors during Wave 1 stub red phase.
     }
   }
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+  await teardown();
 });
 
 async function buildCoordinator(options: {
@@ -330,11 +328,10 @@ describe("GeminiLiveSession checkpoint persistence", () => {
     );
 
     // Must NOT write to the legacy `messages` table when coordinator is injected!
-    const legacyRows = db
+    const legacyRows = await db
       .select()
       .from(s.messages)
-      .where(eq(s.messages.conversationId, conversationId))
-      .all();
+      .where(eq(s.messages.conversationId, conversationId));
     expect(legacyRows).toHaveLength(0);
 
     // Checkpoint holds the voice turn stamped with `metadata.solenoid.source === 'voice'`.
@@ -362,6 +359,15 @@ describe("voice tool calls and approvals", () => {
     for (let i = 0; i < 20; i++) await Promise.resolve();
     await new Promise((resolve) => setTimeout(resolve, 5));
   };
+  // The database is a round trip away, so "next tick" is not when a stored
+  // approval or a tool's answer shows up. Wait for the thing itself.
+  const until = async (what: string, seen: () => boolean) => {
+    const deadline = Date.now() + 5000;
+    while (!seen()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
 
   function addWrite(
     session: GeminiLiveSession,
@@ -377,10 +383,11 @@ describe("voice tool calls and approvals", () => {
   test("a read is drawn while it runs and the screen re-reads only after the turn is saved", async () => {
     const { coordinator } = await buildCoordinator({ provider: new RoleRoutedProvider([]) });
     const stream: ChatEvent[] = [];
-    let turnsAtReload = -1;
+    // What the screen would get if it re-read the chat the moment the event arrived.
+    let reload: Promise<number> | undefined;
     coordinator.subscribe(conversationId, (event) => {
       stream.push(event);
-      if (event.type === "message") turnsAtReload = loadChat(db, conversationId).turns.length;
+      if (event.type === "message") reload = loadChat(db, conversationId).then((chat) => chat.turns.length);
     });
 
     await withMockedVoiceSession(coordinator, async ({ receive, addTool }) => {
@@ -405,7 +412,7 @@ describe("voice tool calls and approvals", () => {
     });
 
     expect(stream.at(-1)?.type).toBe("message");
-    expect(turnsAtReload).toBe(1);
+    expect(await reload).toBe(1);
     expect(coordinator.getLiveSnapshot(conversationId)).toBeNull();
   });
 
@@ -421,7 +428,7 @@ describe("voice tool calls and approvals", () => {
         return { changed: true };
       });
       await receive({ toolCall: { functionCalls: [{ id: "w-1", name: "test_change", args: { to: "blue" } }] } });
-      await settle();
+      await until("the approval", () => stream.some((e) => e.type === "approval"));
 
       const ask = stream.find((e) => e.type === "approval");
       if (ask?.type !== "approval") throw new Error("no approval was shown");
@@ -433,7 +440,7 @@ describe("voice tool calls and approvals", () => {
       const go = ask.actions.find((a) => a.label === "Go ahead")!;
       const answered = await coordinator.answerDecision(go.id);
       expect(answered).toMatchObject({ outcome: "approved", resumed: true });
-      await settle();
+      await until("the tool's answer", () => toolResponses.length > 0);
 
       expect(ranInChat).toBe(conversationId);
       expect(JSON.stringify(toolResponses[0])).toContain("changed");
@@ -445,7 +452,7 @@ describe("voice tool calls and approvals", () => {
       await settle();
     });
 
-    const turn = loadChat(db, conversationId, new Date(), "desktop", () => "write").turns.at(-1)!;
+    const turn = (await loadChat(db, conversationId, new Date(), "desktop", () => "write")).turns.at(-1)!;
     expect(turn.calls).toMatchObject([{ name: "test.change", kind: "write", status: "completed" }]);
     expect(turn.approval).toMatchObject({
       state: "resolved",
@@ -462,11 +469,11 @@ describe("voice tool calls and approvals", () => {
     await withMockedVoiceSession(coordinator, async ({ session, receive, toolResponses }) => {
       addWrite(session, async () => { ran = true; return {}; });
       await receive({ toolCall: { functionCalls: [{ id: "w-2", name: "test_change" }] } });
-      await settle();
+      await until("the approval", () => stream.some((e) => e.type === "approval"));
       const ask = stream.find((e) => e.type === "approval");
       if (ask?.type !== "approval") throw new Error("no approval was shown");
       await coordinator.answerDecision(ask.actions.find((a) => a.label === "Not this one")!.id);
-      await settle();
+      await until("the tool's answer", () => toolResponses.length > 0);
       expect(ran).toBe(false);
       expect(JSON.stringify(toolResponses[0])).toContain("declined");
     });
@@ -482,7 +489,7 @@ describe("voice tool calls and approvals", () => {
     await withMockedVoiceSession(coordinator, async ({ session, receive }) => {
       addWrite(session, async () => { ran = true; return {}; });
       await receive({ toolCall: { functionCalls: [{ id: "w-3", name: "test_change" }] } });
-      await settle();
+      await until("the approval", () => stream.some((e) => e.type === "approval"));
       const ask = stream.find((e) => e.type === "approval");
       if (ask?.type !== "approval") throw new Error("no approval was shown");
       goId = ask.actions.find((a) => a.label === "Go ahead")!.id;
@@ -490,7 +497,7 @@ describe("voice tool calls and approvals", () => {
       await settle();
     });
 
-    expect(stream.some((e) => e.type === "settled" && e.outcome === "expired")).toBe(true);
+    await until("the approval to expire", () => stream.some((e) => e.type === "settled" && e.outcome === "expired"));
     await expect(coordinator.answerDecision(goId)).rejects.toThrow();
     await settle();
     expect(ran).toBe(false);
@@ -548,7 +555,7 @@ describe("Voice -> Typed Chat handoff", () => {
     });
 
     // Right after voice ends, loadChat() hydrates the voice turns with `source: 'voice'`.
-    const afterVoice = loadChat(db, conversationId);
+    const afterVoice = await loadChat(db, conversationId);
     expect(afterVoice.voiceInvoked).toBe(true);
     expect(afterVoice.model).toBe("models/gemini-4-live");
     expect(afterVoice.turns.map((t) => ({ by: t.by, body: t.body, source: t.source }))).toEqual([
@@ -574,7 +581,7 @@ describe("Voice -> Typed Chat handoff", () => {
     ]);
 
     // Reloaded transcript keeps `source: 'voice'` on the voice turns and distinguishes typed turns.
-    const afterTyped = loadChat(db, conversationId);
+    const afterTyped = await loadChat(db, conversationId);
     expect(afterTyped.turns).toHaveLength(4);
     expect(afterTyped.turns[0]?.source).toBe("voice");
     expect(afterTyped.turns[1]?.source).toBe("voice");
@@ -608,7 +615,7 @@ describe("Typed Chat -> Voice handoff and Extended Thinking reconnect", () => {
 
     // Verify history lives in checkpoints, not legacy `messages`.
     expect(
-      db.select().from(s.messages).where(eq(s.messages.conversationId, conversationId)).all(),
+      await db.select().from(s.messages).where(eq(s.messages.conversationId, conversationId)),
     ).toHaveLength(0);
 
     await withMockedVoiceSession(coordinator, async ({ clientContents }) => {
@@ -699,7 +706,7 @@ describe("Typed Chat -> Voice handoff and Extended Thinking reconnect", () => {
 
     // Still zero legacy `messages` rows written.
     expect(
-      db.select().from(s.messages).where(eq(s.messages.conversationId, conversationId)).all(),
+      await db.select().from(s.messages).where(eq(s.messages.conversationId, conversationId)),
     ).toHaveLength(0);
   });
 });
@@ -792,11 +799,7 @@ describe("voice + background subagent concurrency guard", () => {
     unsubscribe();
 
     // Verify strictly monotonic checkpoint.seq values (1, 2, 3, ...) with zero gaps or duplicates.
-    const seqRows = db.$client
-      .query<{ seq: number }, [string]>(
-        `SELECT seq FROM chat_checkpoints WHERE session_id = ?1 ORDER BY seq ASC`,
-      )
-      .all(conversationId);
+    const seqRows = await rawAll<{ seq: number }>(db, `SELECT seq FROM chat_checkpoints WHERE session_id = ? ORDER BY seq ASC`, [conversationId]);
     expect(seqRows.length).toBeGreaterThanOrEqual(3);
     expect(seqRows.map((r) => r.seq)).toEqual(seqRows.map((_, i) => i + 1));
 
@@ -809,7 +812,7 @@ describe("voice + background subagent concurrency guard", () => {
     expect(transcriptAll).toContain("Quick spoken check-in.");
     expect(transcriptAll).toContain("Voice reply recorded cleanly.");
 
-    const chat = loadChat(db, conversationId);
+    const chat = await loadChat(db, conversationId);
     const bodies = chat.turns.map((t) => t.body).join("\n");
     expect(bodies).toContain("Start watcher in background");
     expect(bodies).toContain("Watcher finished: everything looks green.");

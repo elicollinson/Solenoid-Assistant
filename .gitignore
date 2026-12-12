@@ -62,3 +62,4 @@ phoenix_data/
 
 # Built web assets. The source is tracked; the bundle is not.
 web/dist/
+.claude/worktrees/

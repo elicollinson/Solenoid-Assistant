@@ -14,16 +14,7 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "../index";
 import * as s from "../schema";
-import type {
-  KnowledgeDetailPayload,
-  KnowledgeField,
-  KnowledgeFilter,
-  KnowledgePayload,
-  KnowledgeRef,
-  KnowledgeRow,
-  KnowledgeSource,
-  KnowledgeTrailLine,
-} from "../../shared/knowledge";
+import type { KnowledgeDetailPayload, KnowledgeField, KnowledgeFilter, KnowledgePayload, KnowledgeRef, KnowledgeRow, KnowledgeSource, KnowledgeTrailLine } from "../../shared/knowledge";
 import type { HomeState } from "../../shared/home";
 import type { Surface } from "../../shared/surface";
 import { capitalise, dayKey, dayName, shortDay, spell, stampYear } from "./_format";
@@ -31,9 +22,7 @@ import { surfaceNote } from "./_surface";
 import { GROUPS } from "../okf/classify";
 import { readableSections } from "../okf/fields";
 import { personName, sourceEntries } from "../okf/reindex";
-
 export type * from "../../shared/knowledge";
-
 type OkfObject = typeof s.okfObjects.$inferSelect;
 type OkfField = typeof s.okfFields.$inferSelect;
 
@@ -64,7 +53,6 @@ function markFor(o: OkfObject, conflicted: boolean): HomeState {
 
 /** "Today", "Yesterday", "Aug 21" — the day the memory was last written. */
 const writtenOn = (o: OkfObject, now: Date) => dayName(o.updatedAt, now);
-
 function rowFor(o: OkfObject, facts: number, conflicted: boolean, now: Date): KnowledgeRow {
   return {
     id: o.id,
@@ -76,29 +64,25 @@ function rowFor(o: OkfObject, facts: number, conflicted: boolean, now: Date): Kn
     facts,
     when: writtenOn(o, now),
     blurb: o.description ?? "",
-    stale: isStale(o, now),
+    stale: isStale(o, now)
   };
 }
 
 /** Object id → how many live fields it holds, in one pass rather than per row. */
-function factCounts(db: Db): Map<string, number> {
-  const rows = db
-    .select({ objectId: s.okfFields.objectId, n: sql<number>`count(*)` })
-    .from(s.okfFields)
-    .where(sql`${s.okfFields.retiredAt} is null`)
-    .groupBy(s.okfFields.objectId)
-    .all();
-  return new Map(rows.map((r) => [r.objectId, Number(r.n)]));
+async function factCounts(db: Db): Promise<Map<string, number>> {
+  const rows = await db.select({
+    objectId: s.okfFields.objectId,
+    n: sql<number>`count(*)`
+  }).from(s.okfFields).where(sql`${s.okfFields.retiredAt} is null`).groupBy(s.okfFields.objectId);
+  return new Map(rows.map(r => [r.objectId, Number(r.n)]));
 }
 
 /** The objects holding an unresolved conflict. */
-function conflictedIds(db: Db): Set<string> {
-  const rows = db
-    .select({ objectId: s.okfConflicts.objectId })
-    .from(s.okfConflicts)
-    .where(sql`${s.okfConflicts.resolvedAt} is null`)
-    .all();
-  return new Set(rows.map((r) => r.objectId));
+async function conflictedIds(db: Db): Promise<Set<string>> {
+  const rows = await db.select({
+    objectId: s.okfConflicts.objectId
+  }).from(s.okfConflicts).where(sql`${s.okfConflicts.resolvedAt} is null`);
+  return new Set(rows.map(r => r.objectId));
 }
 
 /**
@@ -115,53 +99,40 @@ function conflictedIds(db: Db): Set<string> {
  * a second turned up.
  */
 function ledeFor(rows: readonly KnowledgeRow[], facts: number, authored = ""): string {
-  const opening = authored || `${spell(rows.length)} things I've written down about you and your life, and ${
-    facts === 0 ? "no" : spell(facts)
-  } discrete facts pulled out of them.`;
-  const unsettled = rows.filter((r) => r.state === "attention").length;
-  const stale = rows.filter((r) => r.stale).length;
-
+  const opening = authored || `${spell(rows.length)} things I've written down about you and your life, and ${facts === 0 ? "no" : spell(facts)} discrete facts pulled out of them.`;
+  const unsettled = rows.filter(r => r.state === "attention").length;
+  const stale = rows.filter(r => r.stale).length;
   const parts = [capitalise(opening)];
-  if (unsettled === 1) parts.push("One of them holds two answers to the same question and I haven't picked between them.");
-  else if (unsettled > 1) parts.push(capitalise(`${spell(unsettled)} of them hold two answers to the same question and I haven't picked between them.`));
-  if (stale === 1) parts.push("One is past the date I said I'd check it again.");
-  else if (stale > 1) parts.push(capitalise(`${spell(stale)} are past the date I said I'd check them again.`));
+  if (unsettled === 1) parts.push("One of them holds two answers to the same question and I haven't picked between them.");else if (unsettled > 1) parts.push(capitalise(`${spell(unsettled)} of them hold two answers to the same question and I haven't picked between them.`));
+  if (stale === 1) parts.push("One is past the date I said I'd check it again.");else if (stale > 1) parts.push(capitalise(`${spell(stale)} are past the date I said I'd check them again.`));
   return parts.join(" ");
 }
-
-export function loadKnowledge(db: Db, now: Date = new Date(), surface: Surface = "desktop"): KnowledgePayload {
-  const objects = db
-    .select()
-    .from(s.okfObjects)
-    .orderBy(desc(s.okfObjects.updatedAt), s.okfObjects.title)
-    .all().filter(o => o.status !== "missing");
-
-  const facts = factCounts(db);
-  const conflicted = conflictedIds(db);
-
-  const rows = objects.map((o) => rowFor(o, facts.get(o.id) ?? 0, conflicted.has(o.id), now));
+export async function loadKnowledge(db: Db, now: Date = new Date(), surface: Surface = "desktop"): Promise<KnowledgePayload> {
+  const objects = (await db.select().from(s.okfObjects).orderBy(desc(s.okfObjects.updatedAt), s.okfObjects.title)).filter(o => o.status !== "missing");
+  const facts = await factCounts(db);
+  const conflicted = await conflictedIds(db);
+  const rows = objects.map(o => rowFor(o, facts.get(o.id) ?? 0, conflicted.has(o.id), now));
 
   // Group order comes from the taxonomy, not from the data, so the sections
   // stay in the same order whichever of them happen to be empty today.
-  const present = new Set(rows.map((r) => r.group));
-  const groups = GROUPS.filter((g) => present.has(g));
-
-  const filters: KnowledgeFilter[] = [
-    { label: "All", group: null, count: rows.length },
-    ...groups.map((group) => ({
-      label: group,
-      group,
-      count: rows.filter((r) => r.group === group).length,
-    })),
-  ];
-
+  const present = new Set(rows.map(r => r.group));
+  const groups = GROUPS.filter(g => present.has(g));
+  const filters: KnowledgeFilter[] = [{
+    label: "All",
+    group: null,
+    count: rows.length
+  }, ...groups.map(group => ({
+    label: group,
+    group,
+    count: rows.filter(r => r.group === group).length
+  }))];
   const totalFacts = [...facts.values()].reduce((sum, n) => sum + n, 0);
   return {
-    lede: ledeFor(rows, totalFacts, surfaceNote(db, "knowledge", "line", surface)),
-    restraint: surfaceNote(db, "knowledge", "restraint", surface) || null,
+    lede: ledeFor(rows, totalFacts, await surfaceNote(db, "knowledge", "line", surface)),
+    restraint: (await surfaceNote(db, "knowledge", "restraint", surface)) || null,
     groups,
     filters,
-    rows,
+    rows
   };
 }
 
@@ -171,9 +142,8 @@ const PROVENANCE: Record<string, string> = {
   agent_confirmed: "I guessed, you confirmed",
   agent_inferred: "I inferred it",
   document: "read from a record",
-  tool: "a tool returned it",
+  tool: "a tool returned it"
 };
-
 function fieldFor(f: OkfField, conflicted: boolean, now: Date): KnowledgeField {
   return {
     id: f.id,
@@ -183,7 +153,7 @@ function fieldFor(f: OkfField, conflicted: boolean, now: Date): KnowledgeField {
     source: f.sourceLabel ?? "—",
     provenance: PROVENANCE[f.provenance] ?? f.provenance,
     conflict: conflicted,
-    section: f.section,
+    section: f.section
   };
 }
 
@@ -198,15 +168,9 @@ function fieldFor(f: OkfField, conflicted: boolean, now: Date): KnowledgeField {
  */
 function accountFor(o: OkfObject, sources: readonly KnowledgeSource[], trail: readonly KnowledgeTrailLine[], now: Date): string[] {
   const out: string[] = [];
-
   const opened = trail.length ? trail[trail.length - 1]?.t : null;
   const by = o.generatedBy ? `I wrote this one` : `This one was written`;
-  out.push(
-    opened
-      ? `${by} on ${opened}${trail.length > 1 ? `, and rewrote it ${spell(trail.length - 1)} time${trail.length === 2 ? "" : "s"} since` : ""}.`
-      : `${by} and the bundle log has no entry for it, so I can't say when.`,
-  );
-
+  out.push(opened ? `${by} on ${opened}${trail.length > 1 ? `, and rewrote it ${spell(trail.length - 1)} time${trail.length === 2 ? "" : "s"} since` : ""}.` : `${by} and the bundle log has no entry for it, so I can't say when.`);
   if (sources.length === 1 && sources[0]) {
     out.push(`It rests on one source: ${sources[0].title}${sources[0].who ? ` — ${sources[0].who}` : ""}.`);
   } else if (sources.length > 1) {
@@ -214,98 +178,74 @@ function accountFor(o: OkfObject, sources: readonly KnowledgeSource[], trail: re
   } else {
     out.push("It names no source, so all I can tell you is that I wrote it down.");
   }
-
   if (o.staleAfter) {
-    out.push(
-      isStale(o, now)
-        ? `I said I'd look at this again by ${shortDay(o.staleAfter)} and that date has passed, so treat it as something I haven't checked lately.`
-        : `I'll check this again by ${shortDay(o.staleAfter)}.`,
-    );
+    out.push(isStale(o, now) ? `I said I'd look at this again by ${shortDay(o.staleAfter)} and that date has passed, so treat it as something I haven't checked lately.` : `I'll check this again by ${shortDay(o.staleAfter)}.`);
   }
-
   return out;
 }
-
-export function loadKnowledgeObject(db: Db, id: string, now: Date = new Date()): KnowledgeDetailPayload | null {
-  const object = db.select().from(s.okfObjects).where(eq(s.okfObjects.id, id)).get();
+export async function loadKnowledgeObject(db: Db, id: string, now: Date = new Date()): Promise<KnowledgeDetailPayload | null> {
+  const object = (await db.select().from(s.okfObjects).where(eq(s.okfObjects.id, id)))[0];
   if (!object || object.status === "missing") return null;
-
-  const fields = db
-    .select()
-    .from(s.okfFields)
-    .where(and(eq(s.okfFields.objectId, id), sql`${s.okfFields.retiredAt} is null`))
-    .orderBy(s.okfFields.ordinal)
-    .all();
-
-  const conflicts = db
-    .select()
-    .from(s.okfConflicts)
-    .where(and(eq(s.okfConflicts.objectId, id), sql`${s.okfConflicts.resolvedAt} is null`))
-    .all();
-  const openGroups = new Set(conflicts.map((c) => c.groupId));
-
-  const trail: KnowledgeTrailLine[] = db
-    .select()
-    .from(s.subjectEvents)
-    .where(and(eq(s.subjectEvents.subjectId, id), eq(s.subjectEvents.eventKind, "okf_log")))
-    .orderBy(desc(s.subjectEvents.at))
-    .all()
-    .map((e) => ({
-      t: stampYear(e.at).replace(/, \d\d:\d\d$/, ""),
-      kind: String((e.data as { kind?: string } | null)?.kind ?? "Update"),
-      text: e.text,
-    }));
+  const fields = await db.select().from(s.okfFields).where(and(eq(s.okfFields.objectId, id), sql`${s.okfFields.retiredAt} is null`)).orderBy(s.okfFields.ordinal);
+  const conflicts = await db.select().from(s.okfConflicts).where(and(eq(s.okfConflicts.objectId, id), sql`${s.okfConflicts.resolvedAt} is null`));
+  const openGroups = new Set(conflicts.map(c => c.groupId));
+  const trail: KnowledgeTrailLine[] = (await db.select().from(s.subjectEvents).where(and(eq(s.subjectEvents.subjectId, id), eq(s.subjectEvents.eventKind, "okf_log"))).orderBy(desc(s.subjectEvents.at))).map(e => ({
+    t: stampYear(e.at).replace(/, \d\d:\d\d$/, ""),
+    kind: String((e.data as {
+      kind?: string;
+    } | null)?.kind ?? "Update"),
+    text: e.text
+  }));
 
   // What links here. Inbound rather than outbound: the design's "Where I've
   // used it" asks where this fact turns up, and in a bundle of memories the
   // answer is the memories that cite it.
-  const inbound = db
-    .select({ fromId: s.links.fromId })
-    .from(s.links)
-    .where(and(eq(s.links.toId, id), eq(s.links.rel, "references")))
-    .all()
-    .map((l) => l.fromId);
-
-  const refs: KnowledgeRef[] = inbound.length
-    ? db
-        .select()
-        .from(s.okfObjects)
-        .where(inArray(s.okfObjects.id, inbound))
-        .orderBy(desc(s.okfObjects.updatedAt))
-        .all()
-        .map((o) => ({ id: o.id, label: o.title, when: writtenOn(o, now) }))
-    : [];
-
-  const sources: KnowledgeSource[] = sourceEntries(object.frontmatter).map((source) => {
+  const inbound = (await db.select({
+    fromId: s.links.fromId
+  }).from(s.links).where(and(eq(s.links.toId, id), eq(s.links.rel, "references")))).map(l => l.fromId);
+  const refs: KnowledgeRef[] = inbound.length ? (await db.select().from(s.okfObjects).where(inArray(s.okfObjects.id, inbound)).orderBy(desc(s.okfObjects.updatedAt))).map(o => ({
+    id: o.id,
+    label: o.title,
+    when: writtenOn(o, now)
+  })) : [];
+  const sources: KnowledgeSource[] = sourceEntries(object.frontmatter).map(source => {
     const title = source.title ?? source.resource ?? "an unnamed source";
-    const who = source.author ? personName(source.author) : (source.resource ?? "");
+    const who = source.author ? personName(source.author) : source.resource ?? "";
     // `resource: user-request` under `title: User request` says it twice.
     const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
-    return { title, who: slug(who) === slug(title) ? "" : who };
+    return {
+      title,
+      who: slug(who) === slug(title) ? "" : who
+    };
   });
-
   const facts = fields.length;
   const conflicted = openGroups.size > 0;
   const row = rowFor(object, facts, conflicted, now);
-
-  const conflict = conflicted
-    ? `This memory states ${conflicts.length === 1 ? `"${conflicts[0]?.label}"` : `${spell(conflicts.length)} things`} more than once, with different answers each time. I kept both rather than overwriting one, because overwriting would have hidden the change from you.`
-    : null;
-
-  const meta = [
-    { label: "Kind", value: object.kind ?? "note" },
-    { label: "Revision", value: `rev ${object.rev}` },
-    { label: "Opened", value: trail.length ? (trail[trail.length - 1]?.t ?? "—") : "—" },
-    { label: "Last written", value: writtenOn(object, now) },
-    { label: "Review by", value: object.staleAfter ? shortDay(object.staleAfter) : "no date set" },
-    { label: "Status", value: object.status ?? "stable" },
-  ];
-
+  const conflict = conflicted ? `This memory states ${conflicts.length === 1 ? `"${conflicts[0]?.label}"` : `${spell(conflicts.length)} things`} more than once, with different answers each time. I kept both rather than overwriting one, because overwriting would have hidden the change from you.` : null;
+  const meta = [{
+    label: "Kind",
+    value: object.kind ?? "note"
+  }, {
+    label: "Revision",
+    value: `rev ${object.rev}`
+  }, {
+    label: "Opened",
+    value: trail.length ? trail[trail.length - 1]?.t ?? "—" : "—"
+  }, {
+    label: "Last written",
+    value: writtenOn(object, now)
+  }, {
+    label: "Review by",
+    value: object.staleAfter ? shortDay(object.staleAfter) : "no date set"
+  }, {
+    label: "Status",
+    value: object.status ?? "stable"
+  }];
   return {
     ...row,
     account: accountFor(object, sources, trail, now),
     conflict,
-    fields: fields.map((f) => fieldFor(f, openGroups.has(f.conflictGroupId ?? ""), now)),
+    fields: fields.map(f => fieldFor(f, openGroups.has(f.conflictGroupId ?? ""), now)),
     sections: readableSections(object.bodyText),
     meta,
     trail,
@@ -313,6 +253,6 @@ export function loadKnowledgeObject(db: Db, id: string, now: Date = new Date()):
     sources,
     tags: object.tags,
     path: object.path,
-    rev: object.rev,
+    rev: object.rev
   };
 }

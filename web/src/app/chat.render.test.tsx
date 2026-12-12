@@ -8,14 +8,14 @@
 // its place and loses them once answered, and that a write tool's arguments
 // reach the person being asked to approve them.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
-import { createDb, runMigrations, type Db } from "../../../src/db";
+import { type Db } from "../../../src/db";
+import { createTestDb } from "../../../src/db/test";
 import { loadChat, loadConversations } from "../../../src/db/queries/chat";
 import {
   appendAgentMessage,
@@ -33,7 +33,7 @@ import { ChatPhone } from "./phone/ChatPhone";
 import type { VoiceModeState } from "./useVoiceMode";
 import type { ChatState, LiveTurn } from "./chat";
 
-let dir: string;
+let teardown: () => Promise<void>;
 let db: Db;
 let conversationId: string;
 
@@ -87,25 +87,24 @@ const desktop = (state: ChatState) => renderToStaticMarkup(<ChatView chat={state
 const phone = (state: ChatState) => renderToStaticMarkup(<ChatPhone chat={state} voice={voice} onTab={noop} />);
 
 /** The two payloads a screen needs, read together as the client reads them. */
-const both = (live: LiveTurn | null = null) =>
-  stateFor(loadChat(db, conversationId, MORNING), loadConversations(db, MORNING), live);
+const both = async (live: LiveTurn | null = null) =>
+  stateFor(await loadChat(db, conversationId, MORNING), await loadConversations(db, MORNING), live);
 
-beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "solenoid-chat-render-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  conversationId = startConversation(db, MORNING);
+beforeAll(async () => {
+  const t = await createTestDb("chat-render");
+  db = t.db;
+  teardown = t.teardown;
+  conversationId = await startConversation(db, MORNING);
 });
 
-afterAll(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterAll(async () => {
+  await teardown();
 });
 
 describe("a plain exchange", () => {
-  test("draws both halves with the same treatment, and the agent's machine facts", () => {
-    appendUserMessage(db, conversationId, "what did you do overnight?", MORNING);
-    appendAgentMessage(
+  test("draws both halves with the same treatment, and the agent's machine facts", async () => {
+    await appendUserMessage(db, conversationId, "what did you do overnight?", MORNING);
+    await appendAgentMessage(
       db,
       conversationId,
       "I read the overnight mail and filed two things.",
@@ -113,7 +112,7 @@ describe("a plain exchange", () => {
       MORNING,
     );
 
-    const markup = desktop(both());
+    const markup = desktop(await both());
     expect(markup).toContain("what did you do overnight?");
     expect(markup).toContain("I read the overnight mail and filed two things.");
     // Both sides are named in the mono gutter; neither is a bubble.
@@ -129,8 +128,8 @@ describe("an approval", () => {
   let decisionId: string;
   let goAheadId: string;
 
-  beforeAll(() => {
-    const opened = openApproval(
+  beforeAll(async () => {
+    const opened = await openApproval(
       db,
       {
         conversationId,
@@ -151,11 +150,11 @@ describe("an approval", () => {
     goAheadId = opened.actions.find((action) => action.stance === "affirm")!.id;
   });
 
-  test("open, it draws the ask, the literal call and both buttons", () => {
-    const payload = loadChat(db, conversationId, MORNING);
+  test("open, it draws the ask, the literal call and both buttons", async () => {
+    const payload = await loadChat(db, conversationId, MORNING);
     expect(payload.waiting).toBe(1);
 
-    for (const markup of [desktop(both()), phone(both())]) {
+    for (const markup of [desktop(await both()), phone(await both())]) {
       expect(markup).toContain("Needs you");
       // The short reference you could read out, top-right of the bubble.
       expect(markup).toMatch(/ap\/\d{4}-\d+/);
@@ -169,12 +168,12 @@ describe("an approval", () => {
     }
   });
 
-  test("answered, it keeps its place and says what you chose", () => {
-    settleApproval(db, decisionId, { actionId: goAheadId, outcome: "approved" }, MORNING);
-    const payload = loadChat(db, conversationId, MORNING);
+  test("answered, it keeps its place and says what you chose", async () => {
+    await settleApproval(db, decisionId, { actionId: goAheadId, outcome: "approved" }, MORNING);
+    const payload = await loadChat(db, conversationId, MORNING);
     expect(payload.waiting).toBe(0);
 
-    const markup = desktop(both());
+    const markup = desktop(await both());
     // Still there — the turn after it answers a question the page must show.
     expect(markup).toContain("Put a 90-minute hold on Thursday morning.");
     expect(markup).toContain("Settled");
@@ -208,21 +207,21 @@ describe("a stored turn that stopped on an approval", () => {
   });
   const draw = (row: ChatTurnRow) => renderToStaticMarkup(<StoredTurn turn={row} onAnswer={noop} />);
 
-  test("still draws what the agent said around it", () => {
+  test("still draws what the agent said around it", async () => {
     const markup = draw(turn("Here is the whole draft.\n\nSaved it.", "Here is the whole…"));
     expect(markup).toContain("Here is the whole draft.");
     expect(markup).toContain("Saved it.");
     expect(markup).toContain("Settled");
   });
 
-  test("does not print the ask twice when the turn said nothing else", () => {
+  test("does not print the ask twice when the turn said nothing else", async () => {
     const markup = draw(turn("Put a hold on Thursday.", "Put a hold on Thursday."));
     expect(markup.split("Put a hold on Thursday.").length - 1).toBe(1);
   });
 });
 
 describe("a turn in flight", () => {
-  test("draws what you asked before the server has it, and what it is doing", () => {
+  test("draws what you asked before the server has it, and what it is doing", async () => {
     const live: LiveTurn = {
       ...EMPTY_LIVE,
       asked: "hold thursday morning for the walkthrough",
@@ -230,7 +229,7 @@ describe("a turn in flight", () => {
       opened: ["calendar"],
       calls: [{ name: "calendar.list", arg: "Aug 24 – 30", duration: "0.4s", kind: "read", ok: true }],
     };
-    const markup = desktop(both(live));
+    const markup = desktop(await both(live));
 
     expect(markup).toContain("hold thursday morning for the walkthrough");
     // The sentence before the act, which is what the approval under it answers.
@@ -240,9 +239,9 @@ describe("a turn in flight", () => {
     expect(markup).toContain("still writing");
   });
 
-  test("a failed turn says so where the answer would have been", () => {
+  test("a failed turn says so where the answer would have been", async () => {
     const live: LiveTurn = { ...EMPTY_LIVE, asked: "go on", error: "the model route chain failed" };
-    const markup = desktop(both(live));
+    const markup = desktop(await both(live));
     expect(markup).toContain("That turn didn&#x27;t finish");
     expect(markup).toContain("the model route chain failed");
     // No caret: the turn is over, it just ended badly.
@@ -251,8 +250,8 @@ describe("a turn in flight", () => {
 });
 
 describe("the phone is not the desktop narrower", () => {
-  test("your words are a bubble and its own are not", () => {
-    const small = phone(both());
+  test("your words are a bubble and its own are not", async () => {
+    const small = phone(await both());
     // The bubble: bordered, on a raised surface, and narrower than the column.
     expect(small).toContain("max-width:30ch");
     // The agent's prose is none of that — no 30ch anywhere near its turn.
@@ -260,21 +259,21 @@ describe("the phone is not the desktop narrower", () => {
     expect(small).toContain("You");
   });
 
-  test("Chat is a tab now, and the bar carries all five", () => {
-    const small = phone(both());
+  test("Chat is a tab now, and the bar carries all five", async () => {
+    const small = phone(await both());
     for (const label of ["Chat", "Activity", "Calendar", "Memory", "Workflows"]) {
       expect(small).toContain(label);
     }
   });
 
-  test("the thread has a way back to the list", () => {
-    expect(phone(both())).toContain("Conversations");
+  test("the thread has a way back to the list", async () => {
+    expect(phone(await both())).toContain("Conversations");
   });
 });
 
 describe("the model in the header", () => {
-  test("is the one the server names, on both screens, not a name baked in", () => {
-    const state = { ...both(), model: "google/gemma-4-26b-a4b-qat" };
+  test("is the one the server names, on both screens, not a name baked in", async () => {
+    const state = { ...(await both()), model: "google/gemma-4-26b-a4b-qat" };
     for (const markup of [desktop(state), phone(state)]) {
       expect(markup).toContain("gemma-4-26b-a4b-qat");
       expect(markup).not.toContain("google/");
@@ -328,7 +327,7 @@ function phoneInputTag(markup: string): string {
 }
 
 describe("streaming and live execution on desktop and phone", () => {
-  test("renders streaming partial reply (live.streamingText) on both desktop and phone", () => {
+  test("renders streaming partial reply (live.streamingText) on both desktop and phone", async () => {
     const live: LiveTurn = {
       ...EMPTY_LIVE,
       turnId: "t-stream-1",
@@ -345,7 +344,7 @@ describe("streaming and live execution on desktop and phone", () => {
     }
   });
 
-  test("renders running tool indicator (status: 'running') on both desktop and phone", () => {
+  test("renders running tool indicator (status: 'running') on both desktop and phone", async () => {
     const live: LiveTurn = {
       ...EMPTY_LIVE,
       turnId: "t-tool-1",
@@ -375,7 +374,7 @@ describe("streaming and live execution on desktop and phone", () => {
 });
 
 describe("background subagents and synthesis turns on desktop and phone", () => {
-  test("renders active background subagent status on both desktop and phone", () => {
+  test("renders active background subagent status on both desktop and phone", async () => {
     const live: LiveTurn = {
       ...EMPTY_LIVE,
       activeSubagents: [
@@ -395,7 +394,7 @@ describe("background subagents and synthesis turns on desktop and phone", () => 
     }
   });
 
-  test("renders live subagent synthesis turn (source: 'subagent') without drawing an empty user bubble", () => {
+  test("renders live subagent synthesis turn (source: 'subagent') without drawing an empty user bubble", async () => {
     const live: LiveTurn = {
       ...EMPTY_LIVE,
       turnId: "t-auto-1",
@@ -413,7 +412,7 @@ describe("background subagents and synthesis turns on desktop and phone", () => 
     }
   });
 
-  test("renders stored subagent synthesis turn (source: 'subagent') with provenance on both screens", () => {
+  test("renders stored subagent synthesis turn (source: 'subagent') with provenance on both screens", async () => {
     const makeTurn = (source: "subagent" | "text"): ChatTurnRow => ({
       id: "turn-sub-1",
       by: "agent",
@@ -439,7 +438,7 @@ describe("background subagents and synthesis turns on desktop and phone", () => 
 });
 
 describe("deferred subagent approval bubble on desktop and phone", () => {
-  test("renders live deferred approval with actionable buttons while composer stays enabled", () => {
+  test("renders live deferred approval with actionable buttons while composer stays enabled", async () => {
     const live: LiveTurn = {
       ...EMPTY_LIVE,
       pending: null,
@@ -489,7 +488,7 @@ describe("deferred subagent approval bubble on desktop and phone", () => {
     expect(phoneInputTag(phoneMarkup)).not.toMatch(/\bdisabled\b/);
   });
 
-  test("renders stored deferred approval bubble on both screens while composer stays enabled", () => {
+  test("renders stored deferred approval bubble on both screens while composer stays enabled", async () => {
     const deferred: ChatApproval = {
       decisionId: "dec-def-stored-1",
       ref: "ap/0825-10",
@@ -542,7 +541,7 @@ describe("deferred subagent approval bubble on desktop and phone", () => {
     expect(phoneInputTag(phoneMarkup)).not.toMatch(/\bdisabled\b/);
   });
 
-  test("contrasts blocking parent approval which still locks the composer on both screens", () => {
+  test("contrasts blocking parent approval which still locks the composer on both screens", async () => {
     const blockingLive: LiveTurn = {
       ...EMPTY_LIVE,
       asked: "Book Thursday hold",
@@ -573,7 +572,7 @@ describe("deferred subagent approval bubble on desktop and phone", () => {
 });
 
 describe("voice-originated turn indicator (source: 'voice') on desktop and phone", () => {
-  test("distinguishes voice turns from text turns in the transcript on both screens", () => {
+  test("distinguishes voice turns from text turns in the transcript on both screens", async () => {
     const makeTurns = (source: "voice" | "text"): ChatTurnRow[] => [
       {
         id: "turn-v-1",
@@ -618,7 +617,7 @@ describe("voice-originated turn indicator (source: 'voice') on desktop and phone
 });
 
 describe("collapsible thinking accordion", () => {
-  test("starts open while streaming and sits above the prose on desktop and phone", () => {
+  test("starts open while streaming and sits above the prose on desktop and phone", async () => {
     const live: LiveTurn = {
       ...EMPTY_LIVE,
       turnId: "t-think-1",
@@ -640,7 +639,7 @@ describe("collapsible thinking accordion", () => {
     }
   });
 
-  test("renders collapsed once completed on desktop and phone while keeping thoughts re-openable", () => {
+  test("renders collapsed once completed on desktop and phone while keeping thoughts re-openable", async () => {
     const turn: ChatTurnRow = {
       id: "turn-think-1",
       by: "agent",
@@ -742,7 +741,7 @@ describe("slash command skill picker", () => {
     },
   ];
 
-  test("filterSlashCommands matches leading / queries and prioritizes name prefix matches", () => {
+  test("filterSlashCommands matches leading / queries and prioritizes name prefix matches", async () => {
     expect(filterSlashCommands("hello", sampleSkills)).toBeNull();
     expect(filterSlashCommands("/intro extra args", sampleSkills)).toBeNull();
 
@@ -757,7 +756,7 @@ describe("slash command skill picker", () => {
     expect(exact?.matches.map((m) => m.name)).toEqual(["create-skill"]);
   });
 
-  test("live opened 'skill:<slug>' renders as 'opened skill <slug>' in ChatBlocks", () => {
+  test("live opened 'skill:<slug>' renders as 'opened skill <slug>' in ChatBlocks", async () => {
     const live: LiveTurn = {
       ...EMPTY_LIVE,
       asked: "help me build a skill",
@@ -895,7 +894,7 @@ describe("design-kit React Compiler hygiene", () => {
     return files;
   }
 
-  test("web/src/kit/ contains zero manual useMemo, useCallback, or React.memo", () => {
+  test("web/src/kit/ contains zero manual useMemo, useCallback, or React.memo", async () => {
     const kitDir = join(import.meta.dir, "../kit");
     const sourceFiles = collectKitSourceFiles(kitDir);
     expect(sourceFiles.length).toBeGreaterThan(10);

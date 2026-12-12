@@ -14,7 +14,7 @@
 // library) builds its FieldDoc[] by hand instead. FieldDoc is the seam; this is
 // one producer of it.
 import { SQL, getTableColumns, getTableName, type Column } from "drizzle-orm";
-import { getTableConfig, type SQLiteTable } from "drizzle-orm/sqlite-core";
+import { getTableConfig, type PgTable } from "drizzle-orm/pg-core";
 import type { FieldDoc } from "../core/toolGroups";
 
 /**
@@ -24,7 +24,7 @@ import type { FieldDoc } from "../core/toolGroups";
  * There is no third option on purpose. Silence is how a column ends up in the
  * schema and out of the briefing.
  */
-export type ColumnNotes<T extends SQLiteTable> = {
+export type ColumnNotes<T extends PgTable> = {
   [K in keyof T["$inferSelect"]]-?: string | null;
 };
 
@@ -90,7 +90,7 @@ function renderSqlDefault(value: SQL): string {
  * Names are the TypeScript property, not the SQL column, because the tools and
  * the payloads the agent actually sees are camelCase.
  */
-export function describeTable<T extends SQLiteTable>(
+export function describeTable<T extends PgTable>(
   table: T,
   notes: ColumnNotes<T>,
 ): FieldDoc[] {
@@ -123,7 +123,7 @@ export function describeTable<T extends SQLiteTable>(
  * camelCase/snake_case mapping to get wrong.
  */
 function foreignKeyTargets(
-  table: SQLiteTable,
+  table: PgTable,
   columns: Record<string, Column>,
 ): Map<Column, string> {
   const owned = new Set(Object.values(columns));

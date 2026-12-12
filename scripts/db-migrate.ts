@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Apply every pending migration to the database named by DATABASE_URL.
-import { DEFAULT_DATABASE_URL, initDb, pingDb } from "../src/db";
+import { DEFAULT_DATABASE_URL, describeDatabase, initDb, pingDb } from "../src/db";
 import { rawGet } from "../src/db/raw";
 import { ensureBuiltinSkills } from "../src/db/skills";
 import { linkCatalogSkills } from "../src/workflows/v2/link";
@@ -23,7 +23,7 @@ const tables = await rawGet<{ n: number }>(db, `SELECT COUNT(*) AS n FROM inform
 const views = await rawGet<{ n: number }>(db, `SELECT COUNT(*) AS n FROM information_schema.views WHERE table_schema = current_schema()`);
 const health = await pingDb(db);
 
-migrations.ok(`migrated ${url} - ${tables?.n ?? 0} tables, ${views?.n ?? 0} views`, {
+migrations.ok(`migrated ${describeDatabase(url)} - ${tables?.n ?? 0} tables, ${views?.n ?? 0} views`, {
   database: url,
   tables: tables?.n ?? 0,
   views: views?.n ?? 0,

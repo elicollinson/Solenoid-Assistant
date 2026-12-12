@@ -24,6 +24,17 @@ const MIGRATIONS_FOLDER = "./drizzle";
  * `searchPath` is sent as a startup parameter, so every pooled connection gets
  * it (dbproxy forwards it); the tests use it to work in a schema of their own.
  */
+/** A database URL fit to print: the password is a credential and is left out. */
+export function describeDatabase(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (parsed.password) parsed.password = "***";
+    return parsed.toString();
+  } catch {
+    return url.replace(/:\/\/([^:@/]*):[^@/]*@/, "://$1:***@");
+  }
+}
+
 export function openDb(url: string = DEFAULT_DATABASE_URL, opts: { searchPath?: string; max?: number } = {}): Db {
   const client = new SQL(url, {
     ...(opts.searchPath ? { connection: { search_path: opts.searchPath } } : {}),

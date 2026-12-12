@@ -5,7 +5,7 @@
 // deferrable, so a reminder that names a decision needs that decision to exist.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { and, eq } from "drizzle-orm";
-import { type Db } from "./index";
+import { describeDatabase, type Db } from "./index";
 import { createTestDb } from "./test";
 import { okfFieldId, okfFieldIds, okfObjectId, ulid } from "./ids";
 import { rawAll, rawRun } from "./raw";
@@ -814,4 +814,11 @@ describe("the line about a screen", () => {
       ),
     ).rejects.toThrow();
   });
+});
+
+test("a database URL is printed without its password", () => {
+  expect(describeDatabase("postgres://app:s3cret@db.example:5432/solenoid?sslmode=disable"))
+    .toBe("postgres://app:***@db.example:5432/solenoid?sslmode=disable");
+  expect(describeDatabase("postgres://localhost/solenoid")).toBe("postgres://localhost/solenoid");
+  expect(describeDatabase("not a url ://u:pw@h")).not.toContain("pw@");
 });

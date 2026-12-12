@@ -17,7 +17,7 @@ export type Db = BunSQLDatabase<typeof schema> & { $client: SQL };
 
 export const DEFAULT_DATABASE_URL =
   process.env.DATABASE_URL ?? "postgres://postgres:postgres@localhost:5432/solenoid";
-const MIGRATIONS_FOLDER = "./drizzle";
+export const MIGRATIONS_FOLDER = "./drizzle";
 
 /**
  * Open a connection handle. The connection opens lazily on first query.

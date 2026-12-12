@@ -25,7 +25,7 @@ beforeEach(async () => {
   conversationId = await startConversation(db);
 });
 
-describe("Gemini 3.8 Live protocol", () => {
+describe("Gemini 4 Live protocol", () => {
   test("connects with high thinking and persists spoken transcripts without model thoughts", async () => {
     let connection!: LiveConnectParameters;
     const events: GeminiLiveEvent[] = [];
@@ -43,7 +43,7 @@ describe("Gemini 3.8 Live protocol", () => {
       await session.start();
       const receive = (serverContent: LiveServerContent) =>
         connection.callbacks.onmessage(Object.assign(new LiveServerMessage(), { serverContent }));
-      expect(connection.model).toBe("models/gemini-3.8-live-extended-thinking");
+      expect(connection.model).toBe("models/gemini-4-live");
       expect(connection.config?.thinkingConfig).toEqual({ thinkingLevel: ThinkingLevel.HIGH });
       expect(connection.config?.outputAudioTranscription).toEqual({});
       const tools = connection.config?.tools as Array<{ functionDeclarations?: Array<{ behavior?: Behavior }> }>;
@@ -139,14 +139,14 @@ async function withLiveHarness(
   }
 }
 
-test("switches models in the same chat, restoring both sides of the transcript", async () => {
+test("switches thinking modes in the same chat, restoring both sides of the transcript", async () => {
   await withLiveHarness(async ({ session, receive, connections, clientContents, events }) => {
     await receive({ serverContent: { inputTranscription: { text: "My code is violet-731.", finished: true } } });
     await receive({ serverContent: { outputTranscription: { text: "Got it." }, interactionStatus: InteractionStatus.IDLE } });
     const oldConnection = connections[0]!;
     await session.setExtendedThinking(false);
     expect(events).toContainEqual({ type: "reconnecting" });
-    expect(connections[1]!.model).toBe("models/gemini-3.8-live");
+    expect(connections[1]!.model).toBe("models/gemini-4-live");
     expect(connections[1]!.config).not.toHaveProperty("thinkingConfig");
     await receive({ setupComplete: {} });
     expect(clientContents).toEqual([{ turns: [
@@ -157,7 +157,7 @@ test("switches models in the same chat, restoring both sides of the transcript",
     oldConnection.callbacks.onclose?.({ reason: "old connection closed" } as CloseEvent);
     expect(session.isClosed).toBe(false);
     await session.setExtendedThinking(true);
-    expect(connections[2]!.model).toBe("models/gemini-3.8-live-extended-thinking");
+    expect(connections[2]!.model).toBe("models/gemini-4-live");
     expect(connections[2]!.config?.thinkingConfig?.thinkingLevel).toBe(ThinkingLevel.HIGH);
     await receive({ setupComplete: {} });
     expect((await loadChat(db, conversationId)).turns).toHaveLength(2);
@@ -322,15 +322,54 @@ test("offers no built-in Google search: web search must be a visible tool call",
   });
 });
 
-test("standard 3.8 override omits thinking and retains blocking tool behavior", async () => {
+test("turning thinking off omits thinking config and retains blocking tool behavior", async () => {
+  await withLiveHarness(async ({ session, receive, connections }) => {
+    await session.setExtendedThinking(false);
+    await receive({ setupComplete: {} });
+    const standard = connections[1]!;
+    expect(standard.model).toBe("models/gemini-4-live");
+    expect(standard.config).not.toHaveProperty("thinkingConfig");
+    const tools = standard.config?.tools as Array<{ functionDeclarations?: Array<{ behavior?: Behavior }> }>;
+    expect(tools.flatMap((tool) => tool.functionDeclarations ?? []).every((tool) => tool.behavior === Behavior.BLOCKING)).toBe(true);
+    await receive({ serverContent: { outputTranscription: { text: "Hello." }, turnComplete: true } });
+    expect((await loadChat(db, conversationId)).turns[0]!.body).toBe("Hello.");
+  });
+});
 
+test("a legacy standard-3.8 override keeps thinking off with blocking tool behavior", async () => {
   await withLiveHarness(async ({ connection, receive }) => {
+    expect(connection.model).toBe("models/gemini-3.8-live");
     expect(connection.config).not.toHaveProperty("thinkingConfig");
     const tools = connection.config?.tools as Array<{ functionDeclarations?: Array<{ behavior?: Behavior }> }>;
     expect(tools.flatMap((tool) => tool.functionDeclarations ?? []).every((tool) => tool.behavior === Behavior.BLOCKING)).toBe(true);
     await receive({ serverContent: { outputTranscription: { text: "Hello." }, turnComplete: true } });
     expect((await loadChat(db, conversationId)).turns[0]!.body).toBe("Hello.");
   }, { GEMINI_LIVE_MODEL: "models/gemini-3.8-live" });
+});
+
+test("selecting a thinking level reconnects at that level and turns thinking on", async () => {
+  await withLiveHarness(async ({ session, receive, connections, events }) => {
+    await session.setExtendedThinking(false);
+    await receive({ setupComplete: {} });
+    await session.setThinkingLevel("low");
+    expect(events).toContainEqual({ type: "reconnecting" });
+    const thinking = connections[2]!;
+    expect(thinking.model).toBe("models/gemini-4-live");
+    expect(thinking.config?.thinkingConfig).toEqual({ thinkingLevel: ThinkingLevel.LOW });
+    const tools = thinking.config?.tools as Array<{ functionDeclarations?: Array<{ behavior?: Behavior }> }>;
+    expect(tools.flatMap((tool) => tool.functionDeclarations ?? []).every((tool) => tool.behavior === Behavior.NON_BLOCKING)).toBe(true);
+    await receive({ setupComplete: {} });
+    // The ready event reports the active level to the client.
+    expect(events.filter((event) => event.type === "ready").at(-1)).toMatchObject({ thinking: true, thinkingLevel: "low" });
+  });
+});
+
+test("setting the already-active thinking level does not reconnect", async () => {
+  await withLiveHarness(async ({ session, connections, events }) => {
+    await session.setThinkingLevel("high");
+    expect(connections).toHaveLength(1);
+    expect(events.filter((event) => event.type === "ready").at(-1)).toMatchObject({ thinking: true, thinkingLevel: "high" });
+  });
 });
 
 describe("WAV & MIME helpers", () => {
@@ -514,10 +553,10 @@ describe("GeminiLiveSession tool initialization", () => {
   });
 
   test("tracks conversation voice invocation in database", async () => {
-    await markConversationVoiceInvoked(db, conversationId, "models/gemini-3.8-live-extended-thinking");
+    await markConversationVoiceInvoked(db, conversationId, "models/gemini-4-live");
 
     const chat = await loadChat(db, conversationId);
     expect(chat.voiceInvoked).toBe(true);
-    expect(chat.model).toBe("models/gemini-3.8-live-extended-thinking");
+    expect(chat.model).toBe("models/gemini-4-live");
   });
 });

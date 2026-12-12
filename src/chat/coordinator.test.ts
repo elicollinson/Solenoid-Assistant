@@ -332,7 +332,7 @@ describe("SessionCoordinator lifecycle", () => {
       userText: "Quick voice note",
       assistantText: "Got your voice note.",
       source: "voice",
-      model: "models/gemini-3.8-live-extended-thinking",
+      model: "models/gemini-4-live",
       screened: false,
     });
     childGate.resolve();

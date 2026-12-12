@@ -235,8 +235,10 @@ function Thread({ chat, voice, chrome }: { chat: ChatState; voice: VoiceModeStat
             isMuted={voice.isMuted}
             extendedThinking={voice.extendedThinking}
             thinkingDisabled={voice.status !== "open" || voice.isWorking || voice.isSpeaking}
+            thinkingLevel={voice.thinkingLevel}
             reconnecting={voice.status === "connecting"}
             onToggleThinking={voice.toggleExtendedThinking}
+            onSetThinkingLevel={voice.setThinkingLevel}
             onToggleMute={voice.toggleMute}
             onEndVoice={voice.stopVoice}
           />

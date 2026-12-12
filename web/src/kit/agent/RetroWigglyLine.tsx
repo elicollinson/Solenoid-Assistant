@@ -11,8 +11,10 @@ export interface RetroWigglyLineProps {
   isMuted?: boolean;
   extendedThinking?: boolean;
   thinkingDisabled?: boolean;
+  thinkingLevel?: "low" | "medium" | "high";
   reconnecting?: boolean;
   onToggleThinking?: () => void;
+  onSetThinkingLevel?: (level: "low" | "medium" | "high") => void;
   onToggleMute?: () => void;
   onEndVoice?: () => void;
   style?: CSSProperties;
@@ -35,8 +37,10 @@ export function RetroWigglyLine({
   isMuted = false,
   extendedThinking = true,
   thinkingDisabled = false,
+  thinkingLevel = "high",
   reconnecting = false,
   onToggleThinking,
+  onSetThinkingLevel,
   onToggleMute,
   onEndVoice,
   style,
@@ -246,6 +250,26 @@ export function RetroWigglyLine({
             >
               Extended thinking · {extendedThinking ? "On" : "Off"}
             </button>
+          ) : null}
+          {onSetThinkingLevel ? (
+            <select
+              aria-label="Thinking level"
+              value={thinkingLevel}
+              disabled={thinkingDisabled}
+              onChange={(event) => onSetThinkingLevel(event.target.value as "low" | "medium" | "high")}
+              title={thinkingDisabled ? "Available after the current response finishes" : "Reconnect voice with thinking at this level"}
+              style={{
+                border: "1px solid var(--line-strong)", borderRadius: "var(--radius-control)",
+                background: extendedThinking ? "var(--surface-hover)" : "transparent",
+                color: "var(--text-1)", font: "var(--text-mono-control)",
+                fontSize: "10px", padding: "6px 8px", minHeight: "32px",
+                cursor: thinkingDisabled ? "default" : "pointer", opacity: thinkingDisabled ? 0.5 : 1,
+              }}
+            >
+              <option value="low">Thinking · Low</option>
+              <option value="medium">Thinking · Medium</option>
+              <option value="high">Thinking · High</option>
+            </select>
           ) : null}
           {onToggleMute ? (
             <Button

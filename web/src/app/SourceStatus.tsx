@@ -8,7 +8,18 @@ type Snapshot = {
     coverage_to: string;
   }>;
   queue: Array<{ status: string; count: number }>;
+  ingestion?: {
+    pending: number;
+    flagged: number;
+    failed: number;
+    gate: {
+      paused: boolean;
+      reason: string | null;
+      detail: string | null;
+    };
+  };
 };
+
 export function SourceStatus({ style }: { style?: CSSProperties } = {}) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [unavailable, setUnavailable] = useState(false);
@@ -38,6 +49,8 @@ export function SourceStatus({ style }: { style?: CSSProperties } = {}) {
     snapshot?.queue
       .filter((r) => ["pending", "processing", "failed"].includes(r.status))
       .reduce((n, r) => n + r.count, 0) ?? 0;
+  const ingestionPending = snapshot?.ingestion?.pending ?? 0;
+  const ingestionPaused = snapshot?.ingestion?.gate.paused ?? false;
   return (
     <div
       role="status"
@@ -61,6 +74,9 @@ export function SourceStatus({ style }: { style?: CSSProperties } = {}) {
             .join(" · ")}
       {pending > 0
         ? ` · ${pending} screenshot(s) awaiting classification`
+        : null}
+      {ingestionPending > 0
+        ? ` · ${ingestionPending} item(s) awaiting injection scan${ingestionPaused ? " (paused)" : ""}`
         : null}
     </div>
   );

@@ -3,10 +3,10 @@ import { getDb, type Db } from "../db";
 import { rawAll, rawGet, rawRun } from "../db/raw";
 import {
   contactSchema,
-  messageSchema,
   type SourceKind,
   type SourceRecord,
 } from "./schema";
+import { enqueueIngestionItems, reconcileIngestionInventory } from "../ingestion/enqueue";
 
 export const digest = (value: string | Uint8Array) =>
   createHash("sha256").update(value).digest("hex");
@@ -74,15 +74,20 @@ export async function importBatch(
   input: unknown[],
   db = getDb(),
 ): Promise<number> {
-  const parsed = input.map((r) =>
-    kind === "messages" ? messageSchema.parse(r) : contactSchema.parse(r),
-  );
+  if (kind === "messages") {
+    // Incoming iMessages enter the ingestion & scanning queue rather than
+    // landing directly in `source_records`. Outgoing (`isFromMe`) and empty
+    // messages are committed immediately as `exempt`; inbound messages are
+    // promoted once the background scanner clears them.
+    const result = await enqueueIngestionItems("imessage", input, db);
+    return result.received;
+  }
+
+  // Contacts are intentionally exempt from prompt-injection scanning.
+  const parsed = input.map((r) => contactSchema.parse(r));
   await db.transaction(async (tx) => {
     for (const value of parsed) {
-      const id = "sourceId" in value ? value.sourceId : value.handle;
-      const occurred =
-        "timestamp" in value ? value.timestamp : "1970-01-01T00:00:00.000Z";
-      await putRecord(kind, id, value, occurred, tx as unknown as Db);
+      await putRecord("contacts", value.handle, value, "1970-01-01T00:00:00.000Z", tx as unknown as Db);
     }
   });
   return parsed.length;
@@ -104,6 +109,9 @@ export async function completeInventory(
         (kind === "contacts" || (r.occurred >= from && r.occurred <= to))
       )
         await putRecord(kind, r.id, null, r.occurred, dbx);
+    }
+    if (kind === "messages") {
+      await reconcileIngestionInventory("imessage", kept, new Date(from), new Date(to), dbx);
     }
     if (kind === "photos") {
       const pending = await rawAll<{ id: string; payload: string }>(dbx, "SELECT id,payload FROM source_photo_candidates");

@@ -15,6 +15,13 @@
       "when": 1797094150233,
       "tag": "0001_finance_snapshot",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797118161896,
+      "tag": "0002_ingestion_queue",
+      "breakpoints": true
     }
   ]
 }

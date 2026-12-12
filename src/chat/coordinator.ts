@@ -466,6 +466,7 @@ export class SessionCoordinator {
         asking: Promise.resolve(),
       };
       this.voiceLive.set(conversationId, turn);
+      void this.chatHold(conversationId, true);
       this.broadcast(conversationId, [
         { type: "turn_start", turnId: turn.snapshot.turnId, asked: "", source: "text" },
       ]);
@@ -677,6 +678,7 @@ export class SessionCoordinator {
       void this.settleVoiceApproval(decisionId, "expired", "The voice turn ended — nothing was written.");
     }
     const had = this.voiceLive.delete(conversationId);
+    if (had) void this.chatHold(conversationId, false);
     if (!had && !options.announce) return;
     this.broadcast(conversationId, [
       { type: "message", messageId: ulid(), body: "", note: null, toolSummary: null },

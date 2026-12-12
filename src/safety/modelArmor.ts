@@ -30,12 +30,16 @@ export function createModelArmorScanner(
 }
 
 /**
- * Build a solenoid-engine `Screener` backed by `@elicollinson/solenoid-security`'s
- * `ModelArmorScanner` and singleton `authoredText` registry, recording what it
- * withholds, stops or cannot judge (see ./screeningRecord.ts). Returns `undefined`
- * when Model Armor is explicitly disabled in config (`MODEL_ARMOR_ENABLED=false`).
+ * Build the raw `@elicollinson/solenoid-security` `Screener` backed by
+ * `ModelArmorScanner` and the singleton `authoredText` registry, WITHOUT
+ * writing `screening_events` side-effect rows.
+ *
+ * Used by the background ingestion scanning worker (which writes
+ * `screening_events`, `ingestion_scan_events`, and `ingestion_queue` updates
+ * atomically in one transaction). Returns `undefined` when Model Armor is
+ * explicitly disabled (`MODEL_ARMOR_ENABLED=false`).
  */
-export function createSecurityScreener(
+export function createRawSecurityScreener(
   config: RuntimeConfig = loadRuntimeConfig(),
 ): Screener | undefined {
   if (!config.modelArmor.enabled) return undefined;
@@ -49,8 +53,22 @@ export function createSecurityScreener(
     credentialsBase64: config.modelArmor.credentialsBase64,
     fetchFn: (input, init) => globalThis.fetch(input, init),
   });
+  return createSecurity({ provider: scanner, authoredText }).screen;
+}
+
+/**
+ * Build a solenoid-engine `Screener` backed by `@elicollinson/solenoid-security`'s
+ * `ModelArmorScanner` and singleton `authoredText` registry, recording what it
+ * withholds, stops or cannot judge (see ./screeningRecord.ts). Returns `undefined`
+ * when Model Armor is explicitly disabled in config (`MODEL_ARMOR_ENABLED=false`).
+ */
+export function createSecurityScreener(
+  config: RuntimeConfig = loadRuntimeConfig(),
+): Screener | undefined {
+  const raw = createRawSecurityScreener(config);
+  if (!raw) return undefined;
   // Every answer that is not "allow" is written down for a person to review.
-  return recordScreening(createSecurity({ provider: scanner, authoredText }).screen, getDb);
+  return recordScreening(raw, getDb);
 }
 
 let defaultScanner: ModelArmorScanner | undefined;

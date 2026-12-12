@@ -66,6 +66,12 @@ export const screeningEvents = pgTable("screening_events", {
   workflow: text(),
   /** The chat session it happened in, if it was one. */
   sessionId: text(),
+  /** Ingestion source kind when this screen came from the background ingestion queue (null for live runtime screens). */
+  sourceKind: text(),
+  /** Plain id of the `ingestion_queue` row this event belongs to, if any. */
+  ingestionItemId: text(),
+  /** Safe human-readable metadata for an ingestion item (e.g. "iMessage from +15551234567"). */
+  sourceSummary: text(),
   /** What a person did about it, if anything. Only a person sets this. */
   resolution: text({ enum: SCREENING_RESOLUTION }),
   resolvedAt: ts(),
@@ -75,6 +81,8 @@ export const screeningEvents = pgTable("screening_events", {
   index("screening_events_released").on(t.contentHash).where(sql`${t.resolution} = 'released'`),
   index("screening_events_at").on(t.at),
   index("screening_events_run").on(t.runId),
+  index("screening_events_source_kind").on(t.sourceKind, t.at),
+  index("screening_events_ingestion_item").on(t.ingestionItemId),
   check("screening_events_outcome", inList(t.outcome, SCREENING_OUTCOME)),
   check("screening_events_score", sql`${t.score} is null or (${t.score} >= 0 and ${t.score} <= 1)`),
 ]);

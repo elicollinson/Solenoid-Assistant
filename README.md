@@ -98,6 +98,8 @@ The application reads and validates runtime settings through `src/core/config.ts
 | `VICTORIALOGS_TIMEOUT_MS` | `5000` | Timeout for ingestion and for queries |
 | `TAVILY_API_KEY` | unset | Web search and extract (`tavily` tool group, search-backed agents). Sent as a Bearer header |
 | `TAVILY_BASE_URL` | `https://api.tavily.com` | Tavily REST API base; point it at a credential proxy route and `TAVILY_API_KEY` is that proxy's caller token |
+| `SIMPLEFIN_TOKEN` | unset | SimpleFin caller token (`finance` tool group). Sent as a Bearer header; with `SIMPLEFIN_BASE_URL` pointed at a credential proxy route it is that proxy's caller token, never the real SimpleFin token |
+| `SIMPLEFIN_BASE_URL` | unset | SimpleFin API base — a credproxy route whose upstream is your org's `https://<token>.simplefin.org`. Unset turns the finance tools off; there is no public default |
 
 See `.env.example` for the complete list.
 

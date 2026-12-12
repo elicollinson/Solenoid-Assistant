@@ -89,6 +89,12 @@ const runtimeConfigSchema = z.object({
   /** Retired with the MCP client. Read only so a deployment that still sets it
    *  is refused by name instead of quietly falling back to the public API. */
   TAVILY_MCP_URL: optionalEnvString,
+  /** A SimpleFin caller token, or the real SimpleFin token for direct access.
+   *  Sent as a Bearer header; in production it is the credproxy caller token. */
+  SIMPLEFIN_TOKEN: optionalEnvString,
+  /** SimpleFin API base — a credproxy route in production, whose upstream is
+   *  the org's own https://<token>.simplefin.org. Unset means unconfigured. */
+  SIMPLEFIN_BASE_URL: optionalEnvString,
   GEMINI_API_KEY: optionalEnvString,
   /** Gemini API base URL, for a credential proxy; unset uses Google's. */
   GEMINI_BASE_URL: optionalEnvString,
@@ -163,6 +169,14 @@ export interface RuntimeConfig {
     baseUrl: string;
     /** TAVILY_MCP_URL is set and TAVILY_BASE_URL is not: see ../tools/tavily.ts. */
     retiredMcpUrl: boolean;
+  };
+  simplefin: {
+    /** A SimpleFin token, or the caller token of the proxy at `baseUrl`. Sent
+     *  as a Bearer header, never in a URL. */
+    token?: string;
+    /** Unset until configured: SimpleFin has no public default endpoint, so
+     *  the route must be named rather than guessed. */
+    baseUrl?: string;
   };
   gemini: {
     apiKey?: string;
@@ -282,6 +296,10 @@ export function loadRuntimeConfig(
       ...(parsed.TAVILY_API_KEY ? { apiKey: parsed.TAVILY_API_KEY } : {}),
       baseUrl: (parsed.TAVILY_BASE_URL ?? "https://api.tavily.com").replace(/\/+$/, ""),
       retiredMcpUrl: !!parsed.TAVILY_MCP_URL && !parsed.TAVILY_BASE_URL,
+    },
+    simplefin: {
+      ...(parsed.SIMPLEFIN_TOKEN ? { token: parsed.SIMPLEFIN_TOKEN } : {}),
+      ...(parsed.SIMPLEFIN_BASE_URL ? { baseUrl: parsed.SIMPLEFIN_BASE_URL.replace(/\/+$/, "") } : {}),
     },
     gemini: {
       ...(parsed.GEMINI_API_KEY || process.env.GEMINI_API_KEY

@@ -49,6 +49,7 @@ const EXPECTED_CATALOG_GROUPS: readonly ToolGroupName[] = [
   "photos",
   "contacts",
   "collections",
+  "finance",
   "tavily",
   "pushover",
   "skills",
@@ -91,11 +92,11 @@ afterEach(async () => {
 });
 
 describe("tool group catalog compilation", () => {
-  test("compiles all 21 catalog groups in full mode (readOnly: false) as valid solenoid-engine ToolGroups", () => {
+  test("compiles all 22 catalog groups in full mode (readOnly: false) as valid solenoid-engine ToolGroups", () => {
     expect(Object.keys(TOOL_GROUP_CATALOG)).toEqual([...EXPECTED_CATALOG_GROUPS]);
 
     const compiled = compileToolCatalog(context, { readOnly: false });
-    expect(compiled).toHaveLength(21);
+    expect(compiled).toHaveLength(22);
     expect(compiled.map((g) => g.name)).toEqual([...EXPECTED_CATALOG_GROUPS]);
 
     let totalTools = 0;
@@ -162,11 +163,11 @@ describe("tool group catalog compilation", () => {
 });
 
 describe("readOnly enforcement and prose leak prevention", () => {
-  test("readOnly: true strips EVERY write tool from all 21 groups and keeps read tools", () => {
+  test("readOnly: true strips EVERY write tool from all 22 groups and keeps read tools", () => {
     const full = compileToolCatalog(context, { readOnly: false });
     const readOnlyGroups = compileToolCatalog(context, { readOnly: true });
 
-    expect(readOnlyGroups).toHaveLength(21);
+    expect(readOnlyGroups).toHaveLength(22);
     expect(readOnlyGroups.map((g) => g.name)).toEqual([...EXPECTED_CATALOG_GROUPS]);
 
     const fullTotal = full.reduce((sum, g) => sum + g.tools.length, 0);

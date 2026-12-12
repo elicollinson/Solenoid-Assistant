@@ -67,7 +67,7 @@ afterEach(async () => {
 
 describe("chat checkpoint schema integrity", () => {
   test("migrations create chat_sessions and chat_checkpoints tables", async () => {
-    const tables = await rawAll<{ name: string }>(db, `SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'public'`);
+    const tables = await rawAll<{ name: string }>(db, `SELECT table_name AS name FROM information_schema.tables WHERE table_schema = current_schema()`);
 
     const byName = new Map(tables.map((t) => [t.name, t]));
     expect(byName.get("chat_sessions")).toBeDefined();

@@ -29,11 +29,11 @@ const entity = async (id: string, kind: s.EntityKind, handle: Pick<Db, "insert">
 describe("migrations", () => {
   test("every table and view exists", async () => {
     const tables = await rawAll<{ name: string }>(db,
-        `SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public'
+        `SELECT tablename AS name FROM pg_tables WHERE schemaname = current_schema()
          AND tablename NOT LIKE 'search_%'`,
       );
     const views = await rawAll<{ name: string }>(db,
-        `SELECT viewname AS name FROM pg_views WHERE schemaname = 'public'`,
+        `SELECT viewname AS name FROM pg_views WHERE schemaname = current_schema()`,
       );
 
     expect(tables.length).toBe(84); // relational tables (incl. chat_sessions, chat_checkpoints, skills, the six workflows v2 tables & one-off runs) plus FTS search
@@ -49,7 +49,7 @@ describe("migrations", () => {
   // runs drizzle-kit directly, this is what catches it.
   test("every relational table is STRICT", async () => {
     // No Postgres equivalent of PRAGMA table_list (SQLite STRICT is a SQLite-only guard).
-    const loose = (await rawAll<{ name: string; type: string; strict: number }>(db, `SELECT tablename AS name, 'table' AS type, 1 AS strict FROM pg_tables WHERE schemaname = 'public'`))
+    const loose = (await rawAll<{ name: string; type: string; strict: number }>(db, `SELECT tablename AS name, 'table' AS type, 1 AS strict FROM pg_tables WHERE schemaname = current_schema()`))
       .filter((t) => t.type === "table" && !t.name.startsWith("search_"))
       .filter((t) => t.strict !== 1);
 

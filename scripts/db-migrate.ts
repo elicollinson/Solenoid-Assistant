@@ -19,8 +19,8 @@ const seededSkills = await ensureBuiltinSkills(db);
 // exists. Additive: one already linked is left alone.
 await linkCatalogSkills(db);
 
-const tables = await rawGet<{ n: number }>(db, `SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = 'public'`);
-const views = await rawGet<{ n: number }>(db, `SELECT COUNT(*) AS n FROM information_schema.views WHERE table_schema = 'public'`);
+const tables = await rawGet<{ n: number }>(db, `SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = current_schema()`);
+const views = await rawGet<{ n: number }>(db, `SELECT COUNT(*) AS n FROM information_schema.views WHERE table_schema = current_schema()`);
 const health = await pingDb(db);
 
 migrations.ok(`migrated ${url} - ${tables?.n ?? 0} tables, ${views?.n ?? 0} views`, {

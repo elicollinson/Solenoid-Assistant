@@ -1,153 +1,189 @@
-// SimpleFin as app code: one GET through a credential proxy, normalized money
-// strings, and the refusal that never carries the response text.
+// The finance group, exercised the way an agent reaches it.
+//
+// What matters here is that the tools read the SNAPSHOT, not the bridge: every
+// payload says when it was taken, a failed sync leaves the data alone and is
+// said plainly, and an account the feed stopped returning is marked stale
+// rather than quietly dropped. The sync itself (src/finance/sync.ts) and the
+// wire parser (src/finance/simplefin.test.ts) have their own coverage.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { readOnly } from "../core/toolGroups";
+import type { Db } from "../db";
+import { createTestDb } from "../db/test";
+import * as s from "../db/schema";
 import type { AgentTool } from "../core/tools";
+import { readOnly, renderBriefing, type ToolGroup } from "../core/toolGroups";
 import { financeGroup } from "./finance";
+import { FINANCE_SYNC_ID } from "../finance/sync";
 
-const KEY = "test-caller-token-not-a-real-key";
-const ENV = ["SIMPLEFIN_TOKEN", "SIMPLEFIN_BASE_URL"] as const;
-const originalFetch = globalThis.fetch;
-let env: Record<string, string | undefined>;
-let requests: { url: string; method: string; authorization: string | null; accept: string | null; redirect: unknown }[];
+let teardown: () => Promise<void>;
+let db: Db;
+let group: ToolGroup;
 
-function mockFetch(fn: () => Response | Promise<Response>) {
-  globalThis.fetch = (async (url: any, init: RequestInit = {}) => {
-    requests.push({ url: String(url), method: init.method ?? "GET", authorization: new Headers(init.headers).get("authorization"), accept: new Headers(init.headers).get("accept"), redirect: init.redirect });
-    init.signal?.throwIfAborted();
-    return fn();
-  }) as typeof fetch;
-}
-async function call(name: string, args: unknown, signal?: AbortSignal): Promise<any> {
-  const tool = named(financeGroup().tools, name);
-  return tool.execute(tool.schema.parse(args), { signal });
-}
-const named = (tools: readonly AgentTool[], name: string) => tools.find(t => t.definition.function.name === name)!;
-
-const simplefinPage = {
-  errors: ["Alloy state is stale"],
-  accounts: [
-    { id: "acct-1", name: "Checking ...1234", org: { domain: "alloy.com", name: "Alloy", url: "https://alloy.com" },
-      balance: "-1,234.56 USD", "available-balance": "-1,284.56 USD", limit: null,
-      transactions: [
-        { id: "txn-1", "transacted-at": "2025-06-02T00:00:00.000Z", "posted-at": "2025-06-03T00:00:00.000Z", amount: "-42.00 USD", description: "COFFEE SHOP", pending: false },
-        { id: "txn-2", "transacted-at": "2025-06-05T00:00:00.000Z", "posted-at": null, amount: "2,500.00 USD", description: "PAYROLL", pending: false },
-        { id: "txn-3", "transacted-at": "2025-06-08T00:00:00.000Z", "posted-at": null, amount: "-12.34 USD", description: "HOLD", pending: true },
-      ] },
-    { id: "acct-2", name: "Savings ...9999", org: null, balance: "10000 EUR", "available-balance": null, limit: "50.00 EUR",
-      transactions: [] },
-  ],
+/** Written out rather than derived, so a tool that quietly changes kind has to
+ *  be changed here too. Both are reads: the snapshot is local, and the proxy
+ *  route behind the sync is a GET. */
+const KINDS: Record<string, "read" | "write"> = {
+  finance_accounts: "read",
+  finance_transactions: "read",
 };
 
-beforeEach(() => {
-  env = Object.fromEntries(ENV.map(k => [k, process.env[k]]));
-  process.env.SIMPLEFIN_TOKEN = KEY;
-  process.env.SIMPLEFIN_BASE_URL = "http://proxy.test:8787/simplefin";
-  requests = [];
+const tool = (name: string): AgentTool => {
+  const found = group.tools.find((t) => t.definition.function.name === name);
+  if (!found) throw new Error(`no tool named ${name}`);
+  return found;
+};
+
+async function call(name: string, args: unknown): Promise<unknown> {
+  const t = tool(name);
+  return t.execute(t.schema.parse(args));
+}
+
+const SNAPSHOT = new Date("2026-06-01T12:00:00Z");
+const EARLIER = new Date("2026-05-28T09:00:00Z");
+
+const account = async (id: string, over: Record<string, unknown> = {}) => {
+  await db.insert(s.financeAccounts).values({
+    id,
+    name: over.name as string ?? id,
+    institution: (over.institution as string) ?? "Chase Bank",
+    connId: "MX-MBR-1",
+    currency: "USD",
+    balance: (over.balance as number) ?? 100.23,
+    availableBalance: (over.availableBalance as number | null) ?? null,
+    balanceDate: (over.balanceDate as Date) ?? SNAPSHOT,
+    syncedAt: (over.syncedAt as Date) ?? SNAPSHOT,
+  });
+};
+
+const txn = (accountId: string, id: string, at: Date, amount: number, over: Record<string, unknown> = {}) =>
+  db.insert(s.financeTransactions).values({
+    id,
+    accountId,
+    posted: (over.posted as Date | null) ?? at,
+    transactedAt: (over.transactedAt as Date | null) ?? at,
+    amount,
+    currency: "USD",
+    description: (over.description as string) ?? `Transaction ${id}`,
+    payee: (over.payee as string | null) ?? null,
+    pending: (over.pending as boolean) ?? false,
+    syncedAt: SNAPSHOT,
+  });
+
+const snapshot = async (over: Record<string, unknown> = {}) => {
+  await db.insert(s.financeSyncState).values({
+    id: FINANCE_SYNC_ID,
+    lastAttemptAt: SNAPSHOT,
+    lastSuccessAt: "lastSuccessAt" in over ? (over.lastSuccessAt as Date | null) : SNAPSHOT,
+    lastResult: (over.lastResult as "ok" | "error") ?? "ok",
+    lastError: (over.lastError as string | null) ?? null,
+    errors: (over.errors as string[]) ?? [],
+    apiMessage: (over.apiMessage as string | null) ?? null,
+    accountCount: (over.accountCount as number) ?? 1,
+    transactionCount: (over.transactionCount as number) ?? 1,
+  });
+};
+
+beforeEach(async () => {
+  const test = await createTestDb("finance");
+  teardown = test.teardown;
+  db = test.db;
+  group = financeGroup({ db });
 });
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-  for (const [k, v] of Object.entries(env)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+
+afterEach(async () => {
+  await teardown();
 });
 
 describe("the group", () => {
-  test("is two reads, so its read-only form is the group itself", () => {
-    const group = financeGroup();
-    expect(group.tools.map(t => [t.definition.function.name, t.kind])).toEqual([["finance_accounts", "read"], ["finance_transactions", "read"]]);
-    expect(readOnly(group).tools).toHaveLength(2);
+  test("is well formed, and every tool is a read", () => {
+    expect(group.name).toBe("finance");
+    expect(group.tools.map((t) => t.definition.function.name)).toEqual(Object.keys(KINDS));
+    for (const t of group.tools) expect(t.kind).toBe(KINDS[t.definition.function.name]!);
+    // Nothing here can move money, so a read-only session keeps everything.
+    expect(readOnly(group).tools).toHaveLength(group.tools.length);
+  });
+
+  test("the briefing says what the data is for and how fresh it is", () => {
+    const briefing = renderBriefing(group);
+    expect(briefing).toContain("finance_accounts");
+    expect(briefing).toContain("finance_transactions");
+    expect(briefing.toLowerCase()).toContain("snapshot");
   });
 });
 
-describe("finance_accounts", () => {
-  test("GETs the route root with the caller token as a Bearer header and nowhere else", async () => {
-    mockFetch(() => Response.json(simplefinPage));
-    const result = await call("finance_accounts", {});
+describe("what comes back", () => {
+  test("before the first sync, the tools say so rather than answering empty", async () => {
+    const accounts = await call("finance_accounts", {}) as { count: number; note: string };
+    expect(accounts.count).toBe(0);
+    expect(accounts.note).toContain("has not run");
 
-    expect(requests).toHaveLength(1);
-    expect(requests[0]).toMatchObject({ url: "http://proxy.test:8787/simplefin/", method: "GET", authorization: `Bearer ${KEY}`, accept: "application/json", redirect: "error" });
-    expect(requests[0]!.url).not.toContain(KEY);
-
-    expect(result).toMatchObject({ source: "simplefin", count: 2, errors: ["Alloy state is stale"] });
-    expect(result.accounts[0]).toMatchObject({ id: "acct-1", name: "Checking ...1234", institution: "Alloy",
-      balance: { amount: -1234.56, currency: "USD", raw: "-1,234.56 USD" },
-      availableBalance: { amount: -1284.56, currency: "USD" }, limit: null,
-      transactionCount: 3, newestTransactionAt: "2025-06-08T00:00:00.000Z" });
-    expect(result.accounts[1]).toMatchObject({ id: "acct-2", institution: null, balance: { amount: 10000, currency: "EUR" }, limit: { amount: 50, currency: "EUR" }, transactionCount: 0 });
+    await snapshot({ lastSuccessAt: null, lastResult: "error", lastError: "SimpleFin request failed (403); reason=forbidden" });
+    const afterFailure = await call("finance_accounts", {}) as { note: string };
+    expect(afterFailure.note).toContain("403");
+    // The sanitized reason is the only thing that comes back — never a body.
+    expect(afterFailure.note).not.toContain("http");
   });
 
-  test("sends nothing without a token or a base URL", async () => {
-    mockFetch(() => Response.json(simplefinPage));
-    delete process.env.SIMPLEFIN_TOKEN;
-    await expect(call("finance_accounts", {})).rejects.toThrow("SIMPLEFIN_TOKEN is required; no request was sent");
+  test("accounts come back with their balances, and staleness is said", async () => {
+    await snapshot();
+    await account("ACT-1", { name: "Savor (9787)", balance: -2399.26 });
+    await account("ACT-2", { name: "Gone from the feed", syncedAt: EARLIER });
 
-    process.env.SIMPLEFIN_TOKEN = KEY;
-    delete process.env.SIMPLEFIN_BASE_URL;
-    await expect(call("finance_transactions", {})).rejects.toThrow(/SIMPLEFIN_BASE_URL is required.*no request was sent/);
-    expect(requests).toHaveLength(0);
+    const result = await call("finance_accounts", {}) as {
+      count: number;
+      syncedAt: string | null;
+      accounts: { id: string; balance: number; stale: boolean }[];
+    };
+    expect(result.count).toBe(2);
+    expect(result.syncedAt).toBe(SNAPSHOT.toISOString());
+    const byId = new Map(result.accounts.map((a) => [a.id, a]));
+    expect(byId.get("ACT-1")).toMatchObject({ balance: -2399.26, stale: false });
+    // Older than the last success: the feed stopped returning it, and the row
+    // stands with its last balance rather than disappearing.
+    expect(byId.get("ACT-2")?.stale).toBe(true);
   });
 
-  test("a refusal is an error carrying the status and a fixed reason, never the response text", async () => {
-    mockFetch(() => Response.json({ error: "not_allowlisted" }, { status: 403 }));
-    await expect(call("finance_accounts", {})).rejects.toThrow("SimpleFin request failed (403); reason=not_allowlisted");
+  test("transactions come back newest first, filterable and capped", async () => {
+    await snapshot();
+    await account("ACT-1", { name: "Savor (9787)" });
+    await account("ACT-2", { name: "Other", institution: "SoFi" });
+    await txn("ACT-1", "TRN-1", new Date("2026-05-01T10:00:00Z"), -26.65, { description: "Amazon.com*H52ZH0DX3", payee: "Amazon" });
+    await txn("ACT-1", "TRN-2", new Date("2026-05-15T10:00:00Z"), -70.1, { description: "PP*DOORDASH", pending: true, posted: null });
+    await txn("ACT-2", "TRN-3", new Date("2026-05-20T10:00:00Z"), 500, { description: "Paycheck" });
 
-    mockFetch(() => Response.json({ detail: { error: `Unauthorized: invalid key ${KEY}` } }, { status: 401, headers: { "retry-after": "30" } }));
-    const error = await call("finance_accounts", {}).catch(e => e as Error);
-    expect(error.message).toBe("SimpleFin request failed (401); reason=unknown; retry-after=30");
+    const all = await call("finance_transactions", {}) as { count: number; transactions: { id: string; accountName: string; pending: boolean }[] };
+    expect(all.count).toBe(3);
+    // Newest first, and every row says which account it belongs to.
+    expect(all.transactions.map((t) => t.id)).toEqual(["TRN-3", "TRN-2", "TRN-1"]);
+    expect(all.transactions[1]).toMatchObject({ accountName: "Savor (9787)", pending: true });
 
-    mockFetch(() => new Response("<html>secret remote details</html>", { status: 502 }));
-    await expect(call("finance_accounts", {})).rejects.toThrow("(502); reason=unknown");
-    mockFetch(() => Response.json({ unexpected: true }));
-    await expect(call("finance_accounts", {})).rejects.toThrow("Invalid SimpleFin response");
-  });
+    const oneAccount = await call("finance_transactions", { accountId: "ACT-1" }) as { count: number; transactions: { id: string }[] };
+    expect(oneAccount.transactions.map((t) => t.id)).toEqual(["TRN-2", "TRN-1"]);
 
-  test("an aborted call sends nothing", async () => {
-    mockFetch(() => Response.json(simplefinPage));
-    await expect(call("finance_accounts", {}, AbortSignal.abort())).rejects.toThrow();
-    expect(requests).toHaveLength(0);
-  });
-});
+    const windowed = await call("finance_transactions", { since: "2026-05-10", until: "2026-05-31" }) as { count: number; transactions: { id: string }[] };
+    expect(windowed.transactions.map((t) => t.id)).toEqual(["TRN-3", "TRN-2"]);
 
-describe("finance_transactions", () => {
-  test("answers newest first, with parsed amounts and pending marked", async () => {
-    mockFetch(() => Response.json(simplefinPage));
-    const result = await call("finance_transactions", {});
-
-    expect(requests[0]).toMatchObject({ url: "http://proxy.test:8787/simplefin/", authorization: `Bearer ${KEY}` });
-    expect(result.count).toBe(3);
-    expect(result.transactions.map((t: any) => t.id)).toEqual(["txn-3", "txn-2", "txn-1"]);
-    expect(result.transactions[0]).toMatchObject({ id: "txn-3", accountId: "acct-1", accountName: "Checking ...1234", amount: -12.34, currency: "USD", description: "HOLD", pending: true, transactedAt: "2025-06-08T00:00:00.000Z" });
-  });
-
-  test("filters by account, by date window, and by limit", async () => {
-    mockFetch(() => Response.json(simplefinPage));
-    const byAccount = await call("finance_transactions", { accountId: "acct-2" });
-    expect(byAccount.count).toBe(0);
-
-    const windowed = await call("finance_transactions", { accountId: "acct-1", since: "2025-06-03", until: "2025-06-05" });
-    expect(windowed.transactions.map((t: any) => t.id)).toEqual(["txn-2"]);
-
-    const capped = await call("finance_transactions", { limit: 2 });
+    const capped = await call("finance_transactions", { limit: 2 }) as { count: number; transactions: { id: string }[] };
     expect(capped.count).toBe(2);
-    expect(capped.transactions.map((t: any) => t.id)).toEqual(["txn-3", "txn-2"]);
-
-    await expect(call("finance_transactions", { since: "not a date" })).rejects.toThrow("since is not a date");
-    await expect(call("finance_transactions", { until: "not a date" })).rejects.toThrow("until is not a date");
+    expect(capped.transactions.map((t) => t.id)).toEqual(["TRN-3", "TRN-2"]);
   });
 
-  test("an unparseable transaction date cannot pass a window", async () => {
-    mockFetch(() => Response.json({ errors: [], accounts: [{ id: "a", name: "A", balance: "1.00 USD", transactions: [
-      { id: "t1", "transacted-at": "someday", amount: "-1.00 USD", description: "x" },
-      { id: "t2", "transacted-at": "2025-06-01T00:00:00.000Z", amount: "-1.00 USD", description: "y" },
-    ] }] }));
-    const result = await call("finance_transactions", { since: "2025-01-01" });
-    expect(result.transactions.map((t: any) => t.id)).toEqual(["t2"]);
+  test("a date that is not a date is refused by name", async () => {
+    await snapshot();
+    await account("ACT-1");
+    await expect(call("finance_transactions", { since: "last tuesday" })).rejects.toThrow(/since is not a date/);
+    await expect(call("finance_transactions", { until: "nope" })).rejects.toThrow(/until is not a date/);
   });
 
-  test("bad arguments never reach the network", () => {
-    const tool = named(financeGroup().tools, "finance_transactions");
-    expect(() => tool.schema.parse({ limit: 0 })).toThrow();
-    expect(() => tool.schema.parse({ limit: 201 })).toThrow();
-    mockFetch(() => Response.json(simplefinPage));
-    expect(requests).toHaveLength(0);
+  test("the bridge's own errors ride along on every payload", async () => {
+    await snapshot({ errors: ["con.auth: Authentication required"], apiMessage: "Provide a 'start-date' parameter" });
+    await account("ACT-1");
+    const result = await call("finance_accounts", {}) as { errors: string[]; apiMessage: string | null };
+    expect(result.errors).toEqual(["con.auth: Authentication required"]);
+    expect(result.apiMessage).toBe("Provide a 'start-date' parameter");
+  });
+
+  test("the transaction cap is bounded so a long history cannot fill a context window", () => {
+    expect(tool("finance_transactions").schema.parse({})).toMatchObject({ limit: 50 });
+    expect(() => tool("finance_transactions").schema.parse({ limit: 500 })).toThrow();
   });
 });

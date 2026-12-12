@@ -36,7 +36,7 @@ describe("migrations", () => {
         `SELECT viewname AS name FROM pg_views WHERE schemaname = current_schema()`,
       );
 
-    expect(tables.length).toBe(84); // relational tables (incl. chat_sessions, chat_checkpoints, skills, the six workflows v2 tables & one-off runs) plus FTS search
+    expect(tables.length).toBe(87); // relational tables (incl. chat_sessions, chat_checkpoints, skills, the six workflows v2 tables & one-off runs, the three finance snapshot tables) plus FTS search
     expect(views.map((v) => v.name).sort()).toEqual([
       "v_evidence",
       "v_needs_you",

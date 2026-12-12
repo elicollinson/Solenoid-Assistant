@@ -145,8 +145,9 @@ export const TOOL_GROUP_CATALOG: Readonly<Record<string, ToolGroupFactory>> = {
   contacts: contactsGroup,
   // What has been saved out of screenshots, and the write that saves another.
   collections: collectionsGroup,
-  // The operator's own money, read through SimpleFin via a credential proxy.
-  // Two reads and no write: the proxy route is a GET, and nothing here moves anything.
+  // The operator's own money: a snapshot of their SimpleFin accounts, synced
+  // by the worker through a credential proxy. Two reads and no write: the proxy
+  // route is a GET, and nothing here moves anything.
   finance: financeGroup,
   // The public web. Two reads and no write: a search changes nothing.
   tavily: tavilyGroup,

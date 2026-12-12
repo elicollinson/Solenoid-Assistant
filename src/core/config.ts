@@ -89,11 +89,13 @@ const runtimeConfigSchema = z.object({
   /** Retired with the MCP client. Read only so a deployment that still sets it
    *  is refused by name instead of quietly falling back to the public API. */
   TAVILY_MCP_URL: optionalEnvString,
-  /** A SimpleFin caller token, or the real SimpleFin token for direct access.
-   *  Sent as a Bearer header; in production it is the credproxy caller token. */
+  /** The credproxy caller token for the SimpleFin route at SIMPLEFIN_BASE_URL.
+   *  Sent as a Bearer header; the real SimpleFin credentials live in the
+   *  proxy's Keychain and never in this process. */
   SIMPLEFIN_TOKEN: optionalEnvString,
-  /** SimpleFin API base — a credproxy route in production, whose upstream is
-   *  the org's own https://<token>.simplefin.org. Unset means unconfigured. */
+  /** The credproxy route in front of the org's SimpleFin server — its upstream
+   *  is the bridge, and its allowlist is GET /accounts. Unset means the
+   *  finance sync is off and the finance tools read an empty snapshot. */
   SIMPLEFIN_BASE_URL: optionalEnvString,
   GEMINI_API_KEY: optionalEnvString,
   /** Gemini API base URL, for a credential proxy; unset uses Google's. */
@@ -171,8 +173,8 @@ export interface RuntimeConfig {
     retiredMcpUrl: boolean;
   };
   simplefin: {
-    /** A SimpleFin token, or the caller token of the proxy at `baseUrl`. Sent
-     *  as a Bearer header, never in a URL. */
+    /** The credproxy caller token for the route at `baseUrl`. Sent as a Bearer
+     *  header, never in a URL. */
     token?: string;
     /** Unset until configured: SimpleFin has no public default endpoint, so
      *  the route must be named rather than guessed. */

@@ -13,7 +13,7 @@
 // Safe to re-run and additive. Existing rows keep their schedule exactly as it
 // is, including where the catalog disagrees — see `upsertSchedule` in
 // src/workflows/sync.ts.
-import { DEFAULT_DATABASE_URL, initDb } from "../src/db";
+import { DEFAULT_DATABASE_URL, describeDatabase, initDb } from "../src/db";
 import { ensureBuiltinSkills } from "../src/db/skills";
 import { syncWorkflowCatalog } from "../src/workflows/sync";
 import { linkCatalogSkills } from "../src/workflows/v2/link";
@@ -28,7 +28,7 @@ const { added, updated } = await syncWorkflowCatalog(db, new Date(), { registerO
 await ensureBuiltinSkills(db);
 const { linked } = await linkCatalogSkills(db);
 console.log(
-  `synced ${path} — ${added} added, ${updated} updated. ` +
+  `synced ${describeDatabase(path)} — ${added} added, ${updated} updated. ` +
     "Schedules already in the database were left alone." +
     (linked.length ? ` Linked to their skill: ${linked.join(", ")}.` : ""),
 );

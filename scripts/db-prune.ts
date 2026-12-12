@@ -9,7 +9,7 @@
 // Destructive, so it says what it will do and asks, unless you pass --yes.
 // Everything it removes is reproducible with `bun run db:seed`.
 import { createInterface } from "node:readline/promises";
-import { DEFAULT_DATABASE_URL, initDb } from "../src/db";
+import { DEFAULT_DATABASE_URL, describeDatabase, initDb } from "../src/db";
 import { pruneUncataloguedWorkflows, uncataloguedWorkflows } from "../src/db/mutations/pruneWorkflows";
 
 const args = process.argv.slice(2);
@@ -20,12 +20,12 @@ const db = await initDb(path);
 const doomed = await uncataloguedWorkflows(db);
 
 if (doomed.length === 0) {
-  console.log(`${path} — nothing to prune; every workflow on the list has code behind it.`);
+  console.log(`${describeDatabase(path)} — nothing to prune; every workflow on the list has code behind it.`);
   await db.$client.close();
   process.exit(0);
 }
 
-console.log(`${path} — ${doomed.length} workflow${doomed.length === 1 ? "" : "s"} with no code behind ${doomed.length === 1 ? "it" : "them"}:`);
+console.log(`${describeDatabase(path)} — ${doomed.length} workflow${doomed.length === 1 ? "" : "s"} with no code behind ${doomed.length === 1 ? "it" : "them"}:`);
 for (const slug of doomed) console.log(`  ${slug}`);
 console.log(
   "\nRemoving these takes their runs, traces and logs with them, and the feed\n" +
@@ -47,7 +47,7 @@ if (!assumeYes) {
 const result = await pruneUncataloguedWorkflows(db);
 
 console.log(
-  `\npruned ${path} — ${result.removed.length} workflows, ${result.runs} runs, ` +
+  `\npruned ${describeDatabase(path)} — ${result.removed.length} workflows, ${result.runs} runs, ` +
     `${result.activity} feed entries${result.calendar ? `, ${result.calendar} calendar blocks` : ""}` +
     `${result.unscopedSuggestions ? `; ${result.unscopedSuggestions} suggestion(s) left unscoped` : ""}`,
 );

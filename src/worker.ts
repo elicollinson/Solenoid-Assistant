@@ -1,6 +1,8 @@
 import { installHistoryRuntime } from "./writeHistory/runtime";
 import { consumeScreenshot } from "./sources/consumer";
 import { deliverDueReminder, REMINDER_POLL_MS } from "./pushover/delivery";
+import { syncFinance } from "./finance/sync";
+import { loadRuntimeConfig } from "./core/config";
 import { knowledgeIndex, startEmbeddingWorker } from "./knowledgeSearch/runtime";
 // The cron worker: runs what the DATABASE says to run, when it says to.
 //
@@ -292,6 +294,9 @@ installShutdownHandler(async () => {
   clearInterval(reminderTimer);
   reminderAbort.abort();
   await reminderInFlight;
+  clearInterval(financeTimer);
+  financeAbort.abort();
+  await financeInFlight;
   for (const job of jobs) job.stop();
   await shutdownTracing();
   await flushLogs();
@@ -341,3 +346,26 @@ function tickReminders() {
 const reminderTimer = setInterval(tickReminders, REMINDER_POLL_MS);
 reminderTimer.unref();
 tickReminders();
+
+// The money snapshot. SimpleFin's bridge expects 24 requests a day or fewer
+// and refreshes from the institutions about daily, so the sync spends a few
+// of them every six hours and every chat read is a local query that costs
+// nothing. Unconfigured deployments skip quietly: SimpleFin has no public
+// endpoint to fall back to, and the finance tools read an empty snapshot.
+const financeAbort = new AbortController();
+let financeInFlight: Promise<unknown> | undefined;
+function tickFinance() {
+  if (financeInFlight || financeAbort.signal.aborted) return;
+  const { simplefin } = loadRuntimeConfig();
+  if (!simplefin.baseUrl || !simplefin.token) return;
+  financeInFlight = syncFinance(db, { signal: financeAbort.signal })
+    .then(result => {
+      if (result.status === "ok") scheduler.info("SimpleFin snapshot synced", { accounts: result.accounts, transactions: result.transactions });
+      else scheduler.warn(`SimpleFin sync failed: ${result.message}`);
+    })
+    .catch(() => scheduler.warn("SimpleFin sync interrupted; the last snapshot stands"))
+    .finally(() => { financeInFlight = undefined; });
+}
+const financeTimer = setInterval(tickFinance, 6 * 3600_000);
+financeTimer.unref();
+tickFinance();

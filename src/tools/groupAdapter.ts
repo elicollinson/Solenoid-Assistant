@@ -36,6 +36,7 @@ export type ToolGroupName =
   | "photos"
   | "contacts"
   | "collections"
+  | "finance"
   | "tavily"
   | "pushover"
   | "skills"

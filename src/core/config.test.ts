@@ -130,4 +130,11 @@ describe("credential proxy base URLs", () => {
     expect(loadRuntimeConfig({ TAVILY_MCP_URL: "http://proxy.test:8787/tavily" }).tavily.retiredMcpUrl).toBe(true);
     expect(loadRuntimeConfig({ TAVILY_MCP_URL: "http://proxy.test:8787/tavily", TAVILY_BASE_URL: "http://proxy.test:8787/tavily" }).tavily.retiredMcpUrl).toBe(false);
   });
+
+  test("SimpleFin has no default: both the route and the caller token are named or unset", () => {
+    expect(loadRuntimeConfig({}).simplefin).toEqual({});
+    expect(loadRuntimeConfig({ SIMPLEFIN_TOKEN: "t" }).simplefin).toEqual({ token: "t" });
+    const config = loadRuntimeConfig({ SIMPLEFIN_TOKEN: "t", SIMPLEFIN_BASE_URL: "http://proxy.test:8787/simplefin/" });
+    expect(config.simplefin).toEqual({ token: "t", baseUrl: "http://proxy.test:8787/simplefin" });
+  });
 });

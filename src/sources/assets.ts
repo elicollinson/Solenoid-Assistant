@@ -109,7 +109,9 @@ export async function stagePhoto(
     const dbx = tx as unknown as Db;
     // The consumer can finish while an upload is writing its temporary file.
     // A completed rejection must never be resurrected by that in-flight retry.
-    const latest = await candidate(photo.hash, dbx);
+    // The row is locked so a decision cannot land between this read and the
+    // upsert below: it either shows here or waits for this transaction.
+    const latest = await rawGet<Candidate>(dbx, "SELECT * FROM source_candidates WHERE hash=? FOR UPDATE", [photo.hash]);
     if (latest?.status === "rejected" || latest?.status === "quarantined")
       return latest.status;
     await rawRun(

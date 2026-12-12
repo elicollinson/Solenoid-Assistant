@@ -330,10 +330,17 @@ test("unknown classification categories are discarded", async () => {
 
 test("an in-flight duplicate upload cannot resurrect a completed rejection", async () => {
   await stagePhoto(photo, png, db);
-  const retry = stagePhoto(photo, png, db);
-  // Simulate the other process committing its decision while upload I/O awaits.
-  await rawRun(db, "UPDATE source_candidates SET status='rejected' WHERE hash=?", [hash]);
-  await rawRun(db, "DELETE FROM source_photo_candidates WHERE hash=?", [hash]);
+  // The other process decides while the upload is in flight: its transaction
+  // holds the row before the retry starts and commits only once the retry has
+  // read the old status, so the retry must meet the decision at its own commit.
+  let retry!: ReturnType<typeof stagePhoto>;
+  await db.transaction(async (tx) => {
+    const other = tx as unknown as Db;
+    await rawRun(other, "UPDATE source_candidates SET status='rejected' WHERE hash=?", [hash]);
+    await rawRun(other, "DELETE FROM source_photo_candidates WHERE hash=?", [hash]);
+    retry = stagePhoto(photo, png, db);
+    await Bun.sleep(50);
+  });
   expect(await retry).toEqual({ status: "rejected" });
   expect(
     await stat(assetPath(hash, ".png", true)).catch(() => null),

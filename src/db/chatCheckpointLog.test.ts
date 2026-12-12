@@ -79,7 +79,7 @@ describe("the checkpoint store", () => {
       expect((await rows()).at(-1)!.transcript).toEqual({ keep: 2, add: [user("c")] });
       expect((await worker.load("s1"))?.checkpoint.transcript).toEqual([user("a"), assistant("b"), user("c")]);
     } finally {
-      workerDb.$client.close();
+      await workerDb.$client.close();
     }
   });
 

@@ -58,7 +58,7 @@ import type {
 import { compileToolCatalog } from "../tools/groupAdapter";
 import { DEFAULT_APPROVAL_MS, NotWaitingError } from "./session";
 import { AgUiToChatEventTranslator, type TranslatorApprovalContext } from "./translator";
-import { displayArg, displayName } from "./turn";
+import { displayArg, displayName, withTurn, type ChatTurn } from "./turn";
 
 const DEFAULT_HOLD = "Nothing has been written. I stopped before the call.";
 const DEFERRED_HOLD = "Deferred by subagent — nothing has been written.";
@@ -123,6 +123,53 @@ interface ConversationEntry {
   idleTimer: ReturnType<typeof setTimeout> | null;
   offAutoTurn: (() => void) | null;
   closed: boolean;
+}
+
+/** One write a voice session is holding until a person answers on screen. */
+interface VoiceApprovalWaiter {
+  conversationId: string;
+  resolve: (outcome: ApprovalOutcome) => void;
+  timer: ReturnType<typeof setTimeout>;
+  offAbort: () => void;
+}
+
+/**
+ * The voice turn on screen. Gemini Live runs its own tool loop outside the
+ * engine session, so nothing reaches the translator: this is the same
+ * snapshot shape, kept by hand, so the chat stream draws a spoken turn's calls
+ * and approvals exactly as it draws a typed one's.
+ */
+interface VoiceLiveTurn {
+  snapshot: LiveTurnSnapshot;
+  /** One bubble at a time: the screen holds a single pending approval. */
+  asking: Promise<unknown>;
+}
+
+export interface VoiceApprovalRequest {
+  toolCallId: string;
+  tool: string;
+  args: unknown;
+  description: string;
+  group?: string;
+  /** Aborted when Gemini cancels the call or the voice session ends. */
+  signal?: AbortSignal;
+}
+
+/**
+ * What a tool sees as "the chat it is running in". The engine path has no
+ * per-turn approval callback to offer — approvals are interrupts — so this
+ * carries only the fact that a person is on the other end, which is what
+ * `currentTurn()` is asked.
+ */
+function interactiveTurn(conversationId: string): ChatTurn {
+  return {
+    conversationId,
+    emit: () => {},
+    decide: async () => {
+      throw new Error("Approvals in this chat are handled by the session, not the tool.");
+    },
+    settled: async () => {},
+  };
 }
 
 function mintOpaqueChoiceId(): string {
@@ -243,6 +290,8 @@ export class SessionCoordinator {
   private readonly entries = new Map<string, ConversationEntry>();
   private readonly hydrating = new Map<string, Promise<ConversationEntry>>();
   private readonly subscribers = new Map<string, Set<(event: ChatEvent) => void>>();
+  private readonly voiceLive = new Map<string, VoiceLiveTurn>();
+  private readonly voiceWaiters = new Map<string, VoiceApprovalWaiter>();
   private closed = false;
 
   constructor(options: SessionCoordinatorOptions) {
@@ -291,7 +340,10 @@ export class SessionCoordinator {
 
   /** Current serializable live turn snapshot, or null when idle. */
   getLiveSnapshot(conversationId: string): LiveTurnSnapshot | null {
-    return this.entries.get(conversationId)?.translator.snapshot() ?? null;
+    const typed = this.entries.get(conversationId)?.translator.snapshot();
+    if (typed) return typed;
+    const voice = this.voiceLive.get(conversationId)?.snapshot;
+    return voice ? { ...voice, calls: voice.calls.map((c) => ({ ...c })), opened: [...voice.opened] } : null;
   }
 
   /** Enqueue a user turn into the conversation's serialized session queue. */
@@ -382,7 +434,253 @@ export class SessionCoordinator {
     } finally {
       entry.inFlightCount--;
       this.scheduleIdleEvictIfReady(entry);
+      // After the write, never before: the screen re-reads the transcript on
+      // this frame, and a re-read that beats the save shows the turn missing.
+      this.endVoiceTurn(conversationId, { announce: true });
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Voice: live calls and approvals
+  // -------------------------------------------------------------------------
+
+  private voiceTurn(conversationId: string): VoiceLiveTurn {
+    let turn = this.voiceLive.get(conversationId);
+    if (!turn) {
+      turn = {
+        snapshot: {
+          turnId: ulid(),
+          asked: "",
+          // The stream knows typed and subagent turns; a spoken one draws as typed.
+          source: "text",
+          said: [],
+          streamingText: "",
+          streamingReasoning: "",
+          calls: [],
+          opened: [],
+          pending: null,
+          deferredApprovals: [],
+          activeSubagents: [],
+          error: null,
+        },
+        asking: Promise.resolve(),
+      };
+      this.voiceLive.set(conversationId, turn);
+      this.broadcast(conversationId, [
+        { type: "turn_start", turnId: turn.snapshot.turnId, asked: "", source: "text" },
+      ]);
+    }
+    return turn;
+  }
+
+  /** A voice session fetched a tool group. */
+  voiceOpened(conversationId: string, group: string): void {
+    const turn = this.voiceTurn(conversationId);
+    if (turn.snapshot.opened.includes(group)) return;
+    turn.snapshot.opened.push(group);
+    this.broadcast(conversationId, [{ type: "opened", group }]);
+  }
+
+  /** A voice tool call began. `name` is the wire name (`reminders_create`). */
+  voiceToolStart(
+    conversationId: string,
+    call: { id: string; name: string; kind: "read" | "write"; args: unknown },
+  ): void {
+    const turn = this.voiceTurn(conversationId);
+    const name = displayName(call.name);
+    const arg = displayArg(call.args);
+    turn.snapshot.calls.push({
+      id: call.id, name, arg, duration: "", kind: call.kind, ok: true, status: "running",
+    });
+    this.broadcast(conversationId, [
+      { type: "tool_start", id: call.id, name, kind: call.kind, arg },
+    ]);
+  }
+
+  /** A voice tool call returned, was declined, or failed. */
+  voiceToolEnd(
+    conversationId: string,
+    call: { id: string; name: string; kind: "read" | "write"; args: unknown; duration: string; ok: boolean },
+  ): void {
+    const turn = this.voiceLive.get(conversationId);
+    if (!turn) return;
+    const name = displayName(call.name);
+    const arg = displayArg(call.args);
+    const done = {
+      id: call.id, name, arg, duration: call.duration, kind: call.kind, ok: call.ok,
+      status: call.ok ? ("completed" as const) : ("failed" as const),
+    };
+    const at = turn.snapshot.calls.findIndex((c) => c.id === call.id);
+    if (at === -1) turn.snapshot.calls.push(done);
+    else turn.snapshot.calls[at] = done;
+    this.broadcast(conversationId, [
+      { type: "tool_end", id: call.id, name, kind: call.kind, arg, duration: call.duration, ok: call.ok },
+    ]);
+  }
+
+  /**
+   * Hold a voice write until a person answers the bubble in the open chat.
+   *
+   * Resolves, never rejects: a decline, a timeout and a cancelled call are all
+   * ordinary outcomes the model is told about. Only "approved" may run.
+   */
+  requestVoiceApproval(
+    conversationId: string,
+    request: VoiceApprovalRequest,
+  ): Promise<{ outcome: ApprovalOutcome; decisionId: string | null }> {
+    const turn = this.voiceTurn(conversationId);
+    const ask = turn.asking.then(() => this.askVoiceApproval(conversationId, request));
+    turn.asking = ask.catch(() => {});
+    return ask;
+  }
+
+  private async askVoiceApproval(
+    conversationId: string,
+    request: VoiceApprovalRequest,
+  ): Promise<{ outcome: ApprovalOutcome; decisionId: string | null }> {
+    const turn = this.voiceLive.get(conversationId);
+    if (this.closed || !turn || request.signal?.aborted) {
+      return { outcome: "expired", decisionId: null };
+    }
+
+    const group = request.group ?? groupFromToolName(request.tool);
+    const choices: ApprovalChoice[] = [
+      { id: mintOpaqueChoiceId(), label: "Go ahead", stance: "affirm", approves: true },
+      { id: mintOpaqueChoiceId(), label: "Not this one", stance: "quiet", approves: false },
+    ];
+    const record = await this.approvalStore.create({
+      mode: "blocking",
+      tool: request.tool,
+      capability: capabilityFor(request.tool),
+      args: request.args,
+      argsDigest: computeArgsDigest(request.args),
+      // Never the spoken words: a live transcript is mid-sentence when the
+      // call arrives, so the ask is written from what the tool says it does.
+      title: askTitle(group, request.description, undefined),
+      why: whyFor(request.description),
+      hold: DEFAULT_HOLD,
+      facts: factsFor(request.tool, request.args),
+      choices,
+      scope: { conversationId, toolCallId: request.toolCallId, voice: true },
+      expiresAt: new Date(Date.now() + this.approvalTimeoutMs).toISOString(),
+    });
+
+    const event: Extract<ChatEvent, { type: "approval" }> = {
+      type: "approval",
+      decisionId: record.id,
+      ref: record.ref,
+      title: record.title,
+      why: record.why,
+      hold: record.hold,
+      tool: displayName(request.tool),
+      facts: record.facts,
+      actions: record.choices.map(({ id, label, stance }) => ({ id, label, stance })),
+    };
+    turn.snapshot.pending = event;
+
+    return new Promise((resolve) => {
+      const onAbort = () =>
+        void this.settleVoiceApproval(record.id, "expired", "Cancelled before answer — nothing was written.");
+      const timer = setTimeout(
+        () => void this.settleVoiceApproval(record.id, "expired", "No answer — nothing was written."),
+        this.approvalTimeoutMs,
+      );
+      timer.unref?.();
+      request.signal?.addEventListener("abort", onAbort, { once: true });
+      this.voiceWaiters.set(record.id, {
+        conversationId,
+        resolve: (outcome) => resolve({ outcome, decisionId: record.id }),
+        timer,
+        offAbort: () => request.signal?.removeEventListener("abort", onAbort),
+      });
+      this.broadcast(conversationId, [event]);
+    });
+  }
+
+  /**
+   * End a waiting voice approval. With `note`, also writes the outcome down
+   * (a timeout or a cancel); an answered one was settled by its answer.
+   */
+  private async settleVoiceApproval(decisionId: string, outcome: ApprovalOutcome, note?: string): Promise<void> {
+    const waiter = this.voiceWaiters.get(decisionId);
+    if (!waiter) return;
+    this.voiceWaiters.delete(decisionId);
+    clearTimeout(waiter.timer);
+    waiter.offAbort();
+
+    if (note) {
+      try {
+        await this.approvalStore.settle({
+          approvalId: decisionId, outcome, chosenId: null, settledNote: note, now: new Date(),
+        });
+      } catch (error) {
+        if (!(error instanceof AlreadySettledError)) {
+          log.warn("failed to settle voice approval", {
+            conversationId: waiter.conversationId,
+            decisionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+
+    const turn = this.voiceLive.get(waiter.conversationId);
+    if (turn?.snapshot.pending?.decisionId === decisionId) turn.snapshot.pending = null;
+    this.broadcast(waiter.conversationId, [{ type: "settled", decisionId, outcome }]);
+    waiter.resolve(outcome);
+  }
+
+  /** What became of a voice write a person allowed: the transcript's outcome line. */
+  async recordVoiceExecution(
+    decisionId: string,
+    tool: string,
+    result: { ok: boolean; error?: string; durationMs: number },
+  ): Promise<void> {
+    const called = displayName(tool);
+    try {
+      if (result.ok) {
+        await this.approvalStore.recordExecution(
+          decisionId,
+          { status: "ok", durationMs: result.durationMs },
+          `${called} ran and finished.`,
+        );
+      } else {
+        const error = result.error ?? "unknown error";
+        await this.approvalStore.recordExecution(
+          decisionId,
+          { status: "failed", error, durationMs: result.durationMs },
+          `${called} was allowed and failed: ${error}`,
+        );
+      }
+    } catch (error) {
+      log.warn("failed to record voice write outcome", {
+        decisionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /** Run a voice tool as part of a chat with a person on the other end. */
+  runInVoiceTurn<T>(conversationId: string, fn: () => Promise<T>): Promise<T> {
+    return withTurn(interactiveTurn(conversationId), fn);
+  }
+
+  /**
+   * The voice turn is over: drop its live copy and have the screen re-read.
+   *
+   * `announce` sends the re-read even when nothing was live, for a turn that
+   * was only speech — its words are stored now and the screen has not seen them.
+   */
+  endVoiceTurn(conversationId: string, options: { announce?: boolean } = {}): void {
+    for (const [decisionId, waiter] of [...this.voiceWaiters]) {
+      if (waiter.conversationId !== conversationId) continue;
+      void this.settleVoiceApproval(decisionId, "expired", "The voice turn ended — nothing was written.");
+    }
+    const had = this.voiceLive.delete(conversationId);
+    if (!had && !options.announce) return;
+    this.broadcast(conversationId, [
+      { type: "message", messageId: ulid(), body: "", note: null, toolSummary: null },
+    ]);
   }
 
   /** Reconcile orphaned `running` sessions after server boot without replaying writes. */
@@ -398,6 +696,10 @@ export class SessionCoordinator {
   /** Close all active sessions, timers, and subscribers cleanly. */
   async close(): Promise<void> {
     this.closed = true;
+    for (const decisionId of [...this.voiceWaiters.keys()]) {
+      await this.settleVoiceApproval(decisionId, "expired", "The server stopped — nothing was written.");
+    }
+    this.voiceLive.clear();
     for (const entry of [...this.entries.values()]) {
       this.disposeEntry(entry, { preservePendingApprovals: true });
     }
@@ -424,6 +726,31 @@ export class SessionCoordinator {
   ): Promise<AnswerDecisionResult> {
     const outcome: ApprovalOutcome = choice.approves ? "approved" : "declined";
     const settledNote = `You said "${choice.label}", ${clock(now)}.`;
+
+    // A voice write is held by the live voice session, not by a checkpoint.
+    // If that session is gone there is nothing to resume: say so in the record
+    // rather than writing "Go ahead" over a call that will never run.
+    if (record.scope?.voice === true) {
+      if (!this.voiceWaiters.has(record.id)) {
+        try {
+          await this.approvalStore.settle({
+            approvalId: record.id,
+            outcome: "expired",
+            chosenId: null,
+            settledNote: "The voice session had ended — nothing was written.",
+            now,
+          });
+        } catch (error) {
+          if (!(error instanceof AlreadySettledError)) throw error;
+        }
+        throw new NotWaitingError(record.id);
+      }
+      await this.approvalStore.settle({
+        approvalId: record.id, outcome, chosenId: choice.id, settledNote, now,
+      });
+      await this.settleVoiceApproval(record.id, outcome);
+      return { decisionId: record.id, outcome, resumed: true };
+    }
 
     // Atomically settle in SQLite BEFORE any await so concurrent double-clicks
     // cannot both pass the open check.
@@ -892,7 +1219,12 @@ export class SessionCoordinator {
     // Invoke `execute` synchronously so `Session.running` is claimed before any await.
     let turnPromise: Promise<string>;
     try {
-      turnPromise = execute(onEvent, abort.signal);
+      // Inside `withTurn`, so a tool that asks "am I in a chat with a person?"
+      // (Pi, direct push) hears yes — on a first run and on a resume after a
+      // restart alike. The store is entered by the call itself.
+      turnPromise = withTurn(interactiveTurn(entry.conversationId), () =>
+        execute(onEvent, abort.signal),
+      );
     } catch (error) {
       turnPromise = Promise.reject(error);
     }

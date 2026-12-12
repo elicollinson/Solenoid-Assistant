@@ -225,6 +225,8 @@ export async function loadChat(
   conversationId: string,
   now = new Date(),
   surface: Surface = "desktop",
+  /** Whether a stored call was a read or a write. Without it every call reads as a read. */
+  resolveToolKind?: (toolName: string) => "read" | "write",
 ): Promise<ChatPayload> {
   const conversation = (await db
     .select({
@@ -294,7 +296,7 @@ export async function loadChat(
       now,
       approvalsByToolCallId,
       deferredApprovals,
-
+      ...(resolveToolKind ? { resolveToolKind } : {}),
     });
     const waiting = [...loadedApprovals.values()].filter(entry => entry.approval.state === "open").length;
     const sessionTitle = sessionRow?.title && sessionRow.title !== "Untitled session" ? sessionRow.title : null;

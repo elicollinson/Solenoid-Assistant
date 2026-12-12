@@ -33,6 +33,7 @@ import { startConversation } from "../db/mutations/chat";
 import { loadChat } from "../db/queries/chat";
 import type { ChatEvent } from "../shared/chat";
 import { SessionCoordinator } from "./coordinator";
+import { currentTurn } from "./turn";
 import { GeminiLiveSession, type GeminiLiveEvent } from "./geminiLive";
 
 type ScriptStep =
@@ -346,6 +347,184 @@ describe("GeminiLiveSession checkpoint persistence", () => {
     for (const entry of toolTranscriptEntries) {
       expect(entry.screened).not.toBe(true);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 1b. Voice calls on screen, and writes behind an approval
+// ---------------------------------------------------------------------------
+
+describe("voice tool calls and approvals", () => {
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  };
+  // The database is a round trip away, so "next tick" is not when a stored
+  // approval or a tool's answer shows up. Wait for the thing itself.
+  const until = async (what: string, seen: () => boolean) => {
+    const deadline = Date.now() + 5000;
+    while (!seen()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+
+  function addWrite(
+    session: GeminiLiveSession,
+    execute: (args: unknown) => Promise<unknown>,
+  ): void {
+    const tools = (session as unknown as { toolsByName: Map<string, unknown> }).toolsByName;
+    tools.set("test_change", {
+      name: "test_change", kind: "write", group: "test",
+      description: "Change the thing. Internal detail the person should not need.", execute,
+    });
+  }
+
+  test("a read is drawn while it runs and the screen re-reads only after the turn is saved", async () => {
+    const { coordinator } = await buildCoordinator({ provider: new RoleRoutedProvider([]) });
+    const stream: ChatEvent[] = [];
+    // What the screen would get if it re-read the chat the moment the event arrived.
+    let reload: Promise<number> | undefined;
+    coordinator.subscribe(conversationId, (event) => {
+      stream.push(event);
+      if (event.type === "message") reload = loadChat(db, conversationId).then((chat) => chat.turns.length);
+    });
+
+    await withMockedVoiceSession(coordinator, async ({ receive, addTool }) => {
+      let release!: (value: unknown) => void;
+      addTool("test_lookup", () => new Promise((resolve) => { release = resolve; }));
+      await receive({ toolCall: { functionCalls: [{ id: "r-1", name: "test_lookup", args: { query: "noon" } }] } });
+      await settle();
+
+      expect(stream.map((e) => e.type)).toEqual(["snapshot", "turn_start", "tool_start"]);
+      expect(coordinator.getLiveSnapshot(conversationId)?.calls).toMatchObject([
+        { id: "r-1", name: "test.lookup", status: "running" },
+      ]);
+
+      release({ found: true });
+      await settle();
+      expect(stream.at(-1)).toMatchObject({ type: "tool_end", id: "r-1", ok: true });
+
+      await receive({ serverContent: {
+        outputTranscription: { text: "Found it." }, turnComplete: true, interactionStatus: InteractionStatus.IDLE,
+      } });
+      await settle();
+    });
+
+    expect(stream.at(-1)?.type).toBe("message");
+    expect(await reload).toBe(1);
+    expect(coordinator.getLiveSnapshot(conversationId)).toBeNull();
+  });
+
+  test("a write waits for Go ahead, then runs inside the chat and is recorded with its approval", async () => {
+    const { coordinator } = await buildCoordinator({ provider: new RoleRoutedProvider([]) });
+    const stream: ChatEvent[] = [];
+    coordinator.subscribe(conversationId, (event) => stream.push(event));
+    let ranInChat: string | undefined;
+
+    await withMockedVoiceSession(coordinator, async ({ session, receive, toolResponses }) => {
+      addWrite(session, async () => {
+        ranInChat = currentTurn()?.conversationId;
+        return { changed: true };
+      });
+      await receive({ toolCall: { functionCalls: [{ id: "w-1", name: "test_change", args: { to: "blue" } }] } });
+      await until("the approval", () => stream.some((e) => e.type === "approval"));
+
+      const ask = stream.find((e) => e.type === "approval");
+      if (ask?.type !== "approval") throw new Error("no approval was shown");
+      expect(ranInChat).toBeUndefined();
+      expect(toolResponses).toHaveLength(0);
+      expect(ask.title).toContain("Change the thing.");
+      expect(coordinator.getLiveSnapshot(conversationId)?.pending?.decisionId).toBe(ask.decisionId);
+
+      const go = ask.actions.find((a) => a.label === "Go ahead")!;
+      const answered = await coordinator.answerDecision(go.id);
+      expect(answered).toMatchObject({ outcome: "approved", resumed: true });
+      await until("the tool's answer", () => toolResponses.length > 0);
+
+      expect(ranInChat).toBe(conversationId);
+      expect(JSON.stringify(toolResponses[0])).toContain("changed");
+      expect(stream.some((e) => e.type === "settled" && e.outcome === "approved")).toBe(true);
+
+      await receive({ serverContent: {
+        outputTranscription: { text: "Done." }, turnComplete: true, interactionStatus: InteractionStatus.IDLE,
+      } });
+      await settle();
+    });
+
+    const turn = (await loadChat(db, conversationId, new Date(), "desktop", () => "write")).turns.at(-1)!;
+    expect(turn.calls).toMatchObject([{ name: "test.change", kind: "write", status: "completed" }]);
+    expect(turn.approval).toMatchObject({
+      state: "resolved",
+      settled: expect.stringContaining("test.change ran and finished."),
+    });
+  });
+
+  test("a declined write never runs and the model is told nothing was written", async () => {
+    const { coordinator } = await buildCoordinator({ provider: new RoleRoutedProvider([]) });
+    const stream: ChatEvent[] = [];
+    coordinator.subscribe(conversationId, (event) => stream.push(event));
+    let ran = false;
+
+    await withMockedVoiceSession(coordinator, async ({ session, receive, toolResponses }) => {
+      addWrite(session, async () => { ran = true; return {}; });
+      await receive({ toolCall: { functionCalls: [{ id: "w-2", name: "test_change" }] } });
+      await until("the approval", () => stream.some((e) => e.type === "approval"));
+      const ask = stream.find((e) => e.type === "approval");
+      if (ask?.type !== "approval") throw new Error("no approval was shown");
+      await coordinator.answerDecision(ask.actions.find((a) => a.label === "Not this one")!.id);
+      await until("the tool's answer", () => toolResponses.length > 0);
+      expect(ran).toBe(false);
+      expect(JSON.stringify(toolResponses[0])).toContain("declined");
+    });
+  });
+
+  test("ending voice while a write waits expires the approval; answering it afterwards runs nothing", async () => {
+    const { coordinator } = await buildCoordinator({ provider: new RoleRoutedProvider([]) });
+    const stream: ChatEvent[] = [];
+    coordinator.subscribe(conversationId, (event) => stream.push(event));
+    let ran = false;
+    let goId = "";
+
+    await withMockedVoiceSession(coordinator, async ({ session, receive }) => {
+      addWrite(session, async () => { ran = true; return {}; });
+      await receive({ toolCall: { functionCalls: [{ id: "w-3", name: "test_change" }] } });
+      await until("the approval", () => stream.some((e) => e.type === "approval"));
+      const ask = stream.find((e) => e.type === "approval");
+      if (ask?.type !== "approval") throw new Error("no approval was shown");
+      goId = ask.actions.find((a) => a.label === "Go ahead")!.id;
+      session.close();
+      await settle();
+    });
+
+    await until("the approval to expire", () => stream.some((e) => e.type === "settled" && e.outcome === "expired"));
+    await expect(coordinator.answerDecision(goId)).rejects.toThrow();
+    await settle();
+    expect(ran).toBe(false);
+    expect(coordinator.getLiveSnapshot(conversationId)).toBeNull();
+  });
+});
+
+describe("typed chat", () => {
+  test("a tool run in a typed turn sees the chat it is running in", async () => {
+    let seen: string | undefined;
+    const whereAmI = defineTool({
+      name: "where_read",
+      kind: "read",
+      description: "Report the chat this is running in.",
+      schema: z.object({}),
+      execute: () => {
+        seen = currentTurn()?.conversationId;
+        return { ok: true };
+      },
+    });
+    const provider = new RoleRoutedProvider([call("where_read", {}), say("Here.")]);
+    const { coordinator } = await buildCoordinator({ provider, tools: [whereAmI] });
+    const collector = new EventCollector();
+    coordinator.subscribe(conversationId, collector.listener);
+    await coordinator.send(conversationId, "Where are you?");
+    await collector.waitFor((e) => e.type === "message");
+    expect(seen).toBe(conversationId);
   });
 });
 

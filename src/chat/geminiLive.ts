@@ -122,11 +122,30 @@ export interface GeminiLiveSessionOptions {
   onEvent: (event: GeminiLiveEvent) => void;
 }
 
+/** A call Gemini is waiting on. `abort` releases an approval it is held at. */
+interface PendingCall {
+  cancelled: boolean;
+  abort: AbortController;
+}
+
+/**
+ * Said to the voice model only. A write stops at a bubble on the screen, and a
+ * model that does not know that either goes quiet or says the thing is done.
+ */
+const VOICE_APPROVAL_NOTE =
+  "This is a spoken conversation. A tool that changes something does not run when you call it: " +
+  "the user is shown an approval on their screen and the call returns only once they answer there. " +
+  "When you call one, tell them you have asked and that it is waiting on their screen. " +
+  "Never say a change was made until the tool has returned without an error; if it was declined or " +
+  "nobody answered, say that nothing was changed. For anything on the public web use the tavily tools.";
+
 interface ExecutableTool {
   name: string;
   kind: "read" | "write";
   group?: string;
   isLoader?: boolean;
+  /** What the tool says it does: the approval bubble is written from it. */
+  description: string;
   execute: (args: unknown) => Promise<unknown>;
 }
 
@@ -287,7 +306,7 @@ export class GeminiLiveSession {
   private currentTurnCalls: Array<{ name: string }> = [];
   private currentTurnToolCalls: ExternalTurnToolCall[] = [];
   private openedGroups = new Set<string>();
-  private readonly pendingCalls = new Map<string, { cancelled: boolean }>();
+  private readonly pendingCalls = new Map<string, PendingCall>();
   private serverStatus = InteractionStatus.IDLE;
   private pendingVoiceWrites: Promise<void> | null = null;
 
@@ -319,6 +338,7 @@ export class GeminiLiveSession {
         kind: "read",
         group: group.name,
         isLoader: true,
+        description: group.summary,
         execute: async () => belt.briefingFor(group.name),
       });
 
@@ -339,6 +359,7 @@ export class GeminiLiveSession {
           name: func.name,
           kind: tool.kind,
           group: group.name,
+          description: func.description ?? func.name,
           execute: async (args: unknown) => tool.execute(args as never),
         });
 
@@ -366,7 +387,7 @@ export class GeminiLiveSession {
     const ai = new GoogleGenAI({ apiKey, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
     const model = this.config.gemini.liveModel || "models/gemini-3.8-live-extended-thinking";
 
-    const datedPrompt = `${chatSystemPrompt()}\n\n${today()}`;
+    const datedPrompt = `${chatSystemPrompt()}\n\n${VOICE_APPROVAL_NOTE}\n\n${today()}`;
 
     // Mark conversation as voice-invoked in the DB
     await markConversationVoiceInvoked(this.db, this.conversationId, model);
@@ -395,10 +416,10 @@ export class GeminiLiveSession {
         parts: [{ text: datedPrompt }],
       },
       // Extended Thinking only accepts NON_BLOCKING tools and no scheduling options.
-      tools: [
-        { functionDeclarations: this.declarations },
-        { googleSearch: {} },
-      ],
+      // No built-in googleSearch: it runs inside Google and never comes back as
+      // a call, so a search was invisible on screen and in the transcript. Web
+      // search is the tavily group, like typed chat.
+      tools: [{ functionDeclarations: this.declarations }],
     };
 
     // A replacement model receives the recent transcript before the mic resumes.
@@ -525,6 +546,7 @@ export class GeminiLiveSession {
       const pending = this.pendingCalls.get(id);
       if (pending) {
         pending.cancelled = true;
+        pending.abort.abort();
         this.pendingCalls.delete(id);
       }
     }
@@ -532,7 +554,7 @@ export class GeminiLiveSession {
     // are processed immediately, even while an external request is pending.
     for (const call of message.toolCall?.functionCalls ?? []) {
       if (!call.id || !call.name || !this.session || this.pendingCalls.has(call.id)) continue;
-      const pending = { cancelled: false };
+      const pending: PendingCall = { cancelled: false, abort: new AbortController() };
       this.pendingCalls.set(call.id, pending);
       this.serverStatus = InteractionStatus.IN_PROGRESS;
       this.onEvent({ type: "interaction_status", working: true });
@@ -594,49 +616,64 @@ export class GeminiLiveSession {
     if (this.pendingVoiceWrites) await this.pendingVoiceWrites;
   }
 
-  private async executeCall(call: FunctionCall, pending: { cancelled: boolean }): Promise<void> {
+  private async executeCall(call: FunctionCall, pending: PendingCall): Promise<void> {
     const id = call.id!;
     const name = call.name!;
     const tool = this.toolsByName.get(name);
-    const started = performance.now();
+    const kind = tool?.kind ?? "read";
+    const args = call.args ?? {};
+    const shown = !tool?.isLoader;
+    let ranAt = performance.now();
     let result: unknown;
     let ok = true;
     try {
       if (tool?.isLoader && tool.group) {
         this.openedGroups.add(tool.group);
         this.onEvent({ type: "opened", group: tool.group });
+        this.coordinator?.voiceOpened(this.conversationId, tool.group);
       }
+      if (shown) this.coordinator?.voiceToolStart(this.conversationId, { id, name, kind, args });
       try {
         if (!tool) {
           result = { error: `Tool "${name}" is not registered` };
           ok = false;
+        } else if (tool.kind === "write") {
+          const run = await this.runWrite(tool, id, args, pending);
+          ({ result, ok, ranAt } = run);
         } else {
-          result = await tool.execute(call.args);
+          ranAt = performance.now();
+          result = await this.inChat(() => tool.execute(call.args));
         }
       } catch (err) {
         ok = false;
         result = { error: err instanceof Error ? err.message : String(err) };
       }
-      // Cancellation cannot undo a side effect already started, but its stale
-      // result must not revive a cancelled interaction or touch a closed session.
-      if (this.closed || pending.cancelled) return;
-      if (!tool?.isLoader) {
-        const durationMs = Math.round(performance.now() - started);
+      const durationMs = Math.round(performance.now() - ranAt);
+      const record: ExternalTurnToolCall | null = shown
+        ? { id, name, args, output: typeof result === "string" ? result : JSON.stringify(result), ok, durationMs, kind }
+        : null;
+      if (record) {
+        this.coordinator?.voiceToolEnd(this.conversationId, {
+          id, name, kind, args, duration: displayDuration(durationMs), ok,
+        });
+      }
+      // The session ended while this ran. Its transcript is already written,
+      // so what the call did is appended on its own: a write that happened
+      // must not be missing from the record because nobody was listening.
+      if (this.closed) {
+        if (record) this.appendLateCall(record);
+        return;
+      }
+      // Recorded whether or not Gemini still wants the answer: cancelling a
+      // call cannot undo what it did.
+      if (record) {
         this.currentTurnCalls.push({ name });
-        if (this.coordinator) {
-          this.currentTurnToolCalls.push({
-            id,
-            name,
-            args: call.args ?? {},
-            output: typeof result === "string" ? result : JSON.stringify(result),
-            ok,
-            durationMs,
-            kind: tool?.kind ?? "read",
-          });
-        }
-        this.onEvent({ type: "tool", name: displayName(name), kind: tool?.kind ?? "read",
+        if (this.coordinator) this.currentTurnToolCalls.push(record);
+        this.onEvent({ type: "tool", name: displayName(name), kind,
           arg: displayArg(call.args), duration: displayDuration(durationMs), ok });
       }
+      // A stale result must not revive a cancelled interaction.
+      if (pending.cancelled) return;
       this.serverStatus = InteractionStatus.IN_PROGRESS;
       this.session?.sendToolResponse({ functionResponses: [{ id, name,
         response: typeof result === "object" && result !== null ? result as Record<string, unknown> : { output: String(result) },
@@ -649,6 +686,73 @@ export class GeminiLiveSession {
     }
   }
 
+  /** Run a tool as part of this chat, so tools that require a person on the other end see one. */
+  private inChat<T>(fn: () => Promise<T>): Promise<T> {
+    return this.coordinator ? this.coordinator.runInVoiceTurn(this.conversationId, fn) : fn();
+  }
+
+  /**
+   * A write never runs on Gemini's say-so. It waits at an approval bubble in
+   * the open chat and runs only on "Go ahead"; anything else is returned to the
+   * model as an error that says nothing was written.
+   */
+  private async runWrite(
+    tool: ExecutableTool,
+    id: string,
+    args: unknown,
+    pending: PendingCall,
+  ): Promise<{ result: unknown; ok: boolean; ranAt: number }> {
+    const refused = (error: string) => ({ result: { error }, ok: false, ranAt: performance.now() });
+    if (!this.coordinator) {
+      return refused("This change needs an approval on screen, which this voice session cannot ask for. Nothing was written.");
+    }
+    const asked = await this.coordinator.requestVoiceApproval(this.conversationId, {
+      toolCallId: id,
+      tool: tool.name,
+      args,
+      description: tool.description,
+      ...(tool.group ? { group: tool.group } : {}),
+      signal: pending.abort.signal,
+    });
+    if (asked.outcome === "declined") return refused("The user declined this on their screen. Nothing was written.");
+    if (asked.outcome !== "approved") return refused("Nobody approved this on screen. Nothing was written.");
+
+    const ranAt = performance.now();
+    const settle = async (ok: boolean, error?: string) => {
+      if (!asked.decisionId) return;
+      await this.coordinator!.recordVoiceExecution(asked.decisionId, tool.name, {
+        ok, ...(error ? { error } : {}), durationMs: Math.round(performance.now() - ranAt),
+      });
+    };
+    try {
+      const result = await this.inChat(() => tool.execute(args));
+      await settle(true);
+      return { result, ok: true, ranAt };
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      await settle(false, error);
+      return { result: { error }, ok: false, ranAt };
+    }
+  }
+
+  private appendLateCall(record: ExternalTurnToolCall): void {
+    if (!this.coordinator) return;
+    void this.coordinator
+      .appendVoiceTurn(this.conversationId, {
+        toolCalls: [record],
+        source: "voice",
+        model: this.config.gemini.liveModel || "models/gemini-3.8-live-extended-thinking",
+        screened: false,
+        timestamp: new Date().toISOString(),
+      })
+      .catch((err) => {
+        log.warn("Failed to persist a voice tool call that finished after the session closed", {
+          conversationId: this.conversationId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+  }
+
   private finishInteraction(): void {
     this.flushUserTranscript();
     const userText = this.pendingUserText.trim();
@@ -658,7 +762,10 @@ export class GeminiLiveSession {
     const hasAssistantContent = Boolean(body || this.currentTurnCalls.length || this.openedGroups.size);
 
     if (this.coordinator) {
-      if (!userText && !hasAssistantContent) return;
+      if (!userText && !hasAssistantContent) {
+        this.coordinator.endVoiceTurn(this.conversationId);
+        return;
+      }
       const toolCalls = this.currentTurnToolCalls.length ? [...this.currentTurnToolCalls] : undefined;
       const model = this.config.gemini.liveModel || "models/gemini-3.8-live-extended-thinking";
       const assistantText = hasAssistantContent ? body || "(Voice response)" : undefined;
@@ -675,8 +782,9 @@ export class GeminiLiveSession {
           timestamp,
         }),
       );
+      // Queued behind the write: the screen re-reads the transcript on this event.
       if (hasAssistantContent) {
-        this.onEvent({ type: "turn_complete", agentText: body, toolSummary });
+        this.persist("turn event", async () => this.onEvent({ type: "turn_complete", agentText: body, toolSummary }));
       }
       this.pendingUserText = "";
       this.currentTurnText = "";
@@ -747,7 +855,10 @@ export class GeminiLiveSession {
   private shutDown(): void {
     this.closed = true;
     this.connectionGeneration++;
-    for (const pending of this.pendingCalls.values()) pending.cancelled = true;
+    for (const pending of this.pendingCalls.values()) {
+      pending.cancelled = true;
+      pending.abort.abort();
+    }
     this.pendingCalls.clear();
     // Stopping voice or losing the socket can happen between spoken turns and
     // IDLE. Preserve what was already said and completed before closing.

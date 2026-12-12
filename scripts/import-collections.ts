@@ -10,5 +10,5 @@ const snapshot = collectionSnapshotSchema.parse(await Bun.file(values.snapshot).
 if (values.apply) {
   const db = await initDb(values.database!);
   try { console.log(JSON.stringify(await importCollectionSnapshot(db, snapshot))); }
-  finally { db.$client.close(); }
+  finally { await db.$client.close(); }
 } else console.log(JSON.stringify({ mode: "preview", records: snapshot.records.length, collections: Object.fromEntries(["book", "movie", "tv", "game", "music"].map((c) => [c, snapshot.records.filter((r) => r.collection === c).length])) }));

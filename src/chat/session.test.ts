@@ -293,7 +293,7 @@ describe("answering something nobody is holding", () => {
     for await (const event of events) {
       if (event.type === "approval") {
         actionId = event.actions[0]!.id;
-        answerApproval(db, actionId);
+        await answerApproval(db, actionId);
       }
     }
     // The run has finished and let go, so the second attempt cannot find it.

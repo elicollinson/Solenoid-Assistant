@@ -27,7 +27,7 @@ export class WriteHistory {
     return id;
   }
   async get(id: string): Promise<HistoryRow | null> {
-    return rawGet<HistoryRow>(this.db, "SELECT id,tool,actor,execution,inverse_of AS inverseOf FROM okf_writes WHERE id=?", [id]);
+    return rawGet<HistoryRow>(this.db, 'SELECT id,tool,actor,execution,inverse_of AS "inverseOf" FROM okf_writes WHERE id=?', [id]);
   }
   async outcome(id: string, state: string): Promise<void> { await rawRun(this.db, "UPDATE okf_writes SET execution=? WHERE id=?", [state, id]); }
   async capture(id: string, value: unknown): Promise<void> {

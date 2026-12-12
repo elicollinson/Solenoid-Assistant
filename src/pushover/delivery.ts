@@ -20,9 +20,22 @@ async function event(db: Exec, reminderId: string | null, text: string, now: Dat
   await db.insert(s.subjectEvents).values({ id: ulid(), subjectId: reminderId, at: now, actor: "system", eventKind: "push_notification", text });
 }
 
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+/**
+ * One delivery transaction at a time across every connection (what SQLite's
+ * BEGIN IMMEDIATE gave): "nothing is submitting" is checked and then acted on,
+ * so two workers must not make that check together.
+ */
+function serialized<T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx) => {
+    await rawRun(tx, "SELECT pg_advisory_xact_lock(hashtextextended('pushover-delivery', 0))");
+    return fn(tx);
+  });
+}
+
 /** Expired reservations are never reclaimed: a crash may follow acceptance. */
 export async function expireSubmissions(db: Db, now: number) {
-  await db.transaction(async (tx) => {
+  await serialized(db, async (tx) => {
     const expired = await rawAll<{ id: string; reminder_id: string | null }>(tx,
       "SELECT id, reminder_id FROM push_deliveries WHERE state = 'submitting' AND updated_at <= ?",
       [new Date(now - STALE_SUBMISSION_MS)]);
@@ -40,7 +53,7 @@ async function busy(db: Executable, now: number): Promise<boolean> {
 }
 
 async function finish(db: Db, id: string, result: PushResult, now: number) {
-  await db.transaction(async (tx) => {
+  await serialized(db, async (tx) => {
     const rows = await tx.select().from(s.pushDeliveries).where(eq(s.pushDeliveries.id, id)).limit(1);
     const row = rows[0];
     // A late acceptance may resolve an expired reservation without another send.
@@ -88,13 +101,13 @@ export async function deliverDueReminder(db: Db, options: {
   await expireSubmissions(db, now);
   const config = options.config ?? loadPushoverConfig();
   if (!pushoverStatus(config).remindersReady || options.signal?.aborted) return null;
-  const claimed = await db.transaction(async (tx) => {
+  const claimed = await serialized(db, async (tx) => {
     if (await busy(tx, now)) return null;
     const row = await rawGet<{ id: string; title: string }>(tx, `
       SELECT p.id, r.title FROM push_deliveries p JOIN reminders r ON r.id = p.reminder_id
       WHERE p.state = 'pending' AND p.scheduled_for <= ? AND p.next_attempt_at <= ?
         AND r.completed_at IS NULL AND r.state NOT IN ('done', 'cancelled') AND r.due_at IS NOT NULL
-        AND p.scheduled_for = max(r.due_at, coalesce(r.snoozed_until, r.due_at))
+        AND p.scheduled_for = GREATEST(r.due_at, coalesce(r.snoozed_until, r.due_at))
       ORDER BY p.scheduled_for, p.id LIMIT 1`, [new Date(now), new Date(now)]);
     if (!row) return null;
     await rawRun(tx, "UPDATE push_deliveries SET state = 'submitting', updated_at = ?, attempts = attempts + 1 WHERE id = ? AND state = 'pending'", [new Date(now), row.id]);
@@ -122,7 +135,7 @@ export async function sendPush(db: Db, requestId: string, message: PushMessage, 
   const id = `manual:${requestId}`;
   const hash = createHash("sha256").update(JSON.stringify([config.appToken, config.userKey, input.message, input.title ?? "Solenoid Assistant", input.url ?? null, input.urlTitle ?? null])).digest("hex");
   await expireSubmissions(db, now);
-  const reservation = await db.transaction(async (tx) => {
+  const reservation = await serialized(db, async (tx) => {
     const oldRows = await tx.select().from(s.pushDeliveries).where(eq(s.pushDeliveries.id, id)).limit(1);
     const old = oldRows[0];
     if (old) {

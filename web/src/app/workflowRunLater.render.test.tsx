@@ -25,7 +25,7 @@ const LATER: WorkflowLater = { pending: false, error: null, onSchedule: async ()
 const SLUG = "screenshot-ingestion";
 const TOMORROW = new Date(NOW.getTime() + 86_400_000);
 
-const payload = (): WorkflowDetailPayload => loadWorkflow(w.db, SLUG, NOW)!;
+const payload = async (): Promise<WorkflowDetailPayload> => (await loadWorkflow(w.db, SLUG, NOW))!;
 const detail = (workflow: WorkflowDetailPayload, later: WorkflowLater | undefined, paused = false) => (
   <WorkflowDetail workflow={workflow} tab="Summary" onTab={noop} paused={paused} onTogglePause={noop} onBack={noop} onInvoke={noop} trigger={IDLE} later={later} edits={SETTLED} />
 );
@@ -34,8 +34,8 @@ const summary = (...args: Parameters<typeof detail>) => renderToStaticMarkup(det
 describe("Run later on the summary", () => {
   test("is offered beside Run on a workflow that can run, paused or not", async () => {
     w = await testWorld();
-    expect(summary(payload(), LATER)).toMatch(/<button[^>]*>Run later<\/button>/);
-    const paused = summary(payload(), LATER, true);
+    expect(summary(await payload(), LATER)).toMatch(/<button[^>]*>Run later<\/button>/);
+    const paused = summary(await payload(), LATER, true);
     expect(paused).toMatch(/<button[^>]*disabled[^>]*>Run<\/button>/);
     expect(paused).not.toMatch(/<button[^>]*disabled[^>]*>Run later<\/button>/);
     expect(paused).toMatch(/<button[^>]*>Run later<\/button>/);
@@ -43,16 +43,16 @@ describe("Run later on the summary", () => {
 
   test("is absent where the workflow cannot run, and where nothing can schedule one", async () => {
     w = await testWorld();
-    expect(summary({ ...payload(), runnable: false }, LATER)).not.toContain("Run later");
-    expect(summary(payload(), undefined)).not.toContain("Run later");
+    expect(summary({ ...(await payload()), runnable: false }, LATER)).not.toContain("Run later");
+    expect(summary(await payload(), undefined)).not.toContain("Run later");
   });
 
   test("a waiting run is a line with its time and a Cancel, and its arguments are not sent", async () => {
     w = await testWorld();
-    expect(summary(payload(), LATER)).not.toContain("Runs once at");
+    expect(summary(await payload(), LATER)).not.toContain("Runs once at");
 
-    scheduleOneOffRun(w.db, SLUG, { runAt: TOMORROW, args: { start: "a private value" } }, NOW);
-    const workflow = payload();
+    await scheduleOneOffRun(w.db, SLUG, { runAt: TOMORROW, args: { start: "a private value" } }, NOW);
+    const workflow = await payload();
     expect(workflow.oneOffRuns).toEqual([{ id: expect.any(String), runAt: TOMORROW.toISOString() }]);
     expect(JSON.stringify(workflow)).not.toContain("a private value");
 
@@ -64,18 +64,18 @@ describe("Run later on the summary", () => {
 
   test("a refused cancel is said under the list", async () => {
     w = await testWorld();
-    const html = summary(payload(), { ...LATER, error: "No one-off run by that id is waiting for this workflow" });
+    const html = summary(await payload(), { ...LATER, error: "No one-off run by that id is waiting for this workflow" });
     expect(html).toContain('role="alert"');
     expect(html).toContain("No one-off run by that id is waiting for this workflow");
   });
 
   test("the phone sheet offers it too, and lists what is waiting", async () => {
     w = await testWorld();
-    scheduleOneOffRun(w.db, SLUG, { runAt: TOMORROW }, NOW);
+    await scheduleOneOffRun(w.db, SLUG, { runAt: TOMORROW }, NOW);
     const html = renderToStaticMarkup(
       <WorkflowsPhone
-        workflows={loadWorkflows(w.db, NOW, "phone")}
-        detail={{ status: "ready", data: loadWorkflow(w.db, SLUG, NOW, "phone")! }}
+        workflows={await loadWorkflows(w.db, NOW, "phone")}
+        detail={{ status: "ready", data: (await loadWorkflow(w.db, SLUG, NOW, "phone"))! }}
         openSlug={SLUG}
         onOpen={noop}
         onTogglePause={noop}
@@ -150,7 +150,7 @@ describe("the Run later form", () => {
     w = await testWorld();
     const sent: Array<{ at: string; args: Record<string, string> }> = [];
     const later: WorkflowLater = { ...LATER, onSchedule: async (at, args) => { sent.push({ at, args }); return true; } };
-    const workflow = payload();
+    const workflow = await payload();
     await act(async () => root.render(detail(workflow, later)));
 
     await click("Run later");
@@ -173,11 +173,11 @@ describe("the Run later form", () => {
   test("stays open on a refusal, with the server's message and the time still in it", async () => {
     w = await testWorld();
     const refusing: WorkflowLater = { ...LATER, onSchedule: async () => false };
-    await act(async () => root.render(detail(payload(), refusing)));
+    await act(async () => root.render(detail(await payload(), refusing)));
     await click("Run later");
     await type(whenField(), "2030-01-02T09:30");
     await click("Schedule it");
-    await act(async () => root.render(detail(payload(), { ...refusing, error: "A one-off run needs a time still to come: to run it now, run it" })));
+    await act(async () => root.render(detail(await payload(), { ...refusing, error: "A one-off run needs a time still to come: to run it now, run it" })));
 
     expect(container.textContent).toContain("Run this later");
     expect(container.textContent).toContain("A one-off run needs a time still to come");

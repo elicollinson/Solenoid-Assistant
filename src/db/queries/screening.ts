@@ -172,7 +172,7 @@ export async function loadScreeningEvent(db: Db, id: string): Promise<ScreeningD
 export async function screeningOfRun(db: Db, runId: string): Promise<{ outcome: string; n: number }[]> {
   return await db.select({
     outcome: s.screeningEvents.outcome,
-    n: sql<number>`count(*)`
+    n: sql<number>`count(*)::int`
   }).from(s.screeningEvents).where(eq(s.screeningEvents.runId, runId)).groupBy(s.screeningEvents.outcome);
 }
 

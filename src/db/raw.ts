@@ -31,12 +31,9 @@ export async function rawGet<T = any>(db: Executable, query: string, params: unk
   return rows[0] ?? null;
 }
 
+/** Runs a statement; resolves to the number of rows it affected (or returned). */
 export async function rawRun(db: Executable, query: string, params: unknown[] = []): Promise<number> {
   const rows = await db.execute(build(query, params));
-  // drizzle's execute resolves to the row array (or { rows }); for INSERT/UPDATE/DELETE
-  // there is no result set, so report 1 if it succeeded (callers test truthiness).
-  if (Array.isArray(rows)) return rows.length;
-  if (rows && typeof rows === "object" && Array.isArray((rows as any).rows)) return (rows as any).rows.length;
-  if (rows && typeof rows === "object" && Array.isArray((rows as any).values)) return (rows as any).values.length;
-  return 1;
+  if (Array.isArray(rows)) return (rows as { count?: number }).count ?? rows.length;
+  return 0;
 }

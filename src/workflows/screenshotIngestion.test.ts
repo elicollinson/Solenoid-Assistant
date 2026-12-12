@@ -1,4 +1,6 @@
-import { initDb } from "../db";
+import { type Db } from "../db";
+import { createTestDb } from "../db/test";
+import { rawGet } from "../db/raw";
 import { describe, expect, test } from "bun:test";
 import type { AssistantAgent as Agent } from "../core/engine";
 import type { AgentResource } from "../agents/resource";
@@ -34,7 +36,10 @@ function unusedResource(): AgentResource {
 
 describe("ingestScreenshotWindow", () => {
   test("propagates classification quarantine into item status and summary", async () => {
-    const result = await ingestScreenshotWindow(WINDOW, {
+    const { db, teardown } = await createTestDb("screenshot-ingestion-quarantine");
+    let result: Awaited<ReturnType<typeof ingestScreenshotWindow>>;
+    try {
+    result = await ingestScreenshotWindow(WINDOW, {
       ...playback([
           {
             uuid: "unsafe-id",
@@ -56,13 +61,14 @@ describe("ingestScreenshotWindow", () => {
           },
       ]),
       createContentResource: async () => unusedResource(),
-      db: initDb(":memory:"),
+      db,
       loadProcessed: async () => ({}),
     });
+    } finally { await teardown(); }
 
-    expect(result.quarantined).toBe(1);
-    expect(result.failed).toBe(1);
-    expect(result.screenshots.map(({ status }) => status)).toEqual([
+    expect(result!.quarantined).toBe(1);
+    expect(result!.failed).toBe(1);
+    expect(result!.screenshots.map(({ status }) => status)).toEqual([
       "quarantined",
       "failed",
     ]);
@@ -70,8 +76,8 @@ describe("ingestScreenshotWindow", () => {
 });
 
 test("saves successful screenshots locally, skips receipts, and isolates sourcing failures", async () => {
-  const db = initDb(":memory:");
-  syncWorkflowCatalog(db);
+  const { db, teardown } = await createTestDb("screenshot-ingestion-save");
+  await syncWorkflowCatalog(db);
   let calls = 0, closes = 0;
   const shots = ["ok", "bad", "old", "reject"].map((uuid) => ({
     uuid, filename: `${uuid}.png`, path: `/tmp/${uuid}.png`, date: "2026-09-12T10:00:00Z",
@@ -104,28 +110,28 @@ test("saves successful screenshots locally, skips receipts, and isolates sourcin
     expect(retry).toMatchObject({ alreadyDone: 2, processed: 2 });
     expect(dependencies.classified).toEqual(["ok", "bad", "reject", "bad", "reject"]);
     expect(calls).toBe(3);
-    expect(db.$client.query("SELECT count(*) AS n FROM collection_items").get()).toEqual({ n: 1 });
-  } finally { db.$client.close(); }
+    expect(await rawGet<{ n: number }>(db, "SELECT count(*)::int AS n FROM collection_items")).toEqual({ n: 1 });
+  } finally { await teardown(); }
 });
 
 for (const mode of ["allow", "deny", "ask", "missing-context"] as const) {
   test(`collection save respects ${mode} without creating a receipt on refusal`, async () => {
-    const db = initDb(":memory:");
-    syncWorkflowCatalog(db);
-    if (mode !== "missing-context") grantWorkflowPermission(db, "screenshot-ingestion", { capability: "collections.write", mode });
+    const { db, teardown } = await createTestDb("screenshot-ingestion-mode");
+    await syncWorkflowCatalog(db);
+    if (mode !== "missing-context") await grantWorkflowPermission(db, "screenshot-ingestion", { capability: "collections.write", mode });
     const run = () => ingestScreenshotWindow(WINDOW, collectionDependencies(db));
     try {
       const result = await (mode === "missing-context" ? run() : withWorkflowPermissions(db, "screenshot-ingestion", run));
       expect(result.screenshots[0]!.status).toBe(mode === "allow" ? "ingested" : mode === "missing-context" ? "failed" : "skipped");
-      expect(db.select().from(s.collectionItems).all()).toHaveLength(mode === "allow" ? 1 : 0);
-      expect(db.select().from(s.collectionSources).all()).toHaveLength(mode === "allow" ? 1 : 0);
-      expect(db.select().from(s.decisions).all()).toHaveLength(0);
+      expect(await db.select().from(s.collectionItems)).toHaveLength(mode === "allow" ? 1 : 0);
+      expect(await db.select().from(s.collectionSources)).toHaveLength(mode === "allow" ? 1 : 0);
+      expect(await db.select().from(s.decisions)).toHaveLength(0);
       if (mode !== "allow") expect(result.screenshots[0]!.error).toBeTruthy();
-    } finally { db.$client.close(); }
+    } finally { await teardown(); }
   });
 }
 
-function collectionDependencies(db: ReturnType<typeof initDb>) {
+function collectionDependencies(db: Db) {
   return {
     db, loadProcessed: async () => ({}),
     ...playback([{ uuid: "book", filename: "book.png", path: "/tmp/book.png", date: "2026-09-12T10:00:00Z", status: "classified" as const,
@@ -135,8 +141,8 @@ function collectionDependencies(db: ReturnType<typeof initDb>) {
 }
 
 test("a window is walked oldest first and a stop between screenshots keeps what was saved", async () => {
-  const db = initDb(":memory:");
-  syncWorkflowCatalog(db);
+  const { db, teardown } = await createTestDb("screenshot-ingestion-walk");
+  await syncWorkflowCatalog(db);
   const shot = (uuid: string, date: string) => ({
     uuid, filename: `${uuid}.png`, path: `/tmp/${uuid}.png`, date, status: "classified" as const,
     classification: { classification: "Book" as const, name: uuid },
@@ -158,8 +164,8 @@ test("a window is walked oldest first and a stop between screenshots keeps what 
   try {
     await expect(withWorkflowPermissions(db, "screenshot-ingestion", () => ingestScreenshotWindow(WINDOW, dependencies))).rejects.toThrow("stopped");
     expect(replay.classified).toEqual(["first"]);
-    expect(db.select().from(s.collectionSources).all()).toHaveLength(1);
-  } finally { db.$client.close(); }
+    expect(await db.select().from(s.collectionSources)).toHaveLength(1);
+  } finally { await teardown(); }
 });
 
 test("classifying a window looks at every screenshot in it, in order", async () => {

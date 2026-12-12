@@ -1,8 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createDb, runMigrations, type Db, ulid } from "../db";
+import { createTestDb } from "../db/test";
+import { type Db, ulid } from "../db";
 import * as s from "../db/schema";
 import { syncWorkflowCatalog } from "../workflows/sync";
 import { workflowsGroup } from "./workflows";
@@ -17,7 +15,8 @@ import { ChatAgent } from "../agents/chat";
 import { withTurn } from "../chat/turn";
 import type { ChatMessage, ChatProvider } from "../core/providers";
 
-let dir: string, db: Db, runId: string;
+let db: Db, runId: string;
+let teardown: () => Promise<void>;
 const originalFetch = globalThis.fetch;
 let env: Record<string, string | undefined>;
 const at = new Date("2026-09-01T10:00:00Z");
@@ -35,7 +34,7 @@ const ndjson = (rows: object[]) => new Response(rows.map(r => JSON.stringify(r))
 async function call(tool: AgentTool, args: unknown, signal?: AbortSignal): Promise<any> { return tool.execute(tool.schema.parse(args), { signal }); }
 const named = (tools: readonly AgentTool[], name: string) => tools.find(t => t.definition.function.name === name)!;
 
-beforeEach(() => {
+beforeEach(async () => {
   env = Object.fromEntries(["VICTORIALOGS_ENDPOINT", "VICTORIALOGS_ENABLED", "LOG_MONITOR_GITHUB_REPOSITORY", "LOG_MONITOR_GITHUB_TOKEN", "LOG_MONITOR_ENABLED"].map(k => [k, process.env[k]]));
   process.env.VICTORIALOGS_ENDPOINT = "http://logs.test:9428";
   process.env.VICTORIALOGS_ENABLED = "true";
@@ -43,17 +42,18 @@ beforeEach(() => {
   process.env.LOG_MONITOR_GITHUB_TOKEN = "test-shared-secret";
   process.env.LOG_MONITOR_ENABLED = "false";
   requests = [];
-  dir = mkdtempSync(join(tmpdir(), "diagnostic-tools-")); db = createDb(join(dir, "test.db")); runMigrations(db); syncWorkflowCatalog(db);
-  const workflow = db.select().from(s.workflows).get()!;
+  const t = await createTestDb("diagnostics"); db = t.db; teardown = t.teardown;
+  await syncWorkflowCatalog(db);
+  const workflow = (await db.select().from(s.workflows).limit(1))[0]!;
   runId = ulid();
-  db.insert(s.entities).values({ id: runId, kind: "workflow_run", createdAt: at, updatedAt: at }).run();
-  db.insert(s.workflowRuns).values({ id: runId, workflowId: workflow.id, ordinal: 2, trigger: "manual", state: "done", startedAt: at, endedAt: new Date(at.getTime() + 60000) }).run();
-  db.insert(s.runLogs).values([{ runId, at, seq: 0, level: "info", text: "Run 2 started" }, { runId, at: new Date(at.getTime() + 60000), seq: 1, level: "ok", text: "Run 2 finished" }]).run();
+  await db.insert(s.entities).values({ id: runId, kind: "workflow_run", createdAt: at, updatedAt: at });
+  await db.insert(s.workflowRuns).values({ id: runId, workflowId: workflow.id, ordinal: 2, trigger: "manual", state: "done", startedAt: at, endedAt: new Date(at.getTime() + 60000) });
+  await db.insert(s.runLogs).values([{ runId, at, seq: 0, level: "info", text: "Run 2 started" }, { runId, at: new Date(at.getTime() + 60000), seq: 1, level: "ok", text: "Run 2 finished" }]);
 });
-afterEach(() => {
+afterEach(async () => {
   globalThis.fetch = originalFetch;
   for (const [k, v] of Object.entries(env)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
-  db.$client.close(); rmSync(dir, { recursive: true, force: true });
+  await teardown();
 });
 
 test("chat retrieves exact internal calls and complete metadata and continues to later evidence", async () => {
@@ -177,7 +177,7 @@ for (const outcome of ["approved", "declined"] as const) test(`chat GitHub creat
   const provider: ChatProvider = { providerName: "scripted", async chat(messages) { transcripts.push([...messages]); return { role: "assistant", content: "", finishReason: "stop", ...script.shift() }; } };
   const agent = new ChatAgent({ context: { db }, groups: ["github"], routes: [{ client: provider, model: "scripted" }], promptInjectionScreening: async parts => { screened.push(...parts); return { flagged: false }; } });
   let approvals = 0;
-  await withTurn({ conversationId: "test", emit() {}, settled() {}, async decide(request) { approvals++; expect(request.tool).toBe("github_create_issue"); return { decisionId: "test", outcome }; } }, () => agent.runMessages([{ role: "user", content: "Create an issue for this failure." }]));
+  await withTurn({ conversationId: "test", emit() {}, async settled() {}, async decide(request) { approvals++; expect(request.tool).toBe("github_create_issue"); return { decisionId: "test", outcome }; } }, () => agent.runMessages([{ role: "user", content: "Create an issue for this failure." }]));
   expect(approvals).toBe(1);
   const result = transcripts.at(-1)!.filter(m => m.role === "tool").at(-1)!.content;
   if (outcome === "approved") {
@@ -215,7 +215,7 @@ test("GitHub cancellation performs no HTTP request and specific read failures ar
 });
 
 test("long runs expose the next time window even when this page has no more rows", async () => {
-  db.update(s.workflowRuns).set({ endedAt: new Date(at.getTime() + 10 * 86400000) }).run();
+  await db.update(s.workflowRuns).set({ endedAt: new Date(at.getTime() + 10 * 86400000) });
   mockFetch(() => ndjson([{ _time: at.toISOString(), _msg: "one line" }]));
   const result = await call(named(workflowsGroup({ db }).tools, "workflows_read_run_logs"), { runId });
   expect(result.truncated).toBe(false);
@@ -233,7 +233,7 @@ test("an approved API failure is reported as a failed chat tool, not successful 
   const provider: ChatProvider = { providerName: "scripted", async chat() { return { role: "assistant", content: "", finishReason: "stop", ...script.shift() }; } };
   const agent = new ChatAgent({ context: { db }, groups: ["github"], routes: [{ client: provider, model: "scripted" }], promptInjectionScreening: false });
   const events: any[] = []; let settled: string | null = null;
-  await withTurn({ conversationId: "test", emit(event) { events.push(event); }, settled(_id, error) { settled = error; }, async decide() { return { decisionId: "test", outcome: "approved" }; } }, () => agent.runMessages([{ role: "user", content: "Create the issue." }]));
+  await withTurn({ conversationId: "test", emit(event) { events.push(event); }, async settled(_id, error) { settled = error; }, async decide() { return { decisionId: "test", outcome: "approved" }; } }, () => agent.runMessages([{ role: "user", content: "Create the issue." }]));
   expect(events.find(e => e.type === "tool")).toMatchObject({ name: "github.create_issue", ok: false });
   expect(String(settled)).toContain("not verified"); expect(requests).toHaveLength(1);
 });

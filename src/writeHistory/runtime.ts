@@ -12,7 +12,7 @@ export function createHistoryRuntime(db: Db, root: string, refresh?: (root: stri
   const history = new WriteHistory(db), reindex = createKnowledgeRefresh(root);
   const files = new FileHistory(history, refresh ?? (async (_root, concepts) => {
     await reindex(db);
-    index.reconcile({ enroll: concepts });
+    await index.reconcile({ enroll: concepts });
   }));
   return { history, files, root, neighbors: index.neighbors.bind(index) };
 }

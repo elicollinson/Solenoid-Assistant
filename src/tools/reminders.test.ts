@@ -7,15 +7,13 @@
 // agent holding a stranger's text may have, and that the briefing rendered from
 // all of it says what is true.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createDb, runMigrations, type Db } from "../db";
+import type { Db } from "../db";
+import { createTestDb } from "../db/test";
 import type { AgentTool } from "../core/tools";
 import { readOnly, renderBriefing, type ToolGroup } from "../core/toolGroups";
 import { remindersGroup } from "./reminders";
 
-let dir: string;
+let teardown: () => Promise<void>;
 let db: Db;
 let group: ToolGroup;
 
@@ -65,16 +63,13 @@ const create = async (over: Record<string, unknown> = {}) =>
 const listed = async (args: Record<string, unknown> = {}) =>
   (await call("reminders_list", args)) as { count: number; rows: { id: string; group: string; state: string }[] };
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "reminder-tools-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+beforeEach(async () => {
+  ({ db, teardown } = await createTestDb("reminder-tools"));
   group = remindersGroup({ db });
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
 });
 
 describe("the group", () => {

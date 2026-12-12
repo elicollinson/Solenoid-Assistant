@@ -41,7 +41,7 @@ CREATE TABLE "evidence_links" (
 	"pin_quote" text,
 	"pin_ref_id" text,
 	"analysis_id" text,
-	"relevance" real,
+	"relevance" double precision,
 	"added_by" text DEFAULT 'agent' NOT NULL,
 	"added_at" timestamp with time zone NOT NULL,
 	CONSTRAINT "evidence_links_pin_kind_check" CHECK ("evidence_links"."pin_kind" in ('whole','range','region','field')),
@@ -81,8 +81,8 @@ CREATE TABLE "safety_screenings" (
 	"screened_at" timestamp with time zone NOT NULL,
 	"screener" text NOT NULL,
 	"model" text,
-	"score" real,
-	"threshold" real,
+	"score" double precision,
+	"threshold" double precision,
 	"flagged" boolean DEFAULT false NOT NULL,
 	"concern" text,
 	"chunk_count" integer,
@@ -922,7 +922,7 @@ CREATE TABLE "okf_write_locks" (
 	"resource" text PRIMARY KEY NOT NULL,
 	"owner" text NOT NULL,
 	"pid" integer NOT NULL,
-	"acquired_at" integer NOT NULL
+	"acquired_at" timestamp with time zone NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE "okf_writes" (
@@ -934,9 +934,9 @@ CREATE TABLE "okf_writes" (
 	"payload" text,
 	"digest" text,
 	"inverse_of" text,
-	"created_at" integer NOT NULL,
-	"expires_at" integer NOT NULL,
-	"refresh_pending" integer DEFAULT 0 NOT NULL
+	"created_at" timestamp with time zone NOT NULL,
+	"expires_at" timestamp with time zone NOT NULL,
+	"refresh_pending" boolean DEFAULT false NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE "okf_embedding_usage" (
@@ -1020,12 +1020,12 @@ CREATE TABLE "collection_sources" (
 CREATE TABLE "push_deliveries" (
 	"id" text PRIMARY KEY NOT NULL,
 	"reminder_id" text,
-	"scheduled_for" integer NOT NULL,
+	"scheduled_for" timestamp with time zone NOT NULL,
 	"state" text DEFAULT 'pending' NOT NULL,
 	"payload_hash" text,
 	"attempts" integer DEFAULT 0 NOT NULL,
-	"next_attempt_at" integer DEFAULT 0 NOT NULL,
-	"updated_at" integer DEFAULT 0 NOT NULL,
+	"next_attempt_at" timestamp with time zone NOT NULL,
+	"updated_at" timestamp with time zone NOT NULL,
 	"provider_request_id" text,
 	"error_code" text,
 	CONSTRAINT "push_state_check" CHECK ("push_deliveries"."state" in ('pending','submitting','accepted','rejected','unknown','cancelled'))
@@ -1033,7 +1033,7 @@ CREATE TABLE "push_deliveries" (
 --> statement-breakpoint
 CREATE TABLE "push_provider_state" (
 	"provider" text PRIMARY KEY NOT NULL,
-	"blocked_until" integer DEFAULT 0 NOT NULL
+	"blocked_until" timestamp with time zone
 );
 --> statement-breakpoint
 CREATE TABLE "skills" (
@@ -1143,7 +1143,7 @@ CREATE TABLE "screening_events" (
 	"boundary" text,
 	"origin" text,
 	"label" text,
-	"score" real,
+	"score" double precision,
 	"filters" jsonb,
 	"provider" text,
 	"error" text,
@@ -1164,109 +1164,109 @@ CREATE TABLE "screening_events" (
 	CONSTRAINT "screening_events_score" CHECK ("screening_events"."score" is null or ("screening_events"."score" >= 0 and "screening_events"."score" <= 1))
 );
 --> statement-breakpoint
-ALTER TABLE "attributes" ADD CONSTRAINT "attributes_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "attributes" ADD CONSTRAINT "attributes_ref_id_entities_id_fk" FOREIGN KEY ("ref_id") REFERENCES "public"."entities"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "evidence_links" ADD CONSTRAINT "evidence_links_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "evidence_links" ADD CONSTRAINT "evidence_links_source_id_entities_id_fk" FOREIGN KEY ("source_id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "links" ADD CONSTRAINT "links_from_id_entities_id_fk" FOREIGN KEY ("from_id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "links" ADD CONSTRAINT "links_to_id_entities_id_fk" FOREIGN KEY ("to_id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "narratives" ADD CONSTRAINT "narratives_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "safety_screenings" ADD CONSTRAINT "safety_screenings_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "subject_events" ADD CONSTRAINT "subject_events_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "actions" ADD CONSTRAINT "actions_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "actions" ADD CONSTRAINT "actions_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "public"."decisions"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "decisions" ADD CONSTRAINT "decisions_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "decisions" ADD CONSTRAINT "decisions_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "decisions" ADD CONSTRAINT "decisions_superseded_by_id_decisions_id_fk" FOREIGN KEY ("superseded_by_id") REFERENCES "public"."decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "participant_handles" ADD CONSTRAINT "participant_handles_participant_id_participants_id_fk" FOREIGN KEY ("participant_id") REFERENCES "public"."participants"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "participants" ADD CONSTRAINT "participants_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "attachments" ADD CONSTRAINT "attachments_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "attachments" ADD CONSTRAINT "attachments_message_id_messages_id_fk" FOREIGN KEY ("message_id") REFERENCES "public"."messages"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "conversation_participants" ADD CONSTRAINT "conversation_participants_conversation_id_conversations_id_fk" FOREIGN KEY ("conversation_id") REFERENCES "public"."conversations"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "conversation_participants" ADD CONSTRAINT "conversation_participants_participant_id_participants_id_fk" FOREIGN KEY ("participant_id") REFERENCES "public"."participants"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "conversations" ADD CONSTRAINT "conversations_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "email_messages" ADD CONSTRAINT "email_messages_message_id_messages_id_fk" FOREIGN KEY ("message_id") REFERENCES "public"."messages"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "messages" ADD CONSTRAINT "messages_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "messages" ADD CONSTRAINT "messages_conversation_id_conversations_id_fk" FOREIGN KEY ("conversation_id") REFERENCES "public"."conversations"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "messages" ADD CONSTRAINT "messages_sender_id_participants_id_fk" FOREIGN KEY ("sender_id") REFERENCES "public"."participants"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "messages" ADD CONSTRAINT "messages_reply_to_id_messages_id_fk" FOREIGN KEY ("reply_to_id") REFERENCES "public"."messages"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "agent_turns" ADD CONSTRAINT "agent_turns_message_id_messages_id_fk" FOREIGN KEY ("message_id") REFERENCES "public"."messages"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "agent_turns" ADD CONSTRAINT "agent_turns_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "public"."decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "agent_turns" ADD CONSTRAINT "agent_turns_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "public"."workflow_runs"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "chat_checkpoints" ADD CONSTRAINT "chat_checkpoints_session_id_chat_sessions_id_fk" FOREIGN KEY ("session_id") REFERENCES "public"."chat_sessions"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "screenshot_analyses" ADD CONSTRAINT "screenshot_analyses_screenshot_id_screenshots_id_fk" FOREIGN KEY ("screenshot_id") REFERENCES "public"."screenshots"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "screenshot_regions" ADD CONSTRAINT "screenshot_regions_analysis_id_screenshot_analyses_id_fk" FOREIGN KEY ("analysis_id") REFERENCES "public"."screenshot_analyses"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "screenshots" ADD CONSTRAINT "screenshots_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "web_documents" ADD CONSTRAINT "web_documents_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "run_effects" ADD CONSTRAINT "run_effects_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "public"."workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "run_effects" ADD CONSTRAINT "run_effects_target_id_entities_id_fk" FOREIGN KEY ("target_id") REFERENCES "public"."entities"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "run_logs" ADD CONSTRAINT "run_logs_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "public"."workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "run_logs" ADD CONSTRAINT "run_logs_step_id_run_steps_id_fk" FOREIGN KEY ("step_id") REFERENCES "public"."run_steps"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "run_queue" ADD CONSTRAINT "run_queue_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "public"."workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "run_steps" ADD CONSTRAINT "run_steps_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "run_steps" ADD CONSTRAINT "run_steps_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "public"."workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "run_steps" ADD CONSTRAINT "run_steps_parent_id_run_steps_id_fk" FOREIGN KEY ("parent_id") REFERENCES "public"."run_steps"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "run_steps" ADD CONSTRAINT "run_steps_retry_of_id_run_steps_id_fk" FOREIGN KEY ("retry_of_id") REFERENCES "public"."run_steps"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflow_instructions" ADD CONSTRAINT "workflow_instructions_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "public"."workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflow_instructions" ADD CONSTRAINT "workflow_instructions_supersedes_id_workflow_instructions_id_fk" FOREIGN KEY ("supersedes_id") REFERENCES "public"."workflow_instructions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflow_one_off_runs" ADD CONSTRAINT "workflow_one_off_runs_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "public"."workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflow_permissions" ADD CONSTRAINT "workflow_permissions_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "public"."workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflow_runs" ADD CONSTRAINT "workflow_runs_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflow_runs" ADD CONSTRAINT "workflow_runs_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "public"."workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflow_runs" ADD CONSTRAINT "workflow_runs_version_id_workflow_versions_id_fk" FOREIGN KEY ("version_id") REFERENCES "public"."workflow_versions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflow_runs" ADD CONSTRAINT "workflow_runs_parent_run_id_workflow_runs_id_fk" FOREIGN KEY ("parent_run_id") REFERENCES "public"."workflow_runs"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflow_runs" ADD CONSTRAINT "workflow_runs_transcript_conversation_id_conversations_id_fk" FOREIGN KEY ("transcript_conversation_id") REFERENCES "public"."conversations"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflow_schedules" ADD CONSTRAINT "workflow_schedules_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "public"."workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflow_versions" ADD CONSTRAINT "workflow_versions_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "public"."workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflows" ADD CONSTRAINT "workflows_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflows" ADD CONSTRAINT "workflows_skill_id_skills_id_fk" FOREIGN KEY ("skill_id") REFERENCES "public"."skills"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "activity_items" ADD CONSTRAINT "activity_items_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "activity_items" ADD CONSTRAINT "activity_items_source_id_entities_id_fk" FOREIGN KEY ("source_id") REFERENCES "public"."entities"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "activity_items" ADD CONSTRAINT "activity_items_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "public"."workflows"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "activity_items" ADD CONSTRAINT "activity_items_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "public"."workflow_runs"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "activity_items" ADD CONSTRAINT "activity_items_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "public"."decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "reminders" ADD CONSTRAINT "reminders_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "reminders" ADD CONSTRAINT "reminders_origin_id_entities_id_fk" FOREIGN KEY ("origin_id") REFERENCES "public"."entities"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "reminders" ADD CONSTRAINT "reminders_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "public"."decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "reminders" ADD CONSTRAINT "reminders_instruction_id_workflow_instructions_id_fk" FOREIGN KEY ("instruction_id") REFERENCES "public"."workflow_instructions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "calendar_attendees" ADD CONSTRAINT "calendar_attendees_calendar_item_id_calendar_items_id_fk" FOREIGN KEY ("calendar_item_id") REFERENCES "public"."calendar_items"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "calendar_attendees" ADD CONSTRAINT "calendar_attendees_participant_id_participants_id_fk" FOREIGN KEY ("participant_id") REFERENCES "public"."participants"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "calendar_holds" ADD CONSTRAINT "calendar_holds_id_calendar_items_id_fk" FOREIGN KEY ("id") REFERENCES "public"."calendar_items"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "calendar_holds" ADD CONSTRAINT "calendar_holds_offered_by_id_participants_id_fk" FOREIGN KEY ("offered_by_id") REFERENCES "public"."participants"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "calendar_items" ADD CONSTRAINT "calendar_items_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "calendar_items" ADD CONSTRAINT "calendar_items_source_id_entities_id_fk" FOREIGN KEY ("source_id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "calendar_items" ADD CONSTRAINT "calendar_items_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "public"."workflows"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "calendar_items" ADD CONSTRAINT "calendar_items_organizer_id_participants_id_fk" FOREIGN KEY ("organizer_id") REFERENCES "public"."participants"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "calendar_items" ADD CONSTRAINT "calendar_items_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "public"."decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "calendar_items" ADD CONSTRAINT "calendar_items_series_id_calendar_items_id_fk" FOREIGN KEY ("series_id") REFERENCES "public"."calendar_items"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "calendar_recurrences" ADD CONSTRAINT "calendar_recurrences_item_id_calendar_items_id_fk" FOREIGN KEY ("item_id") REFERENCES "public"."calendar_items"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "okf_conflicts" ADD CONSTRAINT "okf_conflicts_object_id_okf_objects_id_fk" FOREIGN KEY ("object_id") REFERENCES "public"."okf_objects"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "okf_conflicts" ADD CONSTRAINT "okf_conflicts_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "public"."decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "okf_fields" ADD CONSTRAINT "okf_fields_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "okf_fields" ADD CONSTRAINT "okf_fields_object_id_okf_objects_id_fk" FOREIGN KEY ("object_id") REFERENCES "public"."okf_objects"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "okf_fields" ADD CONSTRAINT "okf_fields_superseded_by_id_okf_fields_id_fk" FOREIGN KEY ("superseded_by_id") REFERENCES "public"."okf_fields"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "okf_objects" ADD CONSTRAINT "okf_objects_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "recommendations" ADD CONSTRAINT "recommendations_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "recommendations" ADD CONSTRAINT "recommendations_scope_workflow_id_workflows_id_fk" FOREIGN KEY ("scope_workflow_id") REFERENCES "public"."workflows"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "recommendations" ADD CONSTRAINT "recommendations_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "public"."decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "recommendations" ADD CONSTRAINT "recommendations_applied_permission_id_workflow_permissions_id_fk" FOREIGN KEY ("applied_permission_id") REFERENCES "public"."workflow_permissions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "recommendations" ADD CONSTRAINT "recommendations_applied_instruction_id_workflow_instructions_id_fk" FOREIGN KEY ("applied_instruction_id") REFERENCES "public"."workflow_instructions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "embeddings" ADD CONSTRAINT "embeddings_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "public"."entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "connection_checks" ADD CONSTRAINT "connection_checks_setting_key_settings_key_fk" FOREIGN KEY ("setting_key") REFERENCES "public"."settings"("key") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "model_routes" ADD CONSTRAINT "model_routes_secret_key_secrets_key_fk" FOREIGN KEY ("secret_key") REFERENCES "public"."secrets"("key") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "route_attempts" ADD CONSTRAINT "route_attempts_route_id_model_routes_id_fk" FOREIGN KEY ("route_id") REFERENCES "public"."model_routes"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "route_attempts" ADD CONSTRAINT "route_attempts_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "public"."workflow_runs"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "route_attempts" ADD CONSTRAINT "route_attempts_next_route_id_model_routes_id_fk" FOREIGN KEY ("next_route_id") REFERENCES "public"."model_routes"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "collection_imports" ADD CONSTRAINT "collection_imports_item_id_collection_items_id_fk" FOREIGN KEY ("item_id") REFERENCES "public"."collection_items"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "collection_sources" ADD CONSTRAINT "collection_sources_item_id_collection_items_id_fk" FOREIGN KEY ("item_id") REFERENCES "public"."collection_items"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "push_deliveries" ADD CONSTRAINT "push_deliveries_reminder_id_reminders_id_fk" FOREIGN KEY ("reminder_id") REFERENCES "public"."reminders"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "agent_run_keys" ADD CONSTRAINT "agent_run_keys_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "public"."workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "agent_runs" ADD CONSTRAINT "agent_runs_root_id_workflow_runs_id_fk" FOREIGN KEY ("root_id") REFERENCES "public"."workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "agent_runs" ADD CONSTRAINT "agent_runs_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "public"."workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "reference_lists" ADD CONSTRAINT "reference_lists_root_id_workflow_runs_id_fk" FOREIGN KEY ("root_id") REFERENCES "public"."workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "scratch_content" ADD CONSTRAINT "scratch_content_root_id_workflow_runs_id_fk" FOREIGN KEY ("root_id") REFERENCES "public"."workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "tool_idempotency" ADD CONSTRAINT "tool_idempotency_root_id_workflow_runs_id_fk" FOREIGN KEY ("root_id") REFERENCES "public"."workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "workflow_state" ADD CONSTRAINT "workflow_state_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "public"."workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "attributes" ADD CONSTRAINT "attributes_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "attributes" ADD CONSTRAINT "attributes_ref_id_entities_id_fk" FOREIGN KEY ("ref_id") REFERENCES "entities"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "evidence_links" ADD CONSTRAINT "evidence_links_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "evidence_links" ADD CONSTRAINT "evidence_links_source_id_entities_id_fk" FOREIGN KEY ("source_id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "links" ADD CONSTRAINT "links_from_id_entities_id_fk" FOREIGN KEY ("from_id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "links" ADD CONSTRAINT "links_to_id_entities_id_fk" FOREIGN KEY ("to_id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "narratives" ADD CONSTRAINT "narratives_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "safety_screenings" ADD CONSTRAINT "safety_screenings_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "subject_events" ADD CONSTRAINT "subject_events_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "actions" ADD CONSTRAINT "actions_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "actions" ADD CONSTRAINT "actions_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "decisions"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "decisions" ADD CONSTRAINT "decisions_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "decisions" ADD CONSTRAINT "decisions_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "decisions" ADD CONSTRAINT "decisions_superseded_by_id_decisions_id_fk" FOREIGN KEY ("superseded_by_id") REFERENCES "decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "participant_handles" ADD CONSTRAINT "participant_handles_participant_id_participants_id_fk" FOREIGN KEY ("participant_id") REFERENCES "participants"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "participants" ADD CONSTRAINT "participants_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "attachments" ADD CONSTRAINT "attachments_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "attachments" ADD CONSTRAINT "attachments_message_id_messages_id_fk" FOREIGN KEY ("message_id") REFERENCES "messages"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "conversation_participants" ADD CONSTRAINT "conversation_participants_conversation_id_conversations_id_fk" FOREIGN KEY ("conversation_id") REFERENCES "conversations"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "conversation_participants" ADD CONSTRAINT "conversation_participants_participant_id_participants_id_fk" FOREIGN KEY ("participant_id") REFERENCES "participants"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "conversations" ADD CONSTRAINT "conversations_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "email_messages" ADD CONSTRAINT "email_messages_message_id_messages_id_fk" FOREIGN KEY ("message_id") REFERENCES "messages"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "messages" ADD CONSTRAINT "messages_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "messages" ADD CONSTRAINT "messages_conversation_id_conversations_id_fk" FOREIGN KEY ("conversation_id") REFERENCES "conversations"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "messages" ADD CONSTRAINT "messages_sender_id_participants_id_fk" FOREIGN KEY ("sender_id") REFERENCES "participants"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "messages" ADD CONSTRAINT "messages_reply_to_id_messages_id_fk" FOREIGN KEY ("reply_to_id") REFERENCES "messages"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "agent_turns" ADD CONSTRAINT "agent_turns_message_id_messages_id_fk" FOREIGN KEY ("message_id") REFERENCES "messages"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "agent_turns" ADD CONSTRAINT "agent_turns_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "agent_turns" ADD CONSTRAINT "agent_turns_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "workflow_runs"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "chat_checkpoints" ADD CONSTRAINT "chat_checkpoints_session_id_chat_sessions_id_fk" FOREIGN KEY ("session_id") REFERENCES "chat_sessions"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "screenshot_analyses" ADD CONSTRAINT "screenshot_analyses_screenshot_id_screenshots_id_fk" FOREIGN KEY ("screenshot_id") REFERENCES "screenshots"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "screenshot_regions" ADD CONSTRAINT "screenshot_regions_analysis_id_screenshot_analyses_id_fk" FOREIGN KEY ("analysis_id") REFERENCES "screenshot_analyses"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "screenshots" ADD CONSTRAINT "screenshots_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "web_documents" ADD CONSTRAINT "web_documents_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "run_effects" ADD CONSTRAINT "run_effects_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "run_effects" ADD CONSTRAINT "run_effects_target_id_entities_id_fk" FOREIGN KEY ("target_id") REFERENCES "entities"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "run_logs" ADD CONSTRAINT "run_logs_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "run_logs" ADD CONSTRAINT "run_logs_step_id_run_steps_id_fk" FOREIGN KEY ("step_id") REFERENCES "run_steps"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "run_queue" ADD CONSTRAINT "run_queue_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "run_steps" ADD CONSTRAINT "run_steps_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "run_steps" ADD CONSTRAINT "run_steps_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "run_steps" ADD CONSTRAINT "run_steps_parent_id_run_steps_id_fk" FOREIGN KEY ("parent_id") REFERENCES "run_steps"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "run_steps" ADD CONSTRAINT "run_steps_retry_of_id_run_steps_id_fk" FOREIGN KEY ("retry_of_id") REFERENCES "run_steps"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflow_instructions" ADD CONSTRAINT "workflow_instructions_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflow_instructions" ADD CONSTRAINT "workflow_instructions_supersedes_id_workflow_instructions_id_fk" FOREIGN KEY ("supersedes_id") REFERENCES "workflow_instructions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflow_one_off_runs" ADD CONSTRAINT "workflow_one_off_runs_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflow_permissions" ADD CONSTRAINT "workflow_permissions_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflow_runs" ADD CONSTRAINT "workflow_runs_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflow_runs" ADD CONSTRAINT "workflow_runs_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflow_runs" ADD CONSTRAINT "workflow_runs_version_id_workflow_versions_id_fk" FOREIGN KEY ("version_id") REFERENCES "workflow_versions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflow_runs" ADD CONSTRAINT "workflow_runs_parent_run_id_workflow_runs_id_fk" FOREIGN KEY ("parent_run_id") REFERENCES "workflow_runs"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflow_runs" ADD CONSTRAINT "workflow_runs_transcript_conversation_id_conversations_id_fk" FOREIGN KEY ("transcript_conversation_id") REFERENCES "conversations"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflow_schedules" ADD CONSTRAINT "workflow_schedules_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflow_versions" ADD CONSTRAINT "workflow_versions_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflows" ADD CONSTRAINT "workflows_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflows" ADD CONSTRAINT "workflows_skill_id_skills_id_fk" FOREIGN KEY ("skill_id") REFERENCES "skills"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "activity_items" ADD CONSTRAINT "activity_items_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "activity_items" ADD CONSTRAINT "activity_items_source_id_entities_id_fk" FOREIGN KEY ("source_id") REFERENCES "entities"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "activity_items" ADD CONSTRAINT "activity_items_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "workflows"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "activity_items" ADD CONSTRAINT "activity_items_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "workflow_runs"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "activity_items" ADD CONSTRAINT "activity_items_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "reminders" ADD CONSTRAINT "reminders_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "reminders" ADD CONSTRAINT "reminders_origin_id_entities_id_fk" FOREIGN KEY ("origin_id") REFERENCES "entities"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "reminders" ADD CONSTRAINT "reminders_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "reminders" ADD CONSTRAINT "reminders_instruction_id_workflow_instructions_id_fk" FOREIGN KEY ("instruction_id") REFERENCES "workflow_instructions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "calendar_attendees" ADD CONSTRAINT "calendar_attendees_calendar_item_id_calendar_items_id_fk" FOREIGN KEY ("calendar_item_id") REFERENCES "calendar_items"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "calendar_attendees" ADD CONSTRAINT "calendar_attendees_participant_id_participants_id_fk" FOREIGN KEY ("participant_id") REFERENCES "participants"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "calendar_holds" ADD CONSTRAINT "calendar_holds_id_calendar_items_id_fk" FOREIGN KEY ("id") REFERENCES "calendar_items"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "calendar_holds" ADD CONSTRAINT "calendar_holds_offered_by_id_participants_id_fk" FOREIGN KEY ("offered_by_id") REFERENCES "participants"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "calendar_items" ADD CONSTRAINT "calendar_items_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "calendar_items" ADD CONSTRAINT "calendar_items_source_id_entities_id_fk" FOREIGN KEY ("source_id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "calendar_items" ADD CONSTRAINT "calendar_items_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "workflows"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "calendar_items" ADD CONSTRAINT "calendar_items_organizer_id_participants_id_fk" FOREIGN KEY ("organizer_id") REFERENCES "participants"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "calendar_items" ADD CONSTRAINT "calendar_items_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "calendar_items" ADD CONSTRAINT "calendar_items_series_id_calendar_items_id_fk" FOREIGN KEY ("series_id") REFERENCES "calendar_items"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "calendar_recurrences" ADD CONSTRAINT "calendar_recurrences_item_id_calendar_items_id_fk" FOREIGN KEY ("item_id") REFERENCES "calendar_items"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "okf_conflicts" ADD CONSTRAINT "okf_conflicts_object_id_okf_objects_id_fk" FOREIGN KEY ("object_id") REFERENCES "okf_objects"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "okf_conflicts" ADD CONSTRAINT "okf_conflicts_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "okf_fields" ADD CONSTRAINT "okf_fields_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "okf_fields" ADD CONSTRAINT "okf_fields_object_id_okf_objects_id_fk" FOREIGN KEY ("object_id") REFERENCES "okf_objects"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "okf_fields" ADD CONSTRAINT "okf_fields_superseded_by_id_okf_fields_id_fk" FOREIGN KEY ("superseded_by_id") REFERENCES "okf_fields"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "okf_objects" ADD CONSTRAINT "okf_objects_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "recommendations" ADD CONSTRAINT "recommendations_id_entities_id_fk" FOREIGN KEY ("id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "recommendations" ADD CONSTRAINT "recommendations_scope_workflow_id_workflows_id_fk" FOREIGN KEY ("scope_workflow_id") REFERENCES "workflows"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "recommendations" ADD CONSTRAINT "recommendations_decision_id_decisions_id_fk" FOREIGN KEY ("decision_id") REFERENCES "decisions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "recommendations" ADD CONSTRAINT "recommendations_applied_permission_id_workflow_permissions_id_fk" FOREIGN KEY ("applied_permission_id") REFERENCES "workflow_permissions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "recommendations" ADD CONSTRAINT "recommendations_applied_instruction_id_workflow_instructions_id_fk" FOREIGN KEY ("applied_instruction_id") REFERENCES "workflow_instructions"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "embeddings" ADD CONSTRAINT "embeddings_subject_id_entities_id_fk" FOREIGN KEY ("subject_id") REFERENCES "entities"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "connection_checks" ADD CONSTRAINT "connection_checks_setting_key_settings_key_fk" FOREIGN KEY ("setting_key") REFERENCES "settings"("key") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "model_routes" ADD CONSTRAINT "model_routes_secret_key_secrets_key_fk" FOREIGN KEY ("secret_key") REFERENCES "secrets"("key") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "route_attempts" ADD CONSTRAINT "route_attempts_route_id_model_routes_id_fk" FOREIGN KEY ("route_id") REFERENCES "model_routes"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "route_attempts" ADD CONSTRAINT "route_attempts_run_id_workflow_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "workflow_runs"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "route_attempts" ADD CONSTRAINT "route_attempts_next_route_id_model_routes_id_fk" FOREIGN KEY ("next_route_id") REFERENCES "model_routes"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "collection_imports" ADD CONSTRAINT "collection_imports_item_id_collection_items_id_fk" FOREIGN KEY ("item_id") REFERENCES "collection_items"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "collection_sources" ADD CONSTRAINT "collection_sources_item_id_collection_items_id_fk" FOREIGN KEY ("item_id") REFERENCES "collection_items"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "push_deliveries" ADD CONSTRAINT "push_deliveries_reminder_id_reminders_id_fk" FOREIGN KEY ("reminder_id") REFERENCES "reminders"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "agent_run_keys" ADD CONSTRAINT "agent_run_keys_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "agent_runs" ADD CONSTRAINT "agent_runs_root_id_workflow_runs_id_fk" FOREIGN KEY ("root_id") REFERENCES "workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "agent_runs" ADD CONSTRAINT "agent_runs_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "reference_lists" ADD CONSTRAINT "reference_lists_root_id_workflow_runs_id_fk" FOREIGN KEY ("root_id") REFERENCES "workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "scratch_content" ADD CONSTRAINT "scratch_content_root_id_workflow_runs_id_fk" FOREIGN KEY ("root_id") REFERENCES "workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "tool_idempotency" ADD CONSTRAINT "tool_idempotency_root_id_workflow_runs_id_fk" FOREIGN KEY ("root_id") REFERENCES "workflow_runs"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "workflow_state" ADD CONSTRAINT "workflow_state_workflow_id_workflows_id_fk" FOREIGN KEY ("workflow_id") REFERENCES "workflows"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "entities_kind_created" ON "entities" USING btree ("kind","created_at") WHERE "entities"."deleted_at" is null;--> statement-breakpoint
 CREATE UNIQUE INDEX "attributes_ordinal_unique" ON "attributes" USING btree ("subject_id","group_slot","ordinal");--> statement-breakpoint
 CREATE UNIQUE INDEX "evidence_links_unique" ON "evidence_links" USING btree ("subject_id","source_id","pin_start","pin_end","pin_ref_id");--> statement-breakpoint
@@ -1368,7 +1368,8 @@ CREATE INDEX "scratch_content_root" ON "scratch_content" USING btree ("root_id")
 CREATE INDEX "tool_idempotency_root" ON "tool_idempotency" USING btree ("root_id");--> statement-breakpoint
 CREATE INDEX "screening_events_released" ON "screening_events" USING btree ("content_hash") WHERE "screening_events"."resolution" = 'released';--> statement-breakpoint
 CREATE INDEX "screening_events_at" ON "screening_events" USING btree ("at");--> statement-breakpoint
-CREATE INDEX "screening_events_run" ON "screening_events" USING btree ("run_id");-- Hand-written additions to the baseline: extensions, the search trigger and
+CREATE INDEX "screening_events_run" ON "screening_events" USING btree ("run_id");--> statement-breakpoint
+-- Hand-written additions to the baseline: extensions, the search trigger and
 -- GIN index, the views, and partial HNSW indexes. drizzle-kit cannot express
 -- any of these, so they live in this migration.
 -- ── Full-text search ────────────────────────────────────────────────────────
@@ -1487,3 +1488,39 @@ CREATE INDEX "okf_search_chunks_hnsw_768" ON "okf_search_chunks" USING hnsw ((ve
 --> statement-breakpoint
 CREATE INDEX "okf_search_chunks_hnsw_1536" ON "okf_search_chunks" USING hnsw ((vector::vector(1536)) vector_cosine_ops) WHERE "dim" = 1536;
 --> statement-breakpoint
+-- ── Reminder push scheduling ────────────────────────────────────────────────
+-- Schedule changes commit atomically with reminder writes, regardless of caller.
+-- (Port of the SQLite triggers reminder_push_created / _rescheduled / _closed.)
+CREATE OR REPLACE FUNCTION "reminder_push_schedule_fn"() RETURNS trigger AS $$
+DECLARE
+  is_open boolean := NEW.due_at IS NOT NULL AND NEW.completed_at IS NULL AND NEW.state NOT IN ('done','cancelled');
+BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    IF OLD.due_at IS DISTINCT FROM NEW.due_at OR OLD.snoozed_until IS DISTINCT FROM NEW.snoozed_until
+      OR ((OLD.completed_at IS NOT NULL OR OLD.state IN ('done','cancelled')) AND NEW.completed_at IS NULL AND NEW.state NOT IN ('done','cancelled')) THEN
+      UPDATE push_deliveries SET state = 'cancelled', error_code = 'rescheduled'
+      WHERE reminder_id = NEW.id AND state = 'pending';
+    ELSE
+      IF NEW.completed_at IS NOT NULL OR NEW.state IN ('done','cancelled') THEN
+        UPDATE push_deliveries SET state = 'cancelled', error_code = 'reminder_closed'
+        WHERE reminder_id = NEW.id AND state = 'pending';
+      END IF;
+      RETURN NULL;
+    END IF;
+  END IF;
+  IF is_open THEN
+    INSERT INTO push_deliveries (id, reminder_id, scheduled_for, next_attempt_at, updated_at)
+    VALUES ('reminder:' || replace(gen_random_uuid()::text, '-', ''), NEW.id,
+      GREATEST(NEW.due_at, coalesce(NEW.snoozed_until, NEW.due_at)), to_timestamp(0), to_timestamp(0));
+  END IF;
+  RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+--> statement-breakpoint
+CREATE TRIGGER "reminder_push_created"
+  AFTER INSERT ON "reminders"
+  FOR EACH ROW EXECUTE FUNCTION "reminder_push_schedule_fn"();
+--> statement-breakpoint
+CREATE TRIGGER "reminder_push_changed"
+  AFTER UPDATE OF due_at, snoozed_until, state, completed_at ON "reminders"
+  FOR EACH ROW EXECUTE FUNCTION "reminder_push_schedule_fn"();

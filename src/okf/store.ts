@@ -299,7 +299,7 @@ export class OkfStore {
 
   create(input: CreateInput): Promise<ConceptSummary & { path: string }> {
     return this.captured("okf_create", staged => staged.create(input), () => this.gate(async () => {
-      this.prepareIndexWrite();
+      await this.prepareIndexWrite();
       const id = normalizeConceptId(input.id);
       const path = conceptPath(this.bundle, id);
       if (await Bun.file(path).exists()) {
@@ -347,7 +347,7 @@ export class OkfStore {
 
   patch(input: PatchInput): Promise<ConceptSummary> {
     return this.captured("okf_patch", staged => staged.patch(input), () => this.gate(async () => {
-      this.prepareIndexWrite();
+      await this.prepareIndexWrite();
       const id = normalizeConceptId(input.id);
       const concept = await this.load(id);
 
@@ -392,7 +392,7 @@ export class OkfStore {
     opts: { updateLinks?: boolean } = {},
   ): Promise<{ from: string; to: string; rewrittenIn: string[]; indexing?: Indexing }> {
     return this.captured("okf_move", staged => staged.move(from, to, opts), () => this.gate(async () => {
-      this.prepareIndexWrite();
+      await this.prepareIndexWrite();
       const fromId = normalizeConceptId(from);
       const toId = normalizeConceptId(to);
       if (fromId === toId) throw new OkfError("Source and destination are the same concept", "noop_move");
@@ -457,7 +457,7 @@ export class OkfStore {
     opts: { reason?: string; supersededBy?: string } = {},
   ): Promise<ConceptSummary & { supersededByExists?: boolean }> {
     return this.captured("okf_deprecate", staged => staged.deprecate(id, opts), () => this.gate(async () => {
-      this.prepareIndexWrite();
+      await this.prepareIndexWrite();
       const conceptId = normalizeConceptId(id);
       const concept = await this.load(conceptId);
 
@@ -512,10 +512,10 @@ export class OkfStore {
     try { return { indexing: await this.index.reconcile({ enroll: ids }) }; }
     catch { return { indexing: { error: "Memory saved; search indexing unavailable. Worker reconciliation will retry." } }; }
   }
-  private prepareIndexWrite() {
+  private async prepareIndexWrite() {
     // A database outage cannot make a memory write fail. The post-write result
     // reports indexing failure and a subsequent worker pass repairs the index.
-    try { this.index?.prepareWrite(); } catch { /* reported by indexWritten */ }
+    try { await this.index?.prepareWrite(); } catch { /* reported by indexWritten */ }
   }
 
   private async load(id: string): Promise<Concept> {

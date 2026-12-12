@@ -8,12 +8,10 @@
 // actually did to the world. A workflow RUN's gate, which pauses and asks, is
 // ./v2/runtime.test.ts's.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createTestDb } from "../db/test";
 import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
-import { createDb, runMigrations, ulid, type Db } from "../db";
+import { ulid, type Db } from "../db";
 import * as s from "../db/schema";
 import { AssistantAgent } from "../core/engine";
 import { defineTool } from "../core/tools";
@@ -33,8 +31,8 @@ class Scripted implements ChatProvider {
   }
 }
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 let workflowId: string;
 /** What the gated tool actually did, if it ran at all. */
 let ran: string[];
@@ -64,27 +62,26 @@ const write = (line: string): Partial<ChatMessage> => ({
   toolCalls: [{ id: "c1", name: "memory_write", arguments: { line } }],
 });
 
-const openDecisions = () =>
-  db.select().from(s.decisions).where(eq(s.decisions.state, "open")).all();
+const openDecisions = async () =>
+  db.select().from(s.decisions).where(eq(s.decisions.state, "open"));
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "permissions-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  syncWorkflowCatalog(db);
+beforeEach(async () => {
+  const t = await createTestDb("permissions");
+  db = t.db;
+  teardown = t.teardown;
+  await syncWorkflowCatalog(db);
   ran = [];
 
-  const [workflow] = db
+  const [workflow] = await db
     .select({ id: s.workflows.id })
     .from(s.workflows)
     .where(eq(s.workflows.slug, "log-monitoring"))
-    .all();
+    .limit(1);
   workflowId = workflow!.id;
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
 });
 
 describe("naming the thing being governed", () => {
@@ -99,37 +96,33 @@ describe("naming the thing being governed", () => {
 });
 
 describe("resolving a rule", () => {
-  test("this workflow's answer beats the global one", () => {
-    db.insert(s.workflowPermissions)
-      .values({ id: ulid(), workflowId: null, capability: "memory.write", mode: "allow", createdAt: new Date() })
-      .run();
-    grantWorkflowPermission(db, "log-monitoring", { capability: "memory.write", mode: "deny" });
+  test("this workflow's answer beats the global one", async () => {
+    await db.insert(s.workflowPermissions)
+      .values({ id: ulid(), workflowId: null, capability: "memory.write", mode: "allow", createdAt: new Date() });
+    await grantWorkflowPermission(db, "log-monitoring", { capability: "memory.write", mode: "deny" });
 
-    expect(resolvePermission(db, workflowId, "memory.write")).toEqual({ mode: "deny", scope: "workflow" });
+    expect(await resolvePermission(db, workflowId, "memory.write")).toEqual({ mode: "deny", scope: "workflow" });
   });
 
-  test("a global rule governs a workflow that says nothing", () => {
-    db.insert(s.workflowPermissions)
-      .values({ id: ulid(), workflowId: null, capability: "memory.write", mode: "allow", createdAt: new Date() })
-      .run();
-    expect(resolvePermission(db, workflowId, "memory.write")).toEqual({ mode: "allow", scope: "global" });
+  test("a global rule governs a workflow that says nothing", async () => {
+    await db.insert(s.workflowPermissions)
+      .values({ id: ulid(), workflowId: null, capability: "memory.write", mode: "allow", createdAt: new Date() });
+    expect(await resolvePermission(db, workflowId, "memory.write")).toEqual({ mode: "allow", scope: "global" });
   });
 
-  test("revoking this workflow's rule falls back to the global one, not to the default", () => {
-    db.insert(s.workflowPermissions)
-      .values({ id: ulid(), workflowId: null, capability: "memory.write", mode: "allow", createdAt: new Date() })
-      .run();
-    grantWorkflowPermission(db, "log-monitoring", { capability: "memory.write", mode: "deny" });
-    db.update(s.workflowPermissions)
+  test("revoking this workflow's rule falls back to the global one, not to the default", async () => {
+    await db.insert(s.workflowPermissions)
+      .values({ id: ulid(), workflowId: null, capability: "memory.write", mode: "allow", createdAt: new Date() });
+    await grantWorkflowPermission(db, "log-monitoring", { capability: "memory.write", mode: "deny" });
+    await db.update(s.workflowPermissions)
       .set({ retiredAt: new Date() })
-      .where(and(eq(s.workflowPermissions.workflowId, workflowId), isNull(s.workflowPermissions.retiredAt)))
-      .run();
+      .where(and(eq(s.workflowPermissions.workflowId, workflowId), isNull(s.workflowPermissions.retiredAt)));
 
-    expect(resolvePermission(db, workflowId, "memory.write")).toEqual({ mode: "allow", scope: "global" });
+    expect(await resolvePermission(db, workflowId, "memory.write")).toEqual({ mode: "allow", scope: "global" });
   });
 
-  test("nothing anywhere is ask", () => {
-    expect(resolvePermission(db, workflowId, "memory.write")).toEqual({ mode: "ask", scope: "default" });
+  test("nothing anywhere is ask", async () => {
+    expect(await resolvePermission(db, workflowId, "memory.write")).toEqual({ mode: "ask", scope: "default" });
   });
 });
 
@@ -142,13 +135,12 @@ describe("outside a run", () => {
 });
 
 describe("what the catalog ships with", () => {
-  test("the workflows that write unattended declare their capabilities", () => {
-    const seeded = db
+  test("the workflows that write unattended declare their capabilities", async () => {
+    const seeded = await db
       .select({ slug: s.workflows.slug, capability: s.workflowPermissions.capability, mode: s.workflowPermissions.mode })
       .from(s.workflowPermissions)
       .innerJoin(s.workflows, eq(s.workflows.id, s.workflowPermissions.workflowId))
-      .where(isNull(s.workflowPermissions.retiredAt))
-      .all();
+      .where(isNull(s.workflowPermissions.retiredAt));
 
     expect(seeded.map((r) => `${r.slug}:${r.capability}=${r.mode}`).sort()).toEqual([
       "log-monitoring:github.write=allow",
@@ -158,15 +150,14 @@ describe("what the catalog ships with", () => {
     ]);
   });
 
-  test("seeding twice does not write a second rule, and never reopens one you retired", () => {
-    db.update(s.workflowPermissions)
+  test("seeding twice does not write a second rule, and never reopens one you retired", async () => {
+    await db.update(s.workflowPermissions)
       .set({ retiredAt: new Date() })
-      .where(eq(s.workflowPermissions.capability, "okf.write"))
-      .run();
+      .where(eq(s.workflowPermissions.capability, "okf.write"));
 
-    syncWorkflowCatalog(db);
+    await syncWorkflowCatalog(db);
 
-    const okf = db.select().from(s.workflowPermissions).where(eq(s.workflowPermissions.capability, "okf.write")).all();
+    const okf = await db.select().from(s.workflowPermissions).where(eq(s.workflowPermissions.capability, "okf.write"));
     // Both workflows retain their retired rule. A sync is not the moment to hand
     // back a permission somebody took away.
     expect(okf.length).toBe(2);
@@ -187,13 +178,13 @@ describe("a caller that is not a run", () => {
     );
 
   test("an allowed capability goes through exactly as it does in a run", async () => {
-    grantWorkflowPermission(db, "log-monitoring", { capability: "memory.write", mode: "allow" });
+    await grantWorkflowPermission(db, "log-monitoring", { capability: "memory.write", mode: "allow" });
     await turnDirectly();
     expect(ran).toEqual(["Ferris pays on the 30th."]);
   });
 
   test("a denied one is refused here too, which is the hole this closes", async () => {
-    grantWorkflowPermission(db, "log-monitoring", { capability: "memory.write", mode: "deny" });
+    await grantWorkflowPermission(db, "log-monitoring", { capability: "memory.write", mode: "deny" });
     await turnDirectly();
     expect(ran).toEqual([]);
   });
@@ -205,17 +196,17 @@ describe("a caller that is not a run", () => {
     // And no question was written, because nothing could carry it: a decision
     // is answered through the run it belonged to, and this had none. The model
     // is told exactly that rather than being left to think one is waiting.
-    expect(openDecisions()).toEqual([]);
+    expect(await openDecisions()).toEqual([]);
   });
 
   test("a slug this database has never synced refuses instead of writing", async () => {
     await turnDirectly("no-such-workflow");
     expect(ran).toEqual([]);
-    expect(openDecisions()).toEqual([]);
+    expect(await openDecisions()).toEqual([]);
   });
 
   test("a read is never gated, whatever the rules say", async () => {
-    grantWorkflowPermission(db, "log-monitoring", { capability: "memory.write", mode: "deny" });
+    await grantWorkflowPermission(db, "log-monitoring", { capability: "memory.write", mode: "deny" });
     const seen: string[] = [];
     const look = defineTool({
       name: "memory_read",
@@ -239,6 +230,6 @@ describe("a caller that is not a run", () => {
     await withWorkflowPermissions(db, "log-monitoring", () =>
       agent.runMessages([{ role: "user", content: "look", origin: "operator" }]));
     expect(seen).toEqual(["read"]);
-    expect(openDecisions()).toEqual([]);
+    expect(await openDecisions()).toEqual([]);
   });
 });

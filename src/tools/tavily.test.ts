@@ -1,15 +1,13 @@
 // Web search as app code: what is sent, what comes back, and the failure that
 // made it stop being an MCP tool — a search held as a write.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { AssistantAgent } from "../core/engine";
 import type { ChatMessage, ChatProvider } from "../core/providers";
 import { readOnly } from "../core/toolGroups";
 import type { AgentTool } from "../core/tools";
-import { createDb, runMigrations, type Db } from "../db";
+import { type Db } from "../db";
+import { createTestDb } from "../db/test";
 import * as s from "../db/schema";
 import { resolvePermission, withWorkflowPermissions } from "../workflows/permissions";
 import { syncWorkflowCatalog } from "../workflows/sync";
@@ -157,15 +155,16 @@ describe("under a workflow's permissions", () => {
     constructor(private readonly script: Partial<ChatMessage>[]) {}
     async chat(): Promise<ChatMessage> { return { role: "assistant", content: "", finishReason: "stop", ...this.script.shift() }; }
   }
-  let dir: string, db: Db;
-  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "tavily-tools-")); db = createDb(join(dir, "test.db")); runMigrations(db); syncWorkflowCatalog(db); });
-  afterEach(() => { db.$client.close(); rmSync(dir, { recursive: true, force: true }); });
+  let db: Db, teardown: () => Promise<void>;
+  beforeEach(async () => { const t = await createTestDb("tavily-tools"); db = t.db; teardown = t.teardown; await syncWorkflowCatalog(db); });
+  afterEach(async () => { await teardown(); });
 
   // The incident: with the rule at `ask`, every search was written down as a
   // question for the morning and none of them ran.
   test("a search runs under a rule of ask, and leaves no question behind", async () => {
-    const workflowId = db.select({ id: s.workflows.id }).from(s.workflows).where(eq(s.workflows.slug, "screenshot-ingestion")).get()!.id;
-    expect(resolvePermission(db, workflowId, "tavily.write").mode).toBe("ask");
+    const [workflow] = await db.select({ id: s.workflows.id }).from(s.workflows).where(eq(s.workflows.slug, "screenshot-ingestion")).limit(1);
+    const workflowId = workflow!.id;
+    expect((await resolvePermission(db, workflowId, "tavily.write")).mode).toBe("ask");
 
     mockFetch(() => Response.json(searchPage));
     const agent = new AssistantAgent({ name: "under-test", tools: tavilyGroup().tools, routes: [{ model: "scripted", client: new Scripted([
@@ -177,6 +176,6 @@ describe("under a workflow's permissions", () => {
 
     expect(result.output).toBe("done");
     expect(requests).toHaveLength(1);
-    expect(db.select().from(s.decisions).all()).toEqual([]);
+    expect(await db.select().from(s.decisions)).toEqual([]);
   });
 });

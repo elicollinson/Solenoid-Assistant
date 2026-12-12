@@ -1,5 +1,6 @@
 // Durable SQLite-backed `SkillStore` and CRUD mutations for first-class skills.
 import { DEFAULT_SKILL_MAX_STEPS, SKILL_NAME_RE, skillDefinitionProblems, skillRefField, type HeadlessSkillSource, type Skill, type SkillInputField, type SkillOutputField, type SkillStore } from "@elicollinson/solenoid-engine";
+import { sameJson } from "../utils/sameJson";
 import { asc, eq } from "drizzle-orm";
 import { ulid, type Db } from "./index";
 import * as s from "./schema";
@@ -165,7 +166,7 @@ export async function ensureBuiltinSkills(db: Db, now: Date = new Date()): Promi
           ...declaration(skill)
         };
         const stored = rowToRecord(existing) as unknown as Record<string, unknown>;
-        const same = Object.entries(shipped).every(([field, value]) => JSON.stringify(stored[field] ?? null) === JSON.stringify(value ?? null));
+        const same = Object.entries(shipped).every(([field, value]) => sameJson(stored[field] ?? null, value ?? null));
         if (same) continue;
         await tx.update(s.skills).set({
           ...shipped,
@@ -334,7 +335,7 @@ export async function updateSkill(db: Db, rawSlug: string, patch: UpdateSkillPat
   } as typeof s.skills.$inferSelect);
   assertSound(after);
   const SUBSTANCE = ["title", "description", "instructions", "toolGroups", "capabilities", "inputs", "output", "maxSteps", "onFlaggedOutput", "toolBudgets", "subagentSkills"] as const;
-  if (SUBSTANCE.some(field => JSON.stringify(before[field] ?? null) !== JSON.stringify(after[field] ?? null))) {
+  if (SUBSTANCE.some(field => !sameJson(before[field] ?? null, after[field] ?? null))) {
     updates.revision = existing.revision + 1;
   }
   await db.update(s.skills).set(updates).where(eq(s.skills.id, existing.id));

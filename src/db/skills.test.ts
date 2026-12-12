@@ -18,7 +18,8 @@ import {
 import { createChatProfile } from "../agents/chat";
 import { SessionCoordinator } from "../chat/coordinator";
 import { DrizzleCheckpointStore } from "./chatCheckpoints";
-import { createDb, runMigrations, type Db } from "./index";
+import type { Db } from "./index";
+import { createTestDb } from "./test";
 import * as s from "./schema";
 import { startConversation } from "./mutations/chat";
 import {
@@ -108,74 +109,76 @@ class EventCollector {
 
 let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 
-beforeEach(() => {
+beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "solenoid-skills-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+  const t = await createTestDb("skills");
+  db = t.db;
+  teardown = t.teardown;
 });
 
-afterEach(() => {
-  db.$client.close();
+afterEach(async () => {
+  await teardown();
   rmSync(dir, { recursive: true, force: true });
 });
 
 describe("SQLite skills store and built-in seeding", () => {
-  test("ensureBuiltinSkills seeds the built-ins once without overwriting user edits", () => {
-    const first = ensureBuiltinSkills(db);
+  test("ensureBuiltinSkills seeds the built-ins once without overwriting user edits", async () => {
+    const first = await ensureBuiltinSkills(db);
     expect(first.added).toBe(11);
 
-    const listed = listSkills(db);
+    const listed = await listSkills(db);
     expect(listed.map((s) => s.slug)).toEqual(["create-skill", "create-workflow", "digest-conversations", "extract-conversation", "ingest-screenshot", "intro", "log-monitoring", "memory-reflection", "message-extraction", "reflect-memories", "screenshot-ingestion"]);
     expect(listed.every((s) => s.source === "builtin" && s.enabled)).toBe(true);
     // The two chat can open are slash commands; the two a workflow runs are not.
     expect(listed.filter((s) => s.slashCommand).map((s) => s.slug)).toEqual(["create-skill", "create-workflow", "intro"]);
-    expect(getSkillBySlug(db, "create-skill")?.toolGroups).toEqual(["skills"]);
-    expect(getSkillBySlug(db, "intro")?.toolGroups).toEqual(["workflows", "skills"]);
+    expect((await getSkillBySlug(db, "create-skill"))?.toolGroups).toEqual(["skills"]);
+    expect((await getSkillBySlug(db, "intro"))?.toolGroups).toEqual(["workflows", "skills"]);
 
     // User customizes a built-in skill; re-running ensureBuiltinSkills leaves it untouched.
-    updateSkill(db, "intro", { title: "My custom intro", description: "Custom intro description." });
-    const second = ensureBuiltinSkills(db);
+    await updateSkill(db, "intro", { title: "My custom intro", description: "Custom intro description." });
+    const second = await ensureBuiltinSkills(db);
     expect(second.added).toBe(0);
-    expect(getSkillBySlug(db, "intro")?.title).toBe("My custom intro");
-    expect(getSkillBySlug(db, "intro")?.description).toBe("Custom intro description.");
+    expect((await getSkillBySlug(db, "intro"))?.title).toBe("My custom intro");
+    expect((await getSkillBySlug(db, "intro"))?.description).toBe("Custom intro description.");
   });
 
-  test("a skill only a workflow can run is seeded with its declaration and is not offered to chat", () => {
-    ensureBuiltinSkills(db);
-    const child = getSkillBySlug(db, "ingest-screenshot")!;
+  test("a skill only a workflow can run is seeded with its declaration and is not offered to chat", async () => {
+    await ensureBuiltinSkills(db);
+    const child = (await getSkillBySlug(db, "ingest-screenshot"))!;
     expect(child.capabilities).toEqual(["collections.write"]);
     expect(child.inputs).toEqual([{ name: "screenshot", label: "Screenshot", kind: "ref", accepts: ["image"], required: true }]);
     expect(child.output?.[0]).toMatchObject({ name: "outcome", kind: "enum", values: ["saved", "rejected"] });
     expect(child.revision).toBe(1);
-    expect(getSkillBySlug(db, "screenshot-ingestion")!.subagentSkills).toEqual(["ingest-screenshot"]);
+    expect((await getSkillBySlug(db, "screenshot-ingestion"))!.subagentSkills).toEqual(["ingest-screenshot"]);
 
     // It takes content by reference, or queues subagents: chat has neither.
     const chat = new DrizzleSkillStore(db);
-    expect(chat.list().map((s) => s.slug)).toEqual(["create-skill", "create-workflow", "intro"]);
-    expect(chat.get("ingest-screenshot")).toBeUndefined();
-    expect(chat.listSlashCommands().map((s) => s.name)).toEqual(["create-skill", "create-workflow", "intro"]);
+    expect((await chat.list()).map((s) => s.slug)).toEqual(["create-skill", "create-workflow", "intro"]);
+    expect(await chat.get("ingest-screenshot")).toBeUndefined();
+    expect((await chat.listSlashCommands()).map((s) => s.name)).toEqual(["create-skill", "create-workflow", "intro"]);
     // The workflow runtime sees them, switched off or not.
-    updateSkill(db, "ingest-screenshot", { enabled: false });
-    expect(workflowSkillSource(db).get("ingest-screenshot")?.enabled).toBe(false);
+    await updateSkill(db, "ingest-screenshot", { enabled: false });
+    expect((await workflowSkillSource(db).get("ingest-screenshot"))?.enabled).toBe(false);
   });
 
-  test("an edit to what a skill is or does bumps its revision; switching it off does not", () => {
-    ensureBuiltinSkills(db);
-    expect(updateSkill(db, "intro", { enabled: false }).revision).toBe(1);
-    expect(updateSkill(db, "intro", { slashCommand: false }).revision).toBe(1);
-    expect(updateSkill(db, "intro", { instructions: "Say hello, briefly." }).revision).toBe(2);
+  test("an edit to what a skill is or does bumps its revision; switching it off does not", async () => {
+    await ensureBuiltinSkills(db);
+    expect((await updateSkill(db, "intro", { enabled: false })).revision).toBe(1);
+    expect((await updateSkill(db, "intro", { slashCommand: false })).revision).toBe(1);
+    expect((await updateSkill(db, "intro", { instructions: "Say hello, briefly." })).revision).toBe(2);
     // Saving the same thing again is not an edit.
-    expect(updateSkill(db, "intro", { instructions: "Say hello, briefly." }).revision).toBe(2);
-    expect(updateSkill(db, "intro", { capabilities: ["reminders.write"] }).revision).toBe(3);
-    expect(updateSkill(db, "intro", { maxSteps: 10 }).revision).toBe(4);
+    expect((await updateSkill(db, "intro", { instructions: "Say hello, briefly." })).revision).toBe(2);
+    expect((await updateSkill(db, "intro", { capabilities: ["reminders.write"] })).revision).toBe(3);
+    expect((await updateSkill(db, "intro", { maxSteps: 10 })).revision).toBe(4);
   });
 
-  test("a declaration that is not sound never reaches a row", () => {
-    ensureBuiltinSkills(db);
-    expect(() => updateSkill(db, "intro", { capabilities: ["reminders"] })).toThrow(InvalidSkillError);
-    expect(() => updateSkill(db, "intro", { maxSteps: 0 })).toThrow(/maxSteps/);
-    expect(() =>
+  test("a declaration that is not sound never reaches a row", async () => {
+    await ensureBuiltinSkills(db);
+    await expect(updateSkill(db, "intro", { capabilities: ["reminders"] })).rejects.toThrow(InvalidSkillError);
+    await expect(updateSkill(db, "intro", { maxSteps: 0 })).rejects.toThrow(/maxSteps/);
+    await expect(
       createSkill(db, {
         slug: "two-refs",
         title: "Two refs",
@@ -186,25 +189,25 @@ describe("SQLite skills store and built-in seeding", () => {
           { name: "b", label: "B", kind: "ref", accepts: ["image"] },
         ],
       }),
-    ).toThrow(/at most one input/);
-    expect(getSkillBySlug(db, "two-refs")).toBeUndefined();
-    expect(getSkillBySlug(db, "intro")?.capabilities).toEqual([]);
+    ).rejects.toThrow(/at most one input/);
+    expect(await getSkillBySlug(db, "two-refs")).toBeUndefined();
+    expect((await getSkillBySlug(db, "intro"))?.capabilities).toEqual([]);
   });
 
-  test("CRUD mutations validate slugs, guard built-ins from deletion, and update live DrizzleSkillStore", () => {
-    ensureBuiltinSkills(db);
+  test("CRUD mutations validate slugs, guard built-ins from deletion, and update live DrizzleSkillStore", async () => {
+    await ensureBuiltinSkills(db);
     const store = new DrizzleSkillStore(db);
 
-    expect(() =>
+    await expect(
       createSkill(db, {
         slug: "Not Valid!",
         title: "Bad",
         description: "Bad slug",
         instructions: "Nope",
       }),
-    ).toThrow(InvalidSkillSlugError);
+    ).rejects.toThrow(InvalidSkillSlugError);
 
-    const created = createSkill(db, {
+    const created = await createSkill(db, {
       slug: "Morning-Brief",
       title: "Morning briefing",
       description: "Summarize today's schedule and reminders.",
@@ -214,40 +217,40 @@ describe("SQLite skills store and built-in seeding", () => {
     expect(created.slug).toBe("morning-brief");
     expect(created.toolGroups).toEqual(["calendar", "reminders"]);
     expect(created.source).toBe("user");
-    expect(store.get("morning-brief")?.title).toBe("Morning briefing");
+    expect((await store.get("morning-brief"))?.title).toBe("Morning briefing");
 
     // Duplicate slug rejected.
-    expect(() =>
+    await expect(
       createSkill(db, {
         slug: "morning-brief",
         title: "Dup",
         description: "Dup",
         instructions: "Dup",
       }),
-    ).toThrow(SkillAlreadyExistsError);
+    ).rejects.toThrow(SkillAlreadyExistsError);
 
     // Disabling hides from store.list()/get()/listSlashCommands() while keeping row inspectable.
-    updateSkill(db, "morning-brief", { enabled: false });
-    expect(store.get("morning-brief")).toBeUndefined();
-    expect(store.list().map((s) => s.name)).not.toContain("morning-brief");
-    expect(store.listSlashCommands().map((s) => s.name)).not.toContain("morning-brief");
-    expect(getSkillBySlug(db, "morning-brief", { includeDisabled: true })?.enabled).toBe(false);
+    await updateSkill(db, "morning-brief", { enabled: false });
+    expect(await store.get("morning-brief")).toBeUndefined();
+    expect((await store.list()).map((s) => s.name)).not.toContain("morning-brief");
+    expect((await store.listSlashCommands()).map((s) => s.name)).not.toContain("morning-brief");
+    expect((await getSkillBySlug(db, "morning-brief", { includeDisabled: true }))?.enabled).toBe(false);
 
     // Turning slashCommand off hides from slash picker while keeping enabled for open_skill.
-    updateSkill(db, "morning-brief", { enabled: true, slashCommand: false });
-    expect(store.get("morning-brief")).toBeDefined();
-    expect(store.listSlashCommands().map((s) => s.name)).not.toContain("morning-brief");
+    await updateSkill(db, "morning-brief", { enabled: true, slashCommand: false });
+    expect(await store.get("morning-brief")).toBeDefined();
+    expect((await store.listSlashCommands()).map((s) => s.name)).not.toContain("morning-brief");
 
     // Built-ins cannot be deleted, user skills can.
-    expect(() => deleteSkill(db, "intro")).toThrow(/cannot be deleted/i);
-    expect(deleteSkill(db, "morning-brief")).toEqual({ slug: "morning-brief", deleted: true });
-    expect(() => deleteSkill(db, "morning-brief")).toThrow(NoSuchSkillError);
+    await expect(deleteSkill(db, "intro")).rejects.toThrow(/cannot be deleted/i);
+    expect(await deleteSkill(db, "morning-brief")).toEqual({ slug: "morning-brief", deleted: true });
+    await expect(deleteSkill(db, "morning-brief")).rejects.toThrow(NoSuchSkillError);
   });
 });
 
 describe("skills tool group & GET /api/chat/skills route", () => {
   test("skillsGroup exposes read + write tools and strips writes cleanly in readOnly mode", async () => {
-    ensureBuiltinSkills(db);
+    await ensureBuiltinSkills(db);
     const context = { db, okf: { root: join(dir, "okf"), actor: "skills/test" } };
     const full = compileToolGroup(skillsGroup(context), { readOnly: false });
     const ro = compileToolGroup(skillsGroup(context), { readOnly: true });
@@ -312,15 +315,15 @@ describe("skills tool group & GET /api/chat/skills route", () => {
   });
 
   test("GET /api/chat/skills returns enabled slash-invocable skills only", async () => {
-    ensureBuiltinSkills(db);
-    createSkill(db, {
+    await ensureBuiltinSkills(db);
+    await createSkill(db, {
       slug: "silent-skill",
       title: "Background only",
       description: "Loaded autonomously only.",
       instructions: "Run quietly.",
       slashCommand: false,
     });
-    createSkill(db, {
+    await createSkill(db, {
       slug: "disabled-skill",
       title: "Off",
       description: "Disabled skill.",
@@ -344,7 +347,7 @@ describe("skills tool group & GET /api/chat/skills route", () => {
 
 describe("SessionCoordinator end-to-end skill invocation & autonomous open_skill", () => {
   test("direct /intro and /create-skill slash commands inject skill instructions and unlock paired tool groups", async () => {
-    ensureBuiltinSkills(db);
+    await ensureBuiltinSkills(db);
     const provider = new ScriptedProvider([
       { role: "assistant", content: "Here is what Solenoid can do for you." },
       {
@@ -378,7 +381,7 @@ describe("SessionCoordinator end-to-end skill invocation & autonomous open_skill
         }),
     });
 
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const collector = new EventCollector();
     const unsub = coordinator.subscribe(conversationId, collector.listener);
 
@@ -419,7 +422,7 @@ describe("SessionCoordinator end-to-end skill invocation & autonomous open_skill
   });
 
   test("autonomous open_skill loads instructions, unlocks paired tools, and emits opened 'skill:<slug>'", async () => {
-    ensureBuiltinSkills(db);
+    await ensureBuiltinSkills(db);
     const provider = new ScriptedProvider([
       {
         role: "assistant",
@@ -457,7 +460,7 @@ describe("SessionCoordinator end-to-end skill invocation & autonomous open_skill
         }),
     });
 
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const collector = new EventCollector();
     const unsub = coordinator.subscribe(conversationId, collector.listener);
 
@@ -488,36 +491,37 @@ describe("SessionCoordinator end-to-end skill invocation & autonomous open_skill
 });
 
 describe("refreshing a shipped workflow skill", () => {
-  const stale = (slug: string) =>
-    db.update(s.skills).set({ instructions: "An earlier build's instructions.", maxSteps: 12 }).where(eq(s.skills.slug, slug)).run();
+  const stale = async (slug: string) => {
+    await db.update(s.skills).set({ instructions: "An earlier build's instructions.", maxSteps: 12 }).where(eq(s.skills.slug, slug));
+  };
 
-  test("an unedited workflow skill is brought up to the shipped text, at the same revision", () => {
-    ensureBuiltinSkills(db);
-    stale("ingest-screenshot");
+  test("an unedited workflow skill is brought up to the shipped text, at the same revision", async () => {
+    await ensureBuiltinSkills(db);
+    await stale("ingest-screenshot");
 
-    expect(ensureBuiltinSkills(db)).toEqual({ added: 0, refreshed: 1 });
-    const child = getSkillBySlug(db, "ingest-screenshot")!;
+    expect(await ensureBuiltinSkills(db)).toEqual({ added: 0, refreshed: 1 });
+    const child = (await getSkillBySlug(db, "ingest-screenshot"))!;
     expect(child.instructions).toContain("budget of six searches");
     expect(child.maxSteps).toBe(20);
     // Still the revision the worker marks approved, so no second approval is asked for.
     expect(child.revision).toBe(1);
     // And nothing to do the next time.
-    expect(ensureBuiltinSkills(db)).toEqual({ added: 0, refreshed: 0 });
+    expect(await ensureBuiltinSkills(db)).toEqual({ added: 0, refreshed: 0 });
   });
 
-  test("one a person has edited is left alone", () => {
-    ensureBuiltinSkills(db);
-    updateSkill(db, "ingest-screenshot", { instructions: "Mine now." });
+  test("one a person has edited is left alone", async () => {
+    await ensureBuiltinSkills(db);
+    await updateSkill(db, "ingest-screenshot", { instructions: "Mine now." });
 
-    expect(ensureBuiltinSkills(db).refreshed).toBe(0);
-    expect(getSkillBySlug(db, "ingest-screenshot")?.instructions).toBe("Mine now.");
+    expect((await ensureBuiltinSkills(db)).refreshed).toBe(0);
+    expect((await getSkillBySlug(db, "ingest-screenshot"))?.instructions).toBe("Mine now.");
   });
 
-  test("a chat skill is never refreshed", () => {
-    ensureBuiltinSkills(db);
-    stale("intro");
+  test("a chat skill is never refreshed", async () => {
+    await ensureBuiltinSkills(db);
+    await stale("intro");
 
-    expect(ensureBuiltinSkills(db).refreshed).toBe(0);
-    expect(getSkillBySlug(db, "intro")?.instructions).toBe("An earlier build's instructions.");
+    expect((await ensureBuiltinSkills(db)).refreshed).toBe(0);
+    expect((await getSkillBySlug(db, "intro"))?.instructions).toBe("An earlier build's instructions.");
   });
 });

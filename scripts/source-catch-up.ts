@@ -72,5 +72,5 @@ try {
     }),
   );
 } finally {
-  db.$client.close();
+  await db.$client.close();
 }

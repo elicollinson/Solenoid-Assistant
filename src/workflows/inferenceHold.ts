@@ -89,7 +89,7 @@ export async function inferenceHeld(db: Db, now: Date = new Date()): Promise<boo
 export async function inferenceStatus(db: Db, now: Date = new Date()): Promise<InferenceHoldStatus> {
   const holds = await liveHolds(db, now);
   const [queued] = await db.select({
-    n: sql<number>`count(*)`
+    n: sql<number>`count(*)::int`
   }).from(s.workflowRuns).where(eq(s.workflowRuns.state, "queued"));
   return {
     held: holds.length > 0,

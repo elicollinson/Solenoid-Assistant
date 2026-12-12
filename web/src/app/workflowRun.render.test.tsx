@@ -30,19 +30,19 @@ async function world(): Promise<void> {
   w.model.scripts.set("screenshot-ingestion", parentScript);
   w.model.scripts.set("ingest-screenshot", childScript);
 }
-const payload = (): WorkflowDetailPayload => loadWorkflow(w.db, "screenshot-ingestion", NOW)!;
+const payload = async (): Promise<WorkflowDetailPayload> => (await loadWorkflow(w.db, "screenshot-ingestion", NOW))!;
 const summary = (workflow: WorkflowDetailPayload) =>
   renderToStaticMarkup(
     <WorkflowDetail workflow={workflow} tab="Summary" onTab={noop} paused={false} onTogglePause={noop} onBack={noop} onInvoke={noop} trigger={IDLE} edits={SETTLED} />,
   );
-const revoke = () =>
-  w.db.update(s.workflowPermissions).set({ retiredAt: NOW })
-    .where(and(eq(s.workflowPermissions.capability, "collections.write"), isNull(s.workflowPermissions.retiredAt))).run();
+const revoke = async () =>
+  await w.db.update(s.workflowPermissions).set({ retiredAt: NOW })
+    .where(and(eq(s.workflowPermissions.capability, "collections.write"), isNull(s.workflowPermissions.retiredAt)));
 
 describe("the summary of a skill-run workflow", () => {
   test("at rest: the skills it runs, with their groups and their writes", async () => {
     await world();
-    const html = summary(payload());
+    const html = summary(await payload());
     expect(html).toContain("Skills it runs");
     expect(html).toContain("Ingest one screenshot");
     expect(html).toContain("ingest-screenshot · subagent");
@@ -54,13 +54,13 @@ describe("the summary of a skill-run workflow", () => {
 
   test("waiting on an answer: the meter, the counts line and the three buttons", async () => {
     await world();
-    w.addScreenshot("shot-1");
-    w.addScreenshot("shot-2");
-    requestSkillRun(w.db, w.workflow, WINDOW, { now: NOW });
-    revoke();
+    await w.addScreenshot("shot-1");
+    await w.addScreenshot("shot-2");
+    await requestSkillRun(w.db, await w.workflow(), WINDOW, { now: NOW });
+    await revoke();
     await w.runtime.queue.idle();
 
-    const workflow = payload();
+    const workflow = await payload();
     expect(runGoing(workflow)).toBe(true);
     const html = summary(workflow);
     expect(html).toContain("paused 2");
@@ -77,14 +77,14 @@ describe("the summary of a skill-run workflow", () => {
 
   test("stopped: why, and Continue beside Run", async () => {
     await world();
-    updateSkill(w.db, "screenshot-ingestion", { maxSteps: 2 });
-    w.db.update(s.workflows).set({ approvedTree: { "screenshot-ingestion": 2, "ingest-screenshot": 1 } }).run();
+    await updateSkill(w.db, "screenshot-ingestion", { maxSteps: 2 });
+    await w.db.update(s.workflows).set({ approvedTree: { "screenshot-ingestion": 2, "ingest-screenshot": 1 } });
     w.model.scripts.set("screenshot-ingestion", (turn) =>
       turn.messages.at(-1)!.content.startsWith("This is your last turn") ? say("Out of steps.") : call("photos_fetch_screenshots", {}));
-    requestSkillRun(w.db, w.workflow, WINDOW, { now: NOW });
+    await requestSkillRun(w.db, await w.workflow(), WINDOW, { now: NOW });
     await w.runtime.queue.idle();
 
-    const html = summary(payload());
+    const html = summary(await payload());
     expect(html).toContain("This run stopped: it ran out of steps before finishing.");
     expect(html.match(/>Continue</g)).toHaveLength(2);
     expect(html).toContain("Kill run");
@@ -94,8 +94,8 @@ describe("the summary of a skill-run workflow", () => {
 describe("the skill tree", () => {
   test("an edited skill asks for approval, and offers it once every write has an answer", async () => {
     await world();
-    updateSkill(w.db, "ingest-screenshot", { instructions: "Look twice, then save it." });
-    const tree = payload().skill!;
+    await updateSkill(w.db, "ingest-screenshot", { instructions: "Look twice, then save it." });
+    const tree = (await payload()).skill!;
     const html = renderToStaticMarkup(<WorkflowSkillTree tree={tree} busy={false} onApprove={noop} />);
     expect(html).toContain("These skills need your approval before it runs.");
     expect(html).toContain("The skill ingest-screenshot has changed since it was approved.");
@@ -107,12 +107,12 @@ describe("the skill tree", () => {
 describe("the trace of a skill-run workflow", () => {
   test("the parent, its batch, the folded subagents, and what they were given", async () => {
     await world();
-    w.addScreenshot("shot-1", 2);
-    w.addScreenshot("shot-2", 1);
-    requestSkillRun(w.db, w.workflow, WINDOW, { now: NOW });
+    await w.addScreenshot("shot-1", 2);
+    await w.addScreenshot("shot-2", 1);
+    await requestSkillRun(w.db, await w.workflow(), WINDOW, { now: NOW });
     await w.runtime.queue.idle();
 
-    const workflow = payload();
+    const workflow = await payload();
     const html = renderToStaticMarkup(<TracePane workflow={workflow} run={workflow.executions[0]!} />);
     expect(html).toContain("screenshot-ingestion");
     expect(html).toContain("batch 1 · ingest-screenshot");
@@ -132,14 +132,14 @@ describe("what each subagent came back with", () => {
 
   test("a real run: each subagent's key, outcome and reason, on the trace", async () => {
     await world();
-    w.addScreenshot("shot-1", 2);
-    w.addScreenshot("shot-2", 1);
+    await w.addScreenshot("shot-1", 2);
+    await w.addScreenshot("shot-2", 1);
     w.model.scripts.set("ingest-screenshot", (turn) =>
       /uuid: shot-2/.test(turn.opening.content) ? call("submit_result", { outcome: "rejected", reason: "a settings screen" }) : childScript(turn));
-    requestSkillRun(w.db, w.workflow, WINDOW, { now: NOW });
+    await requestSkillRun(w.db, await w.workflow(), WINDOW, { now: NOW });
     await w.runtime.queue.idle();
 
-    const workflow = payload();
+    const workflow = await payload();
     const html = renderToStaticMarkup(<TracePane workflow={workflow} run={workflow.executions[0]!} />);
     expect(html).toContain("What each subagent came back with");
     expect(html).toContain("saved 1 · rejected 1");
@@ -205,11 +205,11 @@ describe("what each subagent came back with", () => {
 describe("the permission question's buttons", () => {
   test("wrap rather than run past the card", async () => {
     await world();
-    w.addScreenshot("shot-1");
-    requestSkillRun(w.db, w.workflow, WINDOW, { now: NOW });
-    revoke();
+    await w.addScreenshot("shot-1");
+    await requestSkillRun(w.db, await w.workflow(), WINDOW, { now: NOW });
+    await revoke();
     await w.runtime.queue.idle();
-    const html = summary(payload());
+    const html = summary(await payload());
     expect(html).toMatch(/<div style="display:flex;flex-wrap:wrap;[^"]*"><button[^>]*>Allow for this run<\/button>/);
   });
 });

@@ -1,14 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import {
   PromptInjectionDetectedError,
   PromptInjectionScreeningError,
   type Agent,
 } from "../core/engine";
 import { readOnly, renderBriefing, type ToolGroup } from "../core/toolGroups";
-import { createDb, runMigrations, type Db } from "../db";
+import { type Db } from "../db";
+import { createTestDb } from "../db/test";
 import * as s from "../db/schema";
 import { classifyScreenshots, photosGroup } from "./photos";
 
@@ -140,17 +138,16 @@ describe("classifyScreenshots", () => {
 // osxphotos and no Photos library at all — the same trick the classification
 // tests above play by injecting `describe`.
 describe("photosGroup", () => {
-  let dir: string;
   let db: Db;
+  let teardown: () => Promise<void>;
   let group: ToolGroup;
 
   /** A stored screenshot, with the entity row every domain table hangs off. */
-  function seedScreenshot(id: string, photosUuid: string): void {
+  async function seedScreenshot(id: string, photosUuid: string): Promise<void> {
     const capturedAt = new Date("2026-08-27T09:14:22.000Z");
-    db.insert(s.entities)
-      .values({ id, kind: "screenshot", createdAt: capturedAt, updatedAt: capturedAt })
-      .run();
-    db.insert(s.screenshots)
+    await db.insert(s.entities)
+      .values({ id, kind: "screenshot", createdAt: capturedAt, updatedAt: capturedAt });
+    await db.insert(s.screenshots)
       .values({
         id,
         photosUuid,
@@ -163,10 +160,9 @@ describe("photosGroup", () => {
         uti: "public.png",
         safetyState: "clean",
         ingestState: "ingested",
-      })
-      .run();
+      });
     const analysisId = `${id}-a1`;
-    db.insert(s.screenshotAnalyses)
+    await db.insert(s.screenshotAnalyses)
       .values({
         id: analysisId,
         screenshotId: id,
@@ -175,13 +171,11 @@ describe("photosGroup", () => {
         summary: "An invoice with one unmatched line.",
         ocrText: "Invoice 2291 · $2,140.00",
         createdAt: capturedAt,
-      })
-      .run();
-    db.insert(s.screenshotRegions)
-      .values({ id: `${analysisId}-r0`, analysisId, ordinal: 0, label: "Row 14", note: "no matching ledger line" })
-      .run();
+      });
+    await db.insert(s.screenshotRegions)
+      .values({ id: `${analysisId}-r0`, analysisId, ordinal: 0, label: "Row 14", note: "no matching ledger line" });
     // A superseded reading of the same picture: photos_read must ignore it.
-    db.insert(s.screenshotAnalyses)
+    await db.insert(s.screenshotAnalyses)
       .values({
         id: `${id}-a0`,
         screenshotId: id,
@@ -189,20 +183,18 @@ describe("photosGroup", () => {
         isCurrent: false,
         summary: "An earlier, worse reading.",
         createdAt: capturedAt,
-      })
-      .run();
+      });
   }
 
-  beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "photos-tools-"));
-    db = createDb(join(dir, "test.db"));
-    runMigrations(db);
+  beforeEach(async () => {
+    const t = await createTestDb("photos-tools");
+    db = t.db;
+    teardown = t.teardown;
     group = photosGroup({ db });
   });
 
-  afterEach(() => {
-    db.$client.close();
-    rmSync(dir, { recursive: true, force: true });
+  afterEach(async () => {
+    await teardown();
   });
 
   test("hands over both halves of a screenshot under one name", () => {
@@ -240,7 +232,7 @@ describe("photosGroup", () => {
   });
 
   test("photos_read answers with the current analysis and its regions", async () => {
-    seedScreenshot("shot-1", "UUID-1");
+    await seedScreenshot("shot-1", "UUID-1");
     const read = group.tools.find((tool) => tool.definition.function.name === "photos_read")!;
     const result = (await read.execute(read.schema.parse({ id: "shot-1" }))) as {
       photosUuid: string;
@@ -255,7 +247,7 @@ describe("photosGroup", () => {
   });
 
   test("photos_read takes the osxphotos uuid the library tool answers with", async () => {
-    seedScreenshot("shot-2", "UUID-2");
+    await seedScreenshot("shot-2", "UUID-2");
     const read = group.tools.find((tool) => tool.definition.function.name === "photos_read")!;
     const result = (await read.execute(read.schema.parse({ id: "UUID-2" }))) as { id: string };
     expect(result.id).toBe("shot-2");

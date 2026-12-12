@@ -164,7 +164,7 @@ export async function consumeScreenshot(
       // wait for the host, so an outage cannot exhaust the queue.
       await rawRun(
         db,
-        "UPDATE source_candidates SET status='failed',lease_until=?,retry_at=?,attempts=max(attempts-1,0) WHERE hash=?",
+        "UPDATE source_candidates SET status='failed',lease_until=?,retry_at=?,attempts=GREATEST(attempts-1,0) WHERE hash=?",
         [new Date(0), new Date(Date.now() + UNAVAILABLE_RETRY_MS), row.hash],
       );
       log.warn("Screenshot classification waiting on the model host; attempt not counted", {

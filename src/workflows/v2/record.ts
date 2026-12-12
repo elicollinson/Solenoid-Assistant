@@ -110,7 +110,7 @@ const waitWords = () => (PAUSE_TIMEOUT_MS === 60 * 60_000 ? "an hour" : plural(M
  */
 export async function recordRunChange(db: Db, run: HeadlessRun, previous: RunState | undefined): Promise<void> {
   const store = new DrizzleQueueStore(db);
-  const parent = run.role === "parent" ? run : await store.get(run.id);
+  const parent = run.role === "parent" ? run : await store.get(run.rootId);
   if (!parent) return;
   const children = await store.list({ rootId: parent.id, role: "child" });
   const now = new Date();
@@ -274,7 +274,7 @@ async function openPermissionQuestion(db: Db, parent: HeadlessRun, children: rea
           ;
         if (existing.state !== "open") {
           await t.update(s.actions).set({ invokedAt: null, invokedBy: null, invokeState: null }).where(eq(s.actions.decisionId, id));
-          clearSlot(t, id, "outcome");
+          await clearSlot(t, id, "outcome");
         }
         return;
       }
@@ -293,12 +293,12 @@ async function openPermissionQuestion(db: Db, parent: HeadlessRun, children: rea
           dueAt: new Date(now.getTime() + PAUSE_TIMEOUT_MS),
         })
         ;
-      writePairs(t, id, "effect", [
+      await writePairs(t, id, "effect", [
         ["Governed by", capability],
         ["Call", example.pause?.tool ?? ""],
         ["First waiting", `${example.skill} · ${example.key}`],
       ]);
-      narrate(t, id, "restraint", `Nothing has been written. Each subagent stopped before the call and will carry on from there when you answer. Unanswered for ${waitWords()}, they fail as not approved.`, now);
+      await narrate(t, id, "restraint", `Nothing has been written. Each subagent stopped before the call and will carry on from there when you answer. Unanswered for ${waitWords()}, they fail as not approved.`, now);
 
       const activityId = ulid(now.getTime());
       await t.insert(s.entities).values({ id: activityId, kind: "activity_item", createdAt: now, updatedAt: now });
@@ -403,7 +403,7 @@ async function dismissQuestions(db: Db, runId: string, now: Date): Promise<void>
     );
   for (const { id } of open) {
     if (!id.startsWith(`perm-${runId}-`)) continue;
-    settlePermissionQuestion(db, {
+    await settlePermissionQuestion(db, {
       runId,
       capability: id.slice(`perm-${runId}-`.length),
       state: "dismissed",

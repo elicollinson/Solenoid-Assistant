@@ -12,76 +12,75 @@
 // So the property under test is not "sync works". It is: A RESTART CHANGES
 // NOTHING. Everything below is a way of saying that.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { createDb, runMigrations, type Db } from "../db";
+import { type Db } from "../db";
+import { createTestDb } from "../db/test";
 import * as s from "../db/schema";
 import { loadWorkflow } from "../db/queries/workflows";
 import { describeDrift, syncWorkflowCatalog } from "./sync";
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "workflow-sync-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+beforeEach(async () => {
+  const t = await createTestDb("workflow-sync");
+  db = t.db;
+  teardown = t.teardown;
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
 });
 
-const scheduleFor = (slug: string) =>
-  db
+const scheduleFor = async (slug: string) => {
+  const [row] = await db
     .select({ rrule: s.workflowSchedules.rrule, label: s.workflowSchedules.label })
     .from(s.workflowSchedules)
     .innerJoin(s.workflows, eq(s.workflows.id, s.workflowSchedules.workflowId))
-    .where(eq(s.workflows.slug, slug))
-    .get();
+    .where(eq(s.workflows.slug, slug));
+  return row;
+};
 
-const idOf = (slug: string) =>
-  db.select({ id: s.workflows.id }).from(s.workflows).where(eq(s.workflows.slug, slug)).get()!.id;
+const idOf = async (slug: string) => {
+  const [row] = await db.select({ id: s.workflows.id }).from(s.workflows).where(eq(s.workflows.slug, slug));
+  return row!.id;
+};
 
 describe("seeding", () => {
-  test("puts the catalog in, and says nothing changed the second time", () => {
-    const first = syncWorkflowCatalog(db);
+  test("puts the catalog in, and says nothing changed the second time", async () => {
+    const first = await syncWorkflowCatalog(db);
     expect(first.added).toBeGreaterThan(0);
-    expect(syncWorkflowCatalog(db)).toEqual({ added: 0, updated: 0 });
+    expect(await syncWorkflowCatalog(db)).toEqual({ added: 0, updated: 0 });
   });
 
-  test("gives a workflow the catalog's schedule when it has none", () => {
-    syncWorkflowCatalog(db);
+  test("gives a workflow the catalog's schedule when it has none", async () => {
+    await syncWorkflowCatalog(db);
     // The catalog ships this one hourly.
-    expect(scheduleFor("log-monitoring")?.rrule).toBe("FREQ=HOURLY;BYMINUTE=0");
+    expect((await scheduleFor("log-monitoring"))?.rrule).toBe("FREQ=HOURLY;BYMINUTE=0");
   });
 
-  test("ships message-extraction unscheduled, and does not invent one", () => {
-    syncWorkflowCatalog(db);
-    expect(scheduleFor("message-extraction")).toBeUndefined();
+  test("ships message-extraction unscheduled, and does not invent one", async () => {
+    await syncWorkflowCatalog(db);
+    expect(await scheduleFor("message-extraction")).toBeUndefined();
   });
 });
 
 describe("what a restart must not do", () => {
   // The incident, exactly.
-  test("a schedule the agent added to an unscheduled workflow survives", () => {
-    syncWorkflowCatalog(db);
-    db.insert(s.workflowSchedules)
+  test("a schedule the agent added to an unscheduled workflow survives", async () => {
+    await syncWorkflowCatalog(db);
+    await db.insert(s.workflowSchedules)
       .values({
         id: "sched-agent-1",
-        workflowId: idOf("message-extraction"),
+        workflowId: await idOf("message-extraction"),
         rrule: "FREQ=DAILY;BYHOUR=3;BYMINUTE=0",
         label: "Daily, 03:00",
         enabled: true,
-      })
-      .run();
+      });
 
-    syncWorkflowCatalog(db);
+    await syncWorkflowCatalog(db);
 
-    expect(scheduleFor("message-extraction")).toEqual({
+    expect(await scheduleFor("message-extraction")).toEqual({
       rrule: "FREQ=DAILY;BYHOUR=3;BYMINUTE=0",
       label: "Daily, 03:00",
     });
@@ -90,36 +89,35 @@ describe("what a restart must not do", () => {
   // The other half of the same mistake: where the catalog HAS an opinion, it
   // used to win. A schedule moved through the screen is a decision, and the
   // catalog is a default — defaults do not overrule decisions.
-  test("a schedule moved away from the catalog's time stays moved", () => {
-    syncWorkflowCatalog(db);
-    db.update(s.workflowSchedules)
+  test("a schedule moved away from the catalog's time stays moved", async () => {
+    await syncWorkflowCatalog(db);
+    await db.update(s.workflowSchedules)
       .set({ rrule: "FREQ=DAILY;BYHOUR=5;BYMINUTE=30", label: "Daily, 05:30" })
-      .where(eq(s.workflowSchedules.workflowId, idOf("log-monitoring")))
-      .run();
+      .where(eq(s.workflowSchedules.workflowId, await idOf("log-monitoring")));
 
-    syncWorkflowCatalog(db);
+    await syncWorkflowCatalog(db);
 
-    expect(scheduleFor("log-monitoring")).toEqual({
+    expect(await scheduleFor("log-monitoring")).toEqual({
       rrule: "FREQ=DAILY;BYHOUR=5;BYMINUTE=30",
       label: "Daily, 05:30",
     });
   });
 
-  test("nor does it un-pause, re-enable, or forget the arguments", () => {
-    syncWorkflowCatalog(db);
-    const id = idOf("log-monitoring");
-    db.update(s.workflows).set({ pausedAt: new Date() }).where(eq(s.workflows.id, id)).run();
-    db.update(s.workflowSchedules)
+  test("nor does it un-pause, re-enable, or forget the arguments", async () => {
+    await syncWorkflowCatalog(db);
+    const id = await idOf("log-monitoring");
+    await db.update(s.workflows).set({ pausedAt: new Date() }).where(eq(s.workflows.id, id));
+    await db.update(s.workflowSchedules)
       .set({ enabled: false, args: { dryRun: true } })
-      .where(eq(s.workflowSchedules.workflowId, id))
-      .run();
+      .where(eq(s.workflowSchedules.workflowId, id));
 
-    syncWorkflowCatalog(db);
+    await syncWorkflowCatalog(db);
 
-    const after = db.select().from(s.workflowSchedules).where(eq(s.workflowSchedules.workflowId, id)).get();
+    const [after] = await db.select().from(s.workflowSchedules).where(eq(s.workflowSchedules.workflowId, id));
     expect(after?.enabled).toBe(false);
     expect(after?.args).toEqual({ dryRun: true });
-    expect(db.select().from(s.workflows).where(eq(s.workflows.id, id)).get()?.pausedAt).not.toBeNull();
+    const [paused] = await db.select().from(s.workflows).where(eq(s.workflows.id, id));
+    expect(paused?.pausedAt).not.toBeNull();
   });
 });
 
@@ -128,56 +126,54 @@ describe("what a restart must not do", () => {
 // a sync that never deletes has to be at peace with a rule the catalog no
 // longer mentions.
 describe("a permission the catalog used to ship", () => {
-  const rules = () =>
-    db
+  const rules = async () =>
+    await db
       .select({ capability: s.workflowPermissions.capability, mode: s.workflowPermissions.mode, retiredAt: s.workflowPermissions.retiredAt })
       .from(s.workflowPermissions)
-      .where(eq(s.workflowPermissions.workflowId, idOf("screenshot-ingestion")))
-      .all();
+      .where(eq(s.workflowPermissions.workflowId, await idOf("screenshot-ingestion")));
 
-  test("is no longer seeded", () => {
-    syncWorkflowCatalog(db);
-    expect(rules().map((r) => r.capability)).toEqual(["collections.write"]);
+  test("is no longer seeded", async () => {
+    await syncWorkflowCatalog(db);
+    expect((await rules()).map((r) => r.capability)).toEqual(["collections.write"]);
   });
 
-  test("is left exactly as it was when it is already there, live or retired", () => {
-    syncWorkflowCatalog(db);
-    const workflowId = idOf("screenshot-ingestion");
+  test("is left exactly as it was when it is already there, live or retired", async () => {
+    await syncWorkflowCatalog(db);
+    const workflowId = await idOf("screenshot-ingestion");
     const retiredAt = new Date("2026-11-01T00:00:00Z");
-    db.insert(s.workflowPermissions)
+    await db.insert(s.workflowPermissions)
       .values([
         { id: "old-tavily-retired", workflowId, capability: "tavily.write", mode: "ask", createdAt: retiredAt, createdBy: "user", retiredAt },
         { id: "old-tavily-live", workflowId, capability: "tavily.write", mode: "allow", createdAt: retiredAt, createdBy: "agent" },
-      ])
-      .run();
-    const before = rules();
+      ]);
+    const before = await rules();
 
-    expect(syncWorkflowCatalog(db)).toEqual({ added: 0, updated: 0 });
-    expect(rules()).toEqual(before);
+    expect(await syncWorkflowCatalog(db)).toEqual({ added: 0, updated: 0 });
+    expect(await rules()).toEqual(before);
 
     // And the screen still draws it, as a rule nothing in this build checks.
-    const drawn = loadWorkflow(db, "screenshot-ingestion")!.permissions.find((p) => p.capability === "tavily.write");
+    const drawn = (await loadWorkflow(db, "screenshot-ingestion"))!.permissions.find((p) => p.capability === "tavily.write");
     expect(drawn).toMatchObject({ label: "Tavily Write", tools: [], mode: "allow", scope: "workflow" });
   });
 });
 
 describe("describeDrift", () => {
-  test("names what has never been seeded, so boot can say so", () => {
-    const drift = describeDrift(db, () => true);
+  test("names what has never been seeded, so boot can say so", async () => {
+    const drift = await describeDrift(db, () => true);
     expect(drift.unseeded).toContain("message-extraction");
     expect(drift.unrunnable).toEqual([]);
   });
 
-  test("names a live schedule with no skill behind it — the silent kind of broken", () => {
-    syncWorkflowCatalog(db);
-    expect(describeDrift(db, () => false).unrunnable).toContain("log-monitoring");
-    expect(describeDrift(db, () => true).unrunnable).toEqual([]);
+  test("names a live schedule with no skill behind it — the silent kind of broken", async () => {
+    await syncWorkflowCatalog(db);
+    expect((await describeDrift(db, () => false)).unrunnable).toContain("log-monitoring");
+    expect((await describeDrift(db, () => true)).unrunnable).toEqual([]);
   });
 
-  test("looks and does not touch", () => {
-    syncWorkflowCatalog(db);
-    const before = db.select().from(s.workflowSchedules).all();
-    describeDrift(db, () => false);
-    expect(db.select().from(s.workflowSchedules).all()).toEqual(before);
+  test("looks and does not touch", async () => {
+    await syncWorkflowCatalog(db);
+    const before = await db.select().from(s.workflowSchedules);
+    await describeDrift(db, () => false);
+    expect(await db.select().from(s.workflowSchedules)).toEqual(before);
   });
 });

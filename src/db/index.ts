@@ -3,10 +3,8 @@
 // Postgres via Bun's built-in SQL client (drizzle-orm/bun-sql). Connections
 // are lazy: the client connects on the first query and the connection pool is
 // the driver's. Migrations are applied explicitly at boot by the server, the
-// worker and the migrate script — getDb() only opens the handle, so boot code
-// must `await initDb()` (or the server must await its own migration step)
-// before serving. The worker pauses and resumes around database outages via
-// the same init path.
+// worker and the migrate script (`await runMigrations(getDb())`) — getDb()
+// only opens the handle.
 import { SQL } from "bun";
 import { drizzle, type BunSQLDatabase } from "drizzle-orm/bun-sql";
 import { migrate } from "drizzle-orm/bun-sql/migrator";
@@ -21,15 +19,39 @@ export const DEFAULT_DATABASE_URL =
   process.env.DATABASE_URL ?? "postgres://postgres:postgres@localhost:5432/solenoid";
 const MIGRATIONS_FOLDER = "./drizzle";
 
-/** Open a connection handle. The connection opens lazily on first query. */
-export function openDb(url: string = DEFAULT_DATABASE_URL): Db {
-  const client = new SQL(url);
+/**
+ * Open a connection handle. The connection opens lazily on first query.
+ * `searchPath` is sent as a startup parameter, so every pooled connection gets
+ * it (dbproxy forwards it); the tests use it to work in a schema of their own.
+ */
+export function openDb(url: string = DEFAULT_DATABASE_URL, opts: { searchPath?: string; max?: number } = {}): Db {
+  const client = new SQL(url, {
+    ...(opts.searchPath ? { connection: { search_path: opts.searchPath } } : {}),
+    ...(opts.max ? { max: opts.max } : {}),
+  });
   return drizzle({ client, schema, casing: "snake_case" }) as Db;
 }
 
-/** Apply every pending migration. Safe to call on every boot. */
+/**
+ * Apply every pending migration. Safe to call on every boot. The migration
+ * SQL names no schema, so it lands in the connection's current schema, and the
+ * applied-migrations table is kept there with it: `public` for the
+ * application, and a schema of its own for each test file.
+ */
 export async function runMigrations(db: Db, folder: string = MIGRATIONS_FOLDER): Promise<void> {
-  await migrate(db, { migrationsFolder: folder });
+  // The server and the worker both migrate at boot and may start together.
+  // A session lock, held on a connection of its own, makes the second wait
+  // for the first and then find nothing left to apply.
+  const lock = await db.$client.reserve();
+  try {
+    const [row] = (await lock.unsafe(
+      "SELECT current_schema() AS schema, pg_advisory_lock(hashtext('solenoid-migrate:' || current_schema())) AS locked",
+    )) as { schema: string }[];
+    await migrate(db, { migrationsFolder: folder, migrationsSchema: row!.schema });
+  } finally {
+    await lock.unsafe("SELECT pg_advisory_unlock(hashtext('solenoid-migrate:' || current_schema()))").catch(() => {});
+    lock.release();
+  }
 }
 
 /** A migrated database, ready to use. The normal entry point. */

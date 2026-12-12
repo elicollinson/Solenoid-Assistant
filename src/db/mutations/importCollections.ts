@@ -1,5 +1,6 @@
 // Offline adapter for the saved historical collection snapshot. No network access.
 import { z } from "zod";
+import { sameJson } from "../../utils/sameJson";
 import { and, eq } from "drizzle-orm";
 import { ulid, type Db } from "../index";
 import * as s from "../schema";
@@ -28,7 +29,7 @@ export async function importCollectionSnapshot(db: Db, raw: unknown): Promise<{ 
       const page = entry.page;
       const receipt = (await tx.select().from(s.collectionImports).where(eq(s.collectionImports.pageId, page.id)))[0];
       if (receipt) {
-        if (JSON.stringify(receipt.payload) !== JSON.stringify(entry)) throw new Error(`Previously imported Notion page ${page.id} differs from this snapshot; import rolled back`);
+        if (!sameJson(receipt.payload, entry)) throw new Error(`Previously imported Notion page ${page.id} differs from this snapshot; import rolled back`);
         skipped++;
         continue;
       }
@@ -62,7 +63,7 @@ export async function importCollectionSnapshot(db: Db, raw: unknown): Promise<{ 
     await Promise.all(
       snapshot.records.map(async (entry) => {
         const stored = (await db.select().from(s.collectionImports).where(eq(s.collectionImports.pageId, entry.page.id)))[0];
-        return stored && JSON.stringify(stored.payload) === JSON.stringify(entry);
+        return stored && sameJson(stored.payload, entry);
       }),
     )
   ).filter(Boolean).length;

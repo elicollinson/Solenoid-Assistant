@@ -31,7 +31,7 @@ migrations.ok(`migrated ${url} - ${tables?.n ?? 0} tables, ${views?.n ?? 0} view
   pingOk: health.ok,
   pingError: health.error,
 });
-db.$client.close();
+await db.$client.close();
 
 await flushLogs();
 await shutdownLogging();

@@ -72,8 +72,14 @@ export class DrizzleQueueStore implements QueueStore {
   async insert(runs: readonly NewRun[]): Promise<void> {
     if (!runs.length) return;
     const at = this.now();
+    // Runs queued together share the clock's reading, and the lists and the
+    // claim are first in, first out. SQLite broke the tie on rowid; here each
+    // run of one insert sits a microsecond after the one before it, which
+    // orders them in the column and reads back as the same millisecond.
+    const base = at.toISOString();
     await this.db.transaction(async (tx) => {
-      for (const run of runs) {
+      for (const [i, run] of runs.entries()) {
+        const queuedAt = i === 0 ? at : sql<Date>`${base}::timestamptz + ${i} * interval '1 microsecond'`;
         await tx.insert(s.agentRuns)
           .values({
             id: run.id,
@@ -88,7 +94,7 @@ export class DrizzleQueueStore implements QueueStore {
             items: [...run.items],
             state: "queued",
             attempts: run.attempts ?? 0,
-            createdAt: at,
+            createdAt: queuedAt,
             updatedAt: at,
           })
           ;
@@ -280,7 +286,7 @@ export class DrizzleScratchStore implements ScratchStore {
       .onConflictDoUpdate({
         target: s.scratchContent.id,
         set: {
-          private: sql`max(${s.scratchContent.private}, excluded.private)`,
+          private: sql`(${s.scratchContent.private} OR excluded.private)`,
           rootId: sql`coalesce(excluded.root_id, ${s.scratchContent.rootId})`,
         },
       })

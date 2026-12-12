@@ -3,11 +3,9 @@
 // renamed on the server or a prop dropped in the kit fails here rather than in
 // a browser.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { createDb, runMigrations, type Db } from "../../../src/db";
+import { type Db } from "../../../src/db";
+import { createTestDb } from "../../../src/db/test";
 import { loadHome, type HomePayload } from "../../../src/db/queries/home";
 import { loadActivity, type ActivityPage } from "../../../src/db/queries/activity";
 import type { Paged } from "./api";
@@ -19,7 +17,7 @@ import { AgentAside } from "./AgentAside";
 import { AgentRail, RAIL_SHAPE } from "./AgentRail";
 import { withoutResolved } from "./settle";
 
-let dir: string;
+let teardown: () => Promise<void>;
 let db: Db;
 let home: HomePayload;
 let page: ActivityPage;
@@ -39,15 +37,15 @@ const MORNING = zonedTime(2026, 8, 25, 9, 20);
 const NOTHING = new Set<string>();
 const noop = () => {};
 
-beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "solenoid-render-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  seedDesignFixtures(db, { now: MORNING });
+beforeAll(async () => {
+  const t = await createTestDb("home-render");
+  db = t.db;
+  teardown = t.teardown;
+  await seedDesignFixtures(db, { now: MORNING });
   // The aside's third section is the newest open suggestion. The seed writes no
   // recommendations — that table is the agent's to fill at runtime — so one is
   // written here the way the agent writes it.
-  proposeRecommendation(
+  await proposeRecommendation(
     db,
     {
       title: "Move the Thursday standup to Friday",
@@ -58,13 +56,12 @@ beforeAll(() => {
     },
     MORNING,
   );
-  home = loadHome(db, MORNING);
-  page = loadActivity(db, { now: MORNING });
+  home = await loadHome(db, MORNING);
+  page = await loadActivity(db, { now: MORNING });
 });
 
-afterAll(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterAll(async () => {
+  await teardown();
 });
 
 describe("the activity feed renders what the design draws", () => {

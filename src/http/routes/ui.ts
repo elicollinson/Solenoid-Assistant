@@ -95,9 +95,9 @@ export function createUiRoutes(
     })
     .get(
       "/api/activity",
-      ({ query, set }) => {
+      async ({ query, set }) => {
         try {
-          return loadActivity(resolveDb(), {
+          return await loadActivity(resolveDb(), {
             before: query.before,
             limit: query.limit,
             filter: query.filter,
@@ -121,9 +121,9 @@ export function createUiRoutes(
     )
     .get(
       "/api/activity/repeat",
-      ({ query, set }) => {
+      async ({ query, set }) => {
         try {
-          return loadActivityRepeat(resolveDb(), query);
+          return await loadActivityRepeat(resolveDb(), query);
         } catch (error) {
           if (error instanceof BadCursorError) {
             set.status = 400;
@@ -144,8 +144,8 @@ export function createUiRoutes(
     )
     .get(
       "/api/activity/:id/tool-calls",
-      ({ params, set }) => {
-        const calls = loadActivityToolCalls(resolveDb(), params.id);
+      async ({ params, set }) => {
+        const calls = await loadActivityToolCalls(resolveDb(), params.id);
         if (!calls) {
           set.status = 404;
           return { error: `No feed entry ${params.id}` };
@@ -159,9 +159,9 @@ export function createUiRoutes(
     )
     .post(
       "/api/activity/repeat/dismiss",
-      ({ body, set }) => {
+      async ({ body, set }) => {
         try {
-          return { dismissed: dismissActivityRepeat(resolveDb(), body.from, body.through) };
+          return { dismissed: await dismissActivityRepeat(resolveDb(), body.from, body.through) };
         } catch (error) {
           if (error instanceof BadCursorError) {
             set.status = 400;
@@ -383,9 +383,9 @@ export function createUiRoutes(
     )
     .post(
       "/api/workflows/:slug/pause",
-      ({ params, body, set }) => {
+      async ({ params, body, set }) => {
         try {
-          setWorkflowPaused(resolveDb(), params.slug, body.paused);
+          await setWorkflowPaused(resolveDb(), params.slug, body.paused);
           return { paused: body.paused };
         } catch (error) {
           if (error instanceof NoSuchWorkflowError) {
@@ -409,9 +409,9 @@ export function createUiRoutes(
     )
     .put(
       "/api/workflows/:slug/instructions",
-      ({ params, body, set }) => {
+      async ({ params, body, set }) => {
         try {
-          setWorkflowInstructions(resolveDb(), params.slug, body.text);
+          await setWorkflowInstructions(resolveDb(), params.slug, body.text);
           return { text: body.text.trim() || null };
         } catch (error) {
           if (error instanceof NoSuchWorkflowError) {
@@ -440,7 +440,7 @@ export function createUiRoutes(
       async ({ params, body, set }) => {
         try {
           const db = resolveDb();
-          grantWorkflowPermission(db, params.slug, {
+          await grantWorkflowPermission(db, params.slug, {
             capability: body.capability,
             mode: body.mode,
             by: "user",
@@ -474,8 +474,8 @@ export function createUiRoutes(
     })
     .get(
       "/api/reminders/:id",
-      ({ params, set }) => {
-        const detail = loadReminder(resolveDb(), params.id);
+      async ({ params, set }) => {
+        const detail = await loadReminder(resolveDb(), params.id);
         if (!detail) {
           set.status = 404;
           return { error: `No reminder with id ${params.id}` };
@@ -492,8 +492,8 @@ export function createUiRoutes(
     })
     .get(
       "/api/recommendations/:id",
-      ({ params, set }) => {
-        const detail = loadRecommendation(resolveDb(), params.id);
+      async ({ params, set }) => {
+        const detail = await loadRecommendation(resolveDb(), params.id);
         if (!detail) {
           set.status = 404;
           return { error: `No recommendation with id ${params.id}` };
@@ -557,9 +557,9 @@ export function createUiRoutes(
     )
     .post(
       "/api/recommendations/:id/answer",
-      ({ params, body, set }) => {
+      async ({ params, body, set }) => {
         try {
-          answerRecommendation(resolveDb(), params.id, body.stance, { by: "user" });
+          await answerRecommendation(resolveDb(), params.id, body.stance, { by: "user" });
           return { status: body.stance };
         } catch (error) {
           if (error instanceof NoSuchRecommendationError) {
@@ -595,8 +595,8 @@ export function createUiRoutes(
     })
     .get(
       "/api/calendar/:id",
-      ({ params, set }) => {
-        const detail = loadCalendarItem(resolveDb(), params.id);
+      async ({ params, set }) => {
+        const detail = await loadCalendarItem(resolveDb(), params.id);
         if (!detail) {
           set.status = 404;
           return { error: `Nothing on the calendar with id ${params.id}` };
@@ -621,7 +621,7 @@ export function createUiRoutes(
       async ({ params, set }) => {
         const db = resolveDb();
         await refreshKnowledge(db);
-        const detail = loadKnowledgeObject(db, params.id);
+        const detail = await loadKnowledgeObject(db, params.id);
         if (!detail) {
           set.status = 404;
           return { error: `No memory with id ${params.id}` };

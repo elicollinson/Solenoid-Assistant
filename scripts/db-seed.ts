@@ -18,4 +18,4 @@ console.log(
     `${result.evidence} evidence links`,
 );
 
-db.$client.close();
+await db.$client.close();

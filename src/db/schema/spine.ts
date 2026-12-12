@@ -2,7 +2,7 @@
 // shape — prose, key/value meta, a history timeline, typed edges — so it is
 // modelled once here rather than as columns on ten tables.
 import { sql } from "drizzle-orm";
-import { boolean, check, index, integer, real, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
+import { boolean, check, index, integer, pgTable, text, uniqueIndex, doublePrecision } from "drizzle-orm/pg-core";
 import { ACTOR, AUTHOR, SCREEN, SURFACE, inList, json, ts, tsReq } from "./_shared";
 import { entities, entityRef, entityRefNull } from "./entities";
 
@@ -170,7 +170,7 @@ export const evidenceLinks = pgTable("evidence_links", {
   pinRefId: text(),
   /** Which analysis version was on screen when the agent acted. */
   analysisId: text(),
-  relevance: real(),
+  relevance: doublePrecision(),
   addedBy: text({ enum: ["agent", "user"] as const }).notNull().default("agent"),
   addedAt: tsReq(),
 }, (t) => [
@@ -191,8 +191,8 @@ export const safetyScreenings = pgTable("safety_screenings", {
   screenedAt: tsReq(),
   screener: text({ enum: SCREENER }).notNull(),
   model: text(),
-  score: real(),
-  threshold: real(),
+  score: doublePrecision(),
+  threshold: doublePrecision(),
   flagged: boolean().notNull().default(false),
   concern: text(),
   chunkCount: integer(),

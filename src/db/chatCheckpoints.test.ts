@@ -12,9 +12,6 @@
 //    relational blocking & deferred approvals (and `yoursOnly` workflow exclusion).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { Message } from "@ag-ui/core";
 import { eq } from "drizzle-orm";
 import {
@@ -27,7 +24,9 @@ import {
   type ApprovalChoice,
   type CreateApprovalInput,
 } from "@elicollinson/solenoid-security";
-import { createDb, runMigrations, ulid, type Db } from "./index";
+import { ulid, type Db } from "./index";
+import { createTestDb } from "./test";
+import { rawAll } from "./raw";
 import * as s from "./schema";
 import { DrizzleApprovalStore, DrizzleCheckpointStore } from "./chatCheckpoints";
 import { markConversationVoiceInvoked, startConversation } from "./mutations/chat";
@@ -49,18 +48,17 @@ function makeChoices(affirmId = ulid(), declineId = ulid()): ApprovalChoice[] {
   ];
 }
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "chat-checkpoints-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+beforeEach(async () => {
+  const t = await createTestDb("chat-checkpoints");
+  db = t.db;
+  teardown = t.teardown;
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
 });
 
 // ---------------------------------------------------------------------------
@@ -68,37 +66,21 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe("chat checkpoint schema integrity", () => {
-  test("migrations create chat_sessions and chat_checkpoints as STRICT SQLite tables", () => {
-    const tables = db.$client
-      .query<{ name: string; type: string; strict: number }, []>(`PRAGMA table_list`)
-      .all()
-      .filter(
-        (t) =>
-          t.type === "table" &&
-          !t.name.startsWith("sqlite_") &&
-          !t.name.startsWith("__drizzle") &&
-          !t.name.startsWith("search_"),
-      );
+  test("migrations create chat_sessions and chat_checkpoints tables", async () => {
+    const tables = await rawAll<{ name: string }>(db, `SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'public'`);
 
     const byName = new Map(tables.map((t) => [t.name, t]));
     expect(byName.get("chat_sessions")).toBeDefined();
-    expect(byName.get("chat_sessions")?.strict).toBe(1);
     expect(byName.get("chat_checkpoints")).toBeDefined();
-    expect(byName.get("chat_checkpoints")?.strict).toBe(1);
-
-    // Every relational table in the migrated database must remain STRICT.
-    const loose = tables.filter((t) => t.strict !== 1).map((t) => t.name);
-    expect(loose).toEqual([]);
   });
 
-  test("foreign keys are enabled so chat_checkpoints cascades on session delete", () => {
-    const [fk] = db.$client.query<{ foreign_keys: number }, []>(`PRAGMA foreign_keys`).all();
-    expect(fk?.foreign_keys).toBe(1);
-
-    const fks = db.$client
-      .query<{ table: string; on_delete: string }, []>(`PRAGMA foreign_key_list('chat_checkpoints')`)
-      .all();
-    expect(fks.some((row) => row.table === "chat_sessions" && row.on_delete.toUpperCase() === "CASCADE")).toBe(true);
+  test("foreign keys are enabled so chat_checkpoints cascades on session delete", async () => {
+    const fks = await rawAll<{ referenced_table: string; on_delete: string }>(db,
+      `SELECT confrelid::regclass::text AS referenced_table, confdeltype AS on_delete
+         FROM pg_constraint c
+         JOIN pg_class r ON r.oid = c.conrelid
+        WHERE r.relname = 'chat_checkpoints' AND c.contype = 'f'`);
+    expect(fks.some((row) => row.referenced_table === "chat_sessions" && row.on_delete.toUpperCase() === "C")).toBe(true);
   });
 });
 
@@ -353,7 +335,7 @@ describe("DrizzleCheckpointStore", () => {
     });
 
     const updated = await store.renameDevice(DEVICE_A.id, "home-studio", DEVICE_A.name);
-    expect(updated).toBe(2);
+    expect(Number(updated)).toBe(2);
 
     const s1 = await store.load("dev-sess-1");
     expect(s1?.session.originDeviceName).toBe("home-studio");
@@ -446,22 +428,18 @@ describe("DrizzleCheckpointStore", () => {
     const wfId = ulid();
     const runId = ulid();
     const transcriptId = ulid();
-    db.insert(s.entities)
+    await db.insert(s.entities)
       .values([
         { id: wfId, kind: "workflow", createdAt: now, updatedAt: now },
         { id: runId, kind: "workflow_run", createdAt: now, updatedAt: now },
         { id: transcriptId, kind: "conversation", createdAt: now, updatedAt: now },
-      ])
-      .run();
-    db.insert(s.workflows)
-      .values({ id: wfId, slug: "drill-wf", name: "Drill WF", triggerKind: "on_demand", createdAt: now })
-      .run();
-    db.insert(s.conversations)
-      .values({ id: transcriptId, channel: "agent_chat", title: "drill-wf · run 1", startedAt: now, lastMessageAt: now })
-      .run();
-    db.insert(s.workflowRuns)
-      .values({ id: runId, workflowId: wfId, ordinal: 1, trigger: "manual", state: "running", startedAt: now, transcriptConversationId: transcriptId })
-      .run();
+      ]);
+    await db.insert(s.workflows)
+      .values({ id: wfId, slug: "drill-wf", name: "Drill WF", triggerKind: "on_demand", createdAt: now });
+    await db.insert(s.conversations)
+      .values({ id: transcriptId, channel: "agent_chat", title: "drill-wf · run 1", startedAt: now, lastMessageAt: now });
+    await db.insert(s.workflowRuns)
+      .values({ id: runId, workflowId: wfId, ordinal: 1, trigger: "manual", state: "running", startedAt: now, transcriptConversationId: transcriptId });
 
     // A child killed after its write committed: the worker must see it still running.
     await store.save({
@@ -473,7 +451,7 @@ describe("DrizzleCheckpointStore", () => {
       transcript: [{ role: "user", content: "Saved, then killed" }],
       thread: [],
     });
-    db.insert(s.agentRuns)
+    await db.insert(s.agentRuns)
       .values({
         id: ulid(),
         role: "child",
@@ -486,8 +464,7 @@ describe("DrizzleCheckpointStore", () => {
         sessionId: "child-committed",
         createdAt: now,
         updatedAt: now,
-      })
-      .run();
+      });
     await store.save({
       sessionId: "chat-orphan",
       status: "running",
@@ -533,10 +510,9 @@ describe("DrizzleCheckpointStore", () => {
     await store.delete(sessionId);
 
     expect(await store.load(sessionId)).toBeUndefined();
-    const remaining = db.$client
-      .query<{ n: number }, [string]>(`SELECT count(*) as n FROM chat_checkpoints WHERE session_id = ?1`)
-      .get(sessionId);
-    expect(remaining?.n).toBe(0);
+    const remaining = await rawAll<{ n: number }>(db, `SELECT count(*)::int AS n FROM chat_checkpoints WHERE session_id = ?`, [sessionId]);
+    const remainingRow = remaining[0] ?? null;
+    expect(remainingRow?.n).toBe(0);
 
     await store.close();
   });
@@ -548,7 +524,7 @@ describe("DrizzleCheckpointStore", () => {
 
 describe("DrizzleApprovalStore", () => {
   test("creates blocking relational decisions + actions, resolves opaque choiceId, settles atomically, and appends execution outcome", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const store = new DrizzleApprovalStore(db);
     const affirmId = ulid();
     const declineId = ulid();
@@ -582,14 +558,14 @@ describe("DrizzleApprovalStore", () => {
     expect(created.outcome).toBeNull();
 
     // Relational rows exist in `decisions` and `actions`.
-    const decisionRow = db.select().from(s.decisions).where(eq(s.decisions.id, created.id)).get();
+    const decisionRow = (await db.select().from(s.decisions).where(eq(s.decisions.id, created.id)).limit(1))[0];
     expect(decisionRow).toMatchObject({
       id: created.id,
       subjectId: conversationId,
       state: "open",
       blocking: true,
     });
-    const actionRows = db.select().from(s.actions).where(eq(s.actions.decisionId, created.id)).all();
+    const actionRows = await db.select().from(s.actions).where(eq(s.actions.decisionId, created.id));
     expect(actionRows).toHaveLength(2);
 
     // Lookup by exact ID and opaque choiceId.
@@ -614,7 +590,7 @@ describe("DrizzleApprovalStore", () => {
     expect(settled.chosenId).toBe(affirmId);
     expect(settled.settledNote).toContain('You said "Go ahead"');
 
-    const decisionAfterSettle = db.select().from(s.decisions).where(eq(s.decisions.id, created.id)).get();
+    const decisionAfterSettle = (await db.select().from(s.decisions).where(eq(s.decisions.id, created.id)).limit(1))[0];
     expect(decisionAfterSettle).toMatchObject({
       state: "resolved",
       chosenActionId: affirmId,
@@ -642,11 +618,10 @@ describe("DrizzleApprovalStore", () => {
     expect(executed.settledNote).toContain('You said "Go ahead"');
     expect(executed.settledNote).toContain("reminders.create ran and finished.");
 
-    const outcomeNarratives = db
+    const outcomeNarratives = (await db
       .select({ text: s.narratives.text })
       .from(s.narratives)
-      .where(eq(s.narratives.subjectId, created.id))
-      .all()
+      .where(eq(s.narratives.subjectId, created.id)))
       .map((r) => r.text)
       .join(" ");
     expect(outcomeNarratives).toContain('You said "Go ahead"');
@@ -654,7 +629,7 @@ describe("DrizzleApprovalStore", () => {
   });
 
   test("creates deferred approval with decisions, tool_call action, and activity_items feed row", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const store = new DrizzleApprovalStore(db);
     const affirmId = ulid();
     const declineId = ulid();
@@ -681,7 +656,7 @@ describe("DrizzleApprovalStore", () => {
     expect(record.mode).toBe("deferred");
     expect(record.status).toBe("open");
 
-    const decisionRow = db.select().from(s.decisions).where(eq(s.decisions.id, record.id)).get();
+    const decisionRow = (await db.select().from(s.decisions).where(eq(s.decisions.id, record.id)).limit(1))[0];
     expect(decisionRow).toMatchObject({
       id: record.id,
       subjectId: conversationId,
@@ -689,12 +664,12 @@ describe("DrizzleApprovalStore", () => {
       blocking: false,
     });
 
-    const affirmAction = db.select().from(s.actions).where(eq(s.actions.id, affirmId)).get();
+    const affirmAction = (await db.select().from(s.actions).where(eq(s.actions.id, affirmId)).limit(1))[0];
     expect(affirmAction).toBeDefined();
     expect(affirmAction?.decisionId).toBe(record.id);
     expect(affirmAction?.effectKind).toBe("tool_call");
 
-    const feedItem = db.select().from(s.activityItems).where(eq(s.activityItems.decisionId, record.id)).get();
+    const feedItem = (await db.select().from(s.activityItems).where(eq(s.activityItems.decisionId, record.id)).limit(1))[0];
     expect(feedItem).toBeDefined();
     expect(feedItem?.state).toBe("attention");
 
@@ -705,7 +680,7 @@ describe("DrizzleApprovalStore", () => {
   });
 
   test("settle records expired state and timeout resolver", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const store = new DrizzleApprovalStore(db);
 
     const record = await store.create({
@@ -730,7 +705,7 @@ describe("DrizzleApprovalStore", () => {
     expect(settled.status).toBe("expired");
     expect(settled.outcome).toBe("expired");
 
-    const decisionRow = db.select().from(s.decisions).where(eq(s.decisions.id, record.id)).get();
+    const decisionRow = (await db.select().from(s.decisions).where(eq(s.decisions.id, record.id)).limit(1))[0];
     expect(decisionRow).toMatchObject({ state: "expired", resolvedBy: "timeout" });
 
     await expect(
@@ -744,33 +719,30 @@ describe("DrizzleApprovalStore", () => {
 // ---------------------------------------------------------------------------
 
 describe("checkpoint-backed surface hydration", () => {
-  test("baseline: loadConversations excludes workflow_runs.transcript_conversation_id via yoursOnly", () => {
+  test("baseline: loadConversations excludes workflow_runs.transcript_conversation_id via yoursOnly", async () => {
     const now = new Date("2026-08-25T14:00:00Z");
-    const userChatId = startConversation(db, now);
+    const userChatId = await startConversation(db, now);
 
     const wfId = ulid();
     const runId = ulid();
     const runTranscriptId = ulid();
-    db.insert(s.entities)
+    await db.insert(s.entities)
       .values([
         { id: wfId, kind: "workflow", createdAt: now, updatedAt: now },
         { id: runId, kind: "workflow_run", createdAt: now, updatedAt: now },
         { id: runTranscriptId, kind: "conversation", createdAt: now, updatedAt: now },
-      ])
-      .run();
-    db.insert(s.workflows)
-      .values({ id: wfId, slug: "baseline-wf", name: "Baseline WF", triggerKind: "on_demand", createdAt: now })
-      .run();
-    db.insert(s.conversations)
+      ]);
+    await db.insert(s.workflows)
+      .values({ id: wfId, slug: "baseline-wf", name: "Baseline WF", triggerKind: "on_demand", createdAt: now });
+    await db.insert(s.conversations)
       .values({
         id: runTranscriptId,
         channel: "agent_chat",
         title: "baseline-wf · run 1",
         startedAt: now,
         lastMessageAt: now,
-      })
-      .run();
-    db.insert(s.workflowRuns)
+      });
+    await db.insert(s.workflowRuns)
       .values({
         id: runId,
         workflowId: wfId,
@@ -779,16 +751,15 @@ describe("checkpoint-backed surface hydration", () => {
         state: "done",
         startedAt: now,
         transcriptConversationId: runTranscriptId,
-      })
-      .run();
+      });
 
-    const list = loadConversations(db, now);
+    const list = await loadConversations(db, now);
     expect(list.conversations.map((c) => c.id)).toEqual([userChatId]);
   });
 
   test("loadChat hydrates full tool calls, ×N toolSummary, opened group note, voice source badge, and blocking + deferred approvals", async () => {
     const now = new Date("2026-08-25T14:00:00Z");
-    const conversationId = startConversation(db, now);
+    const conversationId = await startConversation(db, now);
     const checkpointStore = new DrizzleCheckpointStore(db);
     const approvalStore = new DrizzleApprovalStore(db);
 
@@ -966,7 +937,7 @@ describe("checkpoint-backed surface hydration", () => {
       },
     });
 
-    const chat = loadChat(db, conversationId, now);
+    const chat = await loadChat(db, conversationId, now);
 
     // Turn 1 agent response has FULL hydrated calls (no longer empty on reload!), ×2 collapse, and opened group note.
     const toolTurn = chat.turns.find((t) => t.by === "agent" && t.body.includes("Nothing urgent"));
@@ -1018,8 +989,8 @@ describe("checkpoint-backed surface hydration", () => {
     const approvalStore = new DrizzleApprovalStore(db);
 
     // 1. Checkpoint-backed chat with voice + open blocking approval (attention state).
-    const chatA = startConversation(db, new Date("2026-08-25T13:50:00Z"));
-    markConversationVoiceInvoked(db, chatA, "models/gemini-3.8-live-extended-thinking");
+    const chatA = await startConversation(db, new Date("2026-08-25T13:50:00Z"));
+    await markConversationVoiceInvoked(db, chatA, "models/gemini-3.8-live-extended-thinking");
     await checkpointStore.save({
       sessionId: chatA,
       title: "Can the Latham review move to…",
@@ -1053,26 +1024,23 @@ describe("checkpoint-backed surface hydration", () => {
     const wfId = ulid();
     const runId = ulid();
     const runTranscriptConvId = ulid();
-    db.insert(s.entities)
+    await db.insert(s.entities)
       .values([
         { id: wfId, kind: "workflow", createdAt: now, updatedAt: now },
         { id: runId, kind: "workflow_run", createdAt: now, updatedAt: now },
         { id: runTranscriptConvId, kind: "conversation", createdAt: now, updatedAt: now },
-      ])
-      .run();
-    db.insert(s.workflows)
-      .values({ id: wfId, slug: "contract-review", name: "Contract review", triggerKind: "on_demand", createdAt: now })
-      .run();
-    db.insert(s.conversations)
+      ]);
+    await db.insert(s.workflows)
+      .values({ id: wfId, slug: "contract-review", name: "Contract review", triggerKind: "on_demand", createdAt: now });
+    await db.insert(s.conversations)
       .values({
         id: runTranscriptConvId,
         channel: "agent_chat",
         title: "contract-review · run 3",
         startedAt: now,
         lastMessageAt: now,
-      })
-      .run();
-    db.insert(s.workflowRuns)
+      });
+    await db.insert(s.workflowRuns)
       .values({
         id: runId,
         workflowId: wfId,
@@ -1081,10 +1049,9 @@ describe("checkpoint-backed surface hydration", () => {
         state: "done",
         startedAt: now,
         transcriptConversationId: runTranscriptConvId,
-      })
-      .run();
+      });
 
-    const list = loadConversations(db, now);
+    const list = await loadConversations(db, now);
     expect(list.conversations.map((c) => c.id)).toEqual([chatA]);
     expect(list.conversations.find((c) => c.id === runTranscriptConvId)).toBeUndefined();
 
@@ -1102,8 +1069,8 @@ describe("checkpoint-backed surface hydration", () => {
 
   test("loadHome and nav rail waiting count include both open blocking chat approvals and open deferred subagent approvals", async () => {
     const now = new Date("2026-08-25T14:00:00Z");
-    const convBlocking = startConversation(db, now);
-    const convDeferred = startConversation(db, now);
+    const convBlocking = await startConversation(db, now);
+    const convDeferred = await startConversation(db, now);
     const approvalStore = new DrizzleApprovalStore(db);
 
     const blocking = await approvalStore.create({
@@ -1134,17 +1101,19 @@ describe("checkpoint-backed surface hydration", () => {
       scope: { conversationId: convDeferred, subagentId: "sa-1", subagentName: "helper" },
     });
 
-    const home = loadHome(db, now);
+    const home = await loadHome(db, now);
     const waitingIds = home.aside.waiting.map((w) => w.id);
     expect(waitingIds).toContain(blocking.id);
     expect(waitingIds).toContain(deferred.id);
 
     const railItems = home.rail.groups.flatMap((g) => g.items);
     const chatRail = railItems.find((item) => item.label === "Chat");
-    expect(chatRail).toMatchObject({ label: "Chat", count: 2, dot: "amber" });
+    expect(chatRail?.label).toBe("Chat");
+    expect(Number(chatRail?.count)).toBe(2);
+    expect(chatRail?.dot).toBe("amber");
 
     // Deferred approval also surfaces in the Activity feed with live choices.
-    const feedItems = loadActivity(db, { now }).entries.map((entry) => entry.item);
+    const feedItems = (await loadActivity(db, { now })).entries.map((entry) => entry.item);
     const deferredCard = feedItems.find((item) => item.decisionId === deferred.id);
     expect(deferredCard).toBeDefined();
     expect(deferredCard?.actions.length).toBeGreaterThanOrEqual(2);
@@ -1152,7 +1121,7 @@ describe("checkpoint-backed surface hydration", () => {
     // Once both settle, waiting drops cleanly to 0 / null.
     await approvalStore.settle({ approvalId: blocking.id, outcome: "declined" });
     await approvalStore.settle({ approvalId: deferred.id, outcome: "declined" });
-    const after = loadHome(db, now);
+    const after = await loadHome(db, now);
     const chatRailAfter = after.rail.groups.flatMap((g) => g.items).find((i) => i.label === "Chat");
     expect(chatRailAfter?.count).toBeNull();
     expect(after.aside.waiting).toEqual([]);

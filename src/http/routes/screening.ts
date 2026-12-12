@@ -28,8 +28,8 @@ export function createScreeningRoutes(resolveDb: () => Db = getDb) {
       }),
       detail: { summary: "What prompt-injection screening withheld, stopped or could not judge, newest first" },
     })
-    .get("/api/screening/:id", ({ params, set }) => {
-      const event = loadScreeningEvent(resolveDb(), params.id);
+    .get("/api/screening/:id", async ({ params, set }) => {
+      const event = await loadScreeningEvent(resolveDb(), params.id);
       if (!event) {
         set.status = 404;
         return { error: "No screening event with that id" };
@@ -39,18 +39,18 @@ export function createScreeningRoutes(resolveDb: () => Db = getDb) {
       params: t.Object({ id: t.String() }),
       detail: { summary: "One screening event, with the text that was screened" },
     })
-    .post("/api/screening/:id/:action", ({ params, set }) => {
+    .post("/api/screening/:id/:action", async ({ params, set }) => {
       const db = resolveDb();
       try {
-        if (params.action === "release") releaseScreeningEvent(db, params.id);
-        else if (params.action === "unrelease") unreleaseScreeningEvent(db, params.id);
-        else skipScreeningEvent(db, params.id);
+        if (params.action === "release") await releaseScreeningEvent(db, params.id);
+        else if (params.action === "unrelease") await unreleaseScreeningEvent(db, params.id);
+        else await skipScreeningEvent(db, params.id);
       } catch (error) {
         if (!(error instanceof ScreeningActionError)) throw error;
         set.status = 409;
         return { error: error.message };
       }
-      return loadScreeningEvent(db, params.id)!;
+      return (await loadScreeningEvent(db, params.id))!;
     }, {
       params: t.Object({ id: t.String(), action: t.Union([t.Literal("release"), t.Literal("unrelease"), t.Literal("skip")]) }),
       detail: { summary: "Release a screened text as safe, take that back, or move a stuck log scan past its window" },

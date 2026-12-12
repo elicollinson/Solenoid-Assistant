@@ -2,7 +2,9 @@ import { beforeEach, afterEach, describe, test, expect } from "bun:test";
 import { mkdir, mkdtemp, rm, stat, readFile, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { initDb, type Db } from "../db";
+import { type Db } from "../db";
+import { createTestDb } from "../db/test";
+import { rawAll, rawGet, rawRun } from "../db/raw";
 import {
   importBatch,
   completeInventory,
@@ -26,6 +28,8 @@ import { WORKFLOW_CATALOG } from "../workflows/catalog";
 import { syncWorkflowCatalog } from "../workflows/sync";
 
 let root: string, db: Db, replica: Db;
+let teardown: () => Promise<void>;
+let replicaTeardown: () => Promise<void>;
 let oldEnv: Record<string, string | undefined>;
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2]);
 const hash = digest(png);
@@ -52,8 +56,10 @@ const message = {
 };
 beforeEach(async () => {
   root = await mkdtemp(path.join(tmpdir(), "source-test-"));
-  db = initDb(path.join(root, "server.db"));
-  replica = initDb(path.join(root, "replica.db"));
+  const t = await createTestDb("sources");
+  db = t.db; teardown = t.teardown;
+  const t2 = await createTestDb("sources-replica");
+  replica = t2.db; replicaTeardown = t2.teardown;
   oldEnv = Object.fromEntries(
     [
       "SOURCE_ASSET_DIR",
@@ -68,72 +74,68 @@ beforeEach(async () => {
   process.env.SOURCE_READ_TOKEN = "r".repeat(40);
 });
 afterEach(async () => {
-  db.$client.close();
-  replica.$client.close();
+  await teardown();
+  await replicaTeardown();
   for (const [k, v] of Object.entries(oldEnv))
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   await rm(root, { recursive: true, force: true });
 });
 describe("source replication", () => {
-  test("retries deduplicate, updates and tombstones catch up without touching local workflow state", () => {
-    syncWorkflowCatalog(replica, new Date(), { registerOnly: true });
-    importBatch("messages", [message], db);
-    importBatch("messages", [message], db);
-    expect(changesSince(0, db).changes).toHaveLength(1);
-    applyReplica(changesSince(0, db), replica);
-    const cursor = changesSince(0, db).cursor;
-    importBatch("messages", [{ ...message, body: "edited" }], db);
-    applyReplica(changesSince(cursor, db), replica);
-    expect(records("messages", replica)[0]!.payload!.body).toBe("edited");
-    completeInventory("messages", [], from, to, db);
-    applyReplica(changesSince(cursor, db), replica);
-    expect(records("messages", replica)).toHaveLength(0);
+  test("retries deduplicate, updates and tombstones catch up without touching local workflow state", async () => {
+    await syncWorkflowCatalog(replica, new Date(), { registerOnly: true });
+    await importBatch("messages", [message], db);
+    await importBatch("messages", [message], db);
+    expect((await changesSince(0, db)).changes).toHaveLength(1);
+    await applyReplica(await changesSince(0, db), replica);
+    const cursor = (await changesSince(0, db)).cursor;
+    await importBatch("messages", [{ ...message, body: "edited" }], db);
+    await applyReplica(await changesSince(cursor, db), replica);
+    expect((await records("messages", replica))[0]!.payload!.body).toBe("edited");
+    await completeInventory("messages", [], from, to, db);
+    await applyReplica(await changesSince(cursor, db), replica);
+    expect(await records("messages", replica)).toHaveLength(0);
     expect(
-      replica.$client.query("SELECT count(*) AS n FROM workflows").get(),
+      (await rawGet(replica, "SELECT count(*)::int AS n FROM workflows")) as { n: number },
     ).toEqual({ n: WORKFLOW_CATALOG.length });
     expect(
-      replica.$client
-        .query("SELECT count(*) AS n FROM workflow_schedules")
-        .get(),
+      (await rawGet(replica, "SELECT count(*)::int AS n FROM workflow_schedules")) as { n: number },
     ).toEqual({ n: 0 });
     expect(
-      replica.$client
-        .query("SELECT count(*) AS n FROM workflow_permissions")
-        .get(),
+      (await rawGet(replica, "SELECT count(*)::int AS n FROM workflow_permissions")) as { n: number },
     ).toEqual({ n: 0 });
   });
-  test("readers use imported records and preserve the contact filter", () => {
-    expect(() => storedContacts(db)).toThrow("not been collected");
-    importBatch(
+  test("readers use imported records and preserve the contact filter", async () => {
+    await expect(storedContacts(db)).rejects.toThrow("not been collected");
+    await importBatch(
       "contacts",
       [{ kind: "phone", handle: message.sender, name: "Known" }],
       db,
     );
-    completeInventory("contacts", [message.sender], from, to, db);
-    importBatch(
+    await completeInventory("contacts", [message.sender], from, to, db);
+    await importBatch(
       "messages",
       [message, { ...message, sourceId: "stranger", sender: "+15559876543" }],
       db,
     );
-    completeInventory("messages", ["message-1", "stranger"], from, to, db);
-    const trusted = storedContacts(db).filter(
-      storedMessages(new Date(from), new Date(to), db),
+    await completeInventory("messages", ["message-1", "stranger"], from, to, db);
+    const trusted = (await storedContacts(db)).filter(
+      await storedMessages(new Date(from), new Date(to), db),
     );
     expect(trusted).toHaveLength(1);
     expect(trusted[0]!.senderName).toBe("Known");
   });
-  test("a malformed batch makes no partial writes", () => {
-    expect(() =>
+  test("a malformed batch makes no partial writes", async () => {
+    await expect(
       importBatch("messages", [message, { bad: true }], db),
-    ).toThrow();
-    expect(records("messages", db)).toHaveLength(0);
+    ).rejects.toThrow();
+    expect(await records("messages", db)).toHaveLength(0);
   });
 });
 describe("screenshot retention", () => {
   test("rejection deletes stage and retained bytes and leaves no image metadata", async () => {
     await stagePhoto(photo, png, db);
-    const row = candidate(hash, db)!;
+    const row = (await candidate(hash, db))!;
     await finishCandidate(
       row,
       { classification: "Rejected", name: "Unknown" },
@@ -144,10 +146,8 @@ describe("screenshot retention", () => {
       await stat(assetPath(hash, ".png", true)).catch(() => null),
     ).toBeNull();
     expect(await stat(assetPath(hash, ".png")).catch(() => null)).toBeNull();
-    expect(records("photos", db)).toHaveLength(0);
-    expect(
-      db.$client.query("SELECT * FROM source_photo_candidates").all(),
-    ).toHaveLength(0);
+    expect(await records("photos", db)).toHaveLength(0);
+    expect(await rawAll(db, "SELECT * FROM source_photo_candidates")).toHaveLength(0);
     expect(await stagePhoto(photo, png, db)).toEqual({ status: "rejected" });
     expect(
       await stat(assetPath(hash, ".png", true)).catch(() => null),
@@ -156,91 +156,90 @@ describe("screenshot retention", () => {
   test("accepted images are promoted once and rejected after reassessment", async () => {
     await stagePhoto(photo, png, db);
     await finishCandidate(
-      candidate(hash, db)!,
+      (await candidate(hash, db))!,
       { classification: "Movie", name: "Arrival" },
       "rejected",
       db,
     );
     expect(await readFile(assetPath(hash, ".png"))).toEqual(png);
-    expect(records("photos", db)).toHaveLength(1);
+    expect(await records("photos", db)).toHaveLength(1);
     expect(await candidateStatus(hash, db)).toEqual({ status: "accepted" });
-    await finishCandidate(candidate(hash, db)!, null, "rejected", db);
-    expect(records("photos", db)).toHaveLength(0);
-    expect(changesSince(0, db).changes[0]!.deleted).toBe(1);
+    await finishCandidate((await candidate(hash, db))!, null, "rejected", db);
+    expect(await records("photos", db)).toHaveLength(0);
+    expect((await changesSince(0, db)).changes[0]!.deleted).toBe(true);
   });
   test("hash mismatch never enters the queue", async () => {
     await expect(
       stagePhoto({ ...photo, hash: "a".repeat(64) }, png, db),
     ).rejects.toThrow("hash mismatch");
-    expect(candidate(hash, db)).toBeNull();
+    expect(await candidate(hash, db)).toBeNull();
   });
   test("consumer gives up after exactly five failures, as an error rather than a rejection", async () => {
     await stagePhoto(photo, png, db);
     let calls = 0;
     const fail = async () => { calls++; throw new Error("outage"); };
     for (let attempt = 1; attempt <= 5; attempt++) {
-      db.$client.query("UPDATE source_candidates SET retry_at=0 WHERE hash=?").run(hash);
+      await rawRun(db, "UPDATE source_candidates SET retry_at=? WHERE hash=?", [new Date(0), hash]);
       expect(await consumeScreenshot(db, fail)).toBe(true);
-      expect(candidate(hash, db)!.attempts).toBe(attempt);
-      expect(candidate(hash, db)!.status).toBe(attempt < 5 ? "failed" : "error");
+      expect((await candidate(hash, db))!.attempts).toBe(attempt);
+      expect((await candidate(hash, db))!.status).toBe(attempt < 5 ? "failed" : "error");
     }
     expect(calls).toBe(5);
     expect(await stat(assetPath(hash, ".png", true)).catch(() => null)).toBeNull();
     expect(await stat(assetPath(hash, ".png")).catch(() => null)).toBeNull();
-    expect(db.$client.query("SELECT * FROM source_photo_candidates").all()).toHaveLength(0);
+    expect(await rawAll(db, "SELECT * FROM source_photo_candidates")).toHaveLength(0);
     // Nothing more happens until the next collection brings it back.
     expect(await consumeScreenshot(db, fail)).toBe(false);
     expect(calls).toBe(5);
   });
   test("the next collection retries an error from the start, and it can still be accepted", async () => {
     await stagePhoto(photo, png, db);
-    db.$client.query("UPDATE source_candidates SET attempts=4 WHERE hash=?").run(hash);
+    await rawRun(db, "UPDATE source_candidates SET attempts=4 WHERE hash=?", [hash]);
     await consumeScreenshot(db, async () => { throw new Error("outage"); });
-    expect(candidate(hash, db)!.status).toBe("error");
+    expect((await candidate(hash, db))!.status).toBe("error");
 
     expect(await candidateStatus(hash, db)).toEqual({ status: "upload-needed" });
     expect(await stagePhoto(photo, png, db)).toEqual({ status: "pending" });
-    expect(candidate(hash, db)).toMatchObject({ status: "pending", attempts: 0, retry_at: 0 });
+    expect(await candidate(hash, db)).toMatchObject({ status: "pending", attempts: 0, retry_at: new Date(0) });
     await consumeScreenshot(db, async () => ({ result: { classification: "Movie", name: "Arrival" }, status: "rejected" }));
-    expect(candidate(hash, db)).toMatchObject({ status: "accepted", attempts: 1 });
-    expect(records("photos", db).map((r) => r.id)).toEqual([photo.uuid]);
+    expect(await candidate(hash, db)).toMatchObject({ status: "accepted", attempts: 1 });
+    expect((await records("photos", db)).map((r) => r.id)).toEqual([photo.uuid]);
   });
   test("a real rejection stays rejected when collection brings it back", async () => {
     await stagePhoto(photo, png, db);
     await consumeScreenshot(db, async () => ({ result: { classification: "Rejected", name: "" }, status: "rejected" }));
-    expect(candidate(hash, db)!.status).toBe("rejected");
+    expect((await candidate(hash, db))!.status).toBe("rejected");
     expect(await candidateStatus(hash, db)).toEqual({ status: "rejected" });
     expect(await stagePhoto(photo, png, db)).toEqual({ status: "rejected" });
   });
   test("a fifth attempt can still succeed", async () => {
     await stagePhoto(photo, png, db);
-    db.$client.query("UPDATE source_candidates SET attempts=4 WHERE hash=?").run(hash);
+    await rawRun(db, "UPDATE source_candidates SET attempts=4 WHERE hash=?", [hash]);
     await consumeScreenshot(db, async () => ({ result: { classification: "Movie", name: "Arrival" }, status: "rejected" }));
-    expect(candidate(hash, db)!.attempts).toBe(5);
-    expect(candidate(hash, db)!.status).toBe("accepted");
+    expect((await candidate(hash, db))!.attempts).toBe(5);
+    expect((await candidate(hash, db))!.status).toBe("accepted");
     expect(await readFile(assetPath(hash, ".png"))).toEqual(png);
   });
   test("legacy exhausted candidates are discarded without another call, respecting active leases", async () => {
     await stagePhoto(photo, png, db);
-    db.$client.query("UPDATE source_candidates SET status='processing',attempts=11,retry_at=?,lease_until=? WHERE hash=?")
-      .run(Date.now() + 3600000, Date.now() + 3600000, hash);
+    await rawRun(db, "UPDATE source_candidates SET status='processing',attempts=11,retry_at=?,lease_until=? WHERE hash=?", [new Date(Date.now() + 3600000), new Date(Date.now() + 3600000), hash]);
     let calls = 0;
     const classify = async () => { calls++; throw new Error("must not run"); };
     expect(await consumeScreenshot(db, classify)).toBe(false);
-    db.$client.query("UPDATE source_candidates SET lease_until=0 WHERE hash=?").run(hash);
+    await rawRun(db, "UPDATE source_candidates SET lease_until=? WHERE hash=?", [new Date(0), hash]);
     expect(await consumeScreenshot(db, classify)).toBe(true);
     expect(calls).toBe(0);
-    expect(candidate(hash, db)!.attempts).toBe(11);
-    expect(candidate(hash, db)!.status).toBe("error");
+    expect((await candidate(hash, db))!.attempts).toBe(11);
+    expect((await candidate(hash, db))!.status).toBe("error");
     expect(await stat(assetPath(hash, ".png", true)).catch(() => null)).toBeNull();
   });
   test("a model host outage is waited out without using up the screenshot's attempts", async () => {
     await stagePhoto(photo, png, db);
     for (const message of ["400 No models loaded. Please load a model.", "connect ECONNREFUSED 192.168.5.2:1234"]) {
-      db.$client.query("UPDATE source_candidates SET retry_at=0 WHERE hash=?").run(hash);
+      await rawRun(db, "UPDATE source_candidates SET retry_at=? WHERE hash=?", [new Date(0), hash]);
       await consumeScreenshot(db, async () => { throw new Error(message); });
-      expect(candidate(hash, db)).toMatchObject({ status: "failed", attempts: 0 });
-      expect(candidate(hash, db)!.retry_at).toBeGreaterThan(Date.now());
+      expect(await candidate(hash, db)).toMatchObject({ status: "failed", attempts: 0 });
+      expect((await candidate(hash, db))!.retry_at.getTime()).toBeGreaterThan(Date.now());
     }
     expect(await stat(assetPath(hash, ".png", true))).toBeTruthy();
     expect(modelUnavailable(new Error("chain failed", { cause: new Error("connect ECONNREFUSED 192.168.5.2:1234") }))).toBe(true);
@@ -250,22 +249,22 @@ describe("screenshot retention", () => {
   });
   test("an upload landing under an error is not swept before it is marked pending", async () => {
     await stagePhoto(photo, png, db);
-    db.$client.query("UPDATE source_candidates SET attempts=4 WHERE hash=?").run(hash);
+    await rawRun(db, "UPDATE source_candidates SET attempts=4 WHERE hash=?", [hash]);
     await consumeScreenshot(db, async () => { throw new Error("schema mismatch"); });
-    expect(candidate(hash, db)!.status).toBe("error");
+    expect((await candidate(hash, db))!.status).toBe("error");
     // The next collection's bytes are on disk; the row has not caught up yet.
     await mkdir(path.dirname(assetPath(hash, ".png", true)), { recursive: true });
     await writeFile(assetPath(hash, ".png", true), png);
     await purgeStaging(db);
     expect(await stat(assetPath(hash, ".png", true))).toBeTruthy();
-    expect(candidate(hash, db)!.status).toBe("error");
+    expect((await candidate(hash, db))!.status).toBe("error");
   });
   test("consumer retries transient errors without falsely rejecting", async () => {
     await stagePhoto(photo, png, db);
     await consumeScreenshot(db, async () => {
       throw new Error("outage");
     });
-    expect(candidate(hash, db)!.status).toBe("failed");
+    expect((await candidate(hash, db))!.status).toBe("failed");
     expect(await stat(assetPath(hash, ".png", true))).toBeTruthy();
   });
 });
@@ -310,20 +309,20 @@ test("expired staging is removed and an interrupted upload can be retried", asyn
   await utimes(file, old, old);
   await purgeStaging(db);
   expect(await stat(file).catch(() => null)).toBeNull();
-  expect(candidate(hash, db)!.status).toBe("expired");
+  expect((await candidate(hash, db))!.status).toBe("expired");
   await stagePhoto(photo, png, db);
   expect(await stat(file)).toBeTruthy();
-  expect(candidate(hash, db)!.status).toBe("pending");
+  expect((await candidate(hash, db))!.status).toBe("pending");
 });
 test("unknown classification categories are discarded", async () => {
   await stagePhoto(photo, png, db);
   await finishCandidate(
-    candidate(hash, db)!,
+    (await candidate(hash, db))!,
     { classification: "Unrecognized", name: "Unknown" },
     "rejected",
     db,
   );
-  expect(records("photos", db)).toHaveLength(0);
+  expect(await records("photos", db)).toHaveLength(0);
   expect(
     await stat(assetPath(hash, ".png", true)).catch(() => null),
   ).toBeNull();
@@ -333,17 +332,11 @@ test("an in-flight duplicate upload cannot resurrect a completed rejection", asy
   await stagePhoto(photo, png, db);
   const retry = stagePhoto(photo, png, db);
   // Simulate the other process committing its decision while upload I/O awaits.
-  db.$client
-    .query("UPDATE source_candidates SET status='rejected' WHERE hash=?")
-    .run(hash);
-  db.$client
-    .query("DELETE FROM source_photo_candidates WHERE hash=?")
-    .run(hash);
+  await rawRun(db, "UPDATE source_candidates SET status='rejected' WHERE hash=?", [hash]);
+  await rawRun(db, "DELETE FROM source_photo_candidates WHERE hash=?", [hash]);
   expect(await retry).toEqual({ status: "rejected" });
   expect(
     await stat(assetPath(hash, ".png", true)).catch(() => null),
   ).toBeNull();
-  expect(
-    db.$client.query("SELECT * FROM source_photo_candidates").all(),
-  ).toHaveLength(0);
+  expect(await rawAll(db, "SELECT * FROM source_photo_candidates")).toHaveLength(0);
 });

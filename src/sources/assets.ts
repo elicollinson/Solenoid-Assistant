@@ -119,7 +119,7 @@ export async function stagePhoto(
     );
     await rawRun(
       dbx,
-      "INSERT OR REPLACE INTO source_photo_candidates(id,hash,payload) VALUES(?,?,?)",
+      "INSERT INTO source_photo_candidates(id,hash,payload) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET hash=excluded.hash,payload=excluded.payload",
       [photo.uuid, photo.hash, JSON.stringify(photo)],
     );
     if (latest?.status === "accepted")

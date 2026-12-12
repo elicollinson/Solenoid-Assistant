@@ -38,21 +38,21 @@ const detail = async (): Promise<WorkflowDetailPayload> =>
 /** A refusal or an answer, read as the two fields these tests look at. */
 const read = async (response: Response) => (await response.json()) as { error: string; outcome: string };
 const WINDOW = { start: new Date(NOW.getTime() - 24 * 3600_000).toISOString(), end: NOW.toISOString() };
-const revoke = () =>
+const revoke = async () =>
   w.db.update(s.workflowPermissions).set({ retiredAt: NOW })
-    .where(and(eq(s.workflowPermissions.capability, "collections.write"), isNull(s.workflowPermissions.retiredAt))).run();
+    .where(and(eq(s.workflowPermissions.capability, "collections.write"), isNull(s.workflowPermissions.retiredAt)));
 
 /** A run admitted under the rule, which is then revoked before the worker starts it. */
-function admittedThenRevoked(): string {
-  const { runId } = requestSkillRun(w.db, w.workflow, WINDOW, { now: NOW });
-  revoke();
+async function admittedThenRevoked(): Promise<string> {
+  const { runId } = await requestSkillRun(w.db, await w.workflow(), WINDOW, { now: NOW });
+  await revoke();
   return runId;
 }
 
 describe("Run", () => {
   test("queues the run for the worker and answers at once", async () => {
     await world();
-    w.addScreenshot("shot-1");
+    await w.addScreenshot("shot-1");
     const response = await post("/api/workflows/screenshot-ingestion/run", { args: WINDOW });
     expect(response.status).toBe(202);
     expect(await response.json()).toMatchObject({ ordinal: 1, label: "Run 1", queued: true });
@@ -102,7 +102,7 @@ describe("Run later", () => {
     expect(after.oneOffRuns).toEqual([{ id: waiting.id, runAt: at }]);
     // Nothing started: the worker does that when the time comes.
     expect(after.executions).toEqual([]);
-    const [row] = w.db.select().from(s.workflowOneOffRuns).all();
+    const [row] = await w.db.select().from(s.workflowOneOffRuns);
     expect(row).toMatchObject({ createdBy: "user", args: WINDOW });
   });
 
@@ -147,9 +147,9 @@ describe("Run later", () => {
 describe("the run view's payload", () => {
   test("draws the parent, its batch and its subagents folded by how they ended", async () => {
     await world();
-    w.addScreenshot("shot-1", 3);
-    w.addScreenshot("shot-2", 2);
-    w.addScreenshot("shot-3", 1);
+    await w.addScreenshot("shot-1", 3);
+    await w.addScreenshot("shot-2", 2);
+    await w.addScreenshot("shot-3", 1);
     w.model.scripts.set("ingest-screenshot", (turn) =>
       /uuid: shot-3/.test(turn.opening.content) ? call("submit_result", { outcome: "rejected", reason: "a settings screen" }) : childScript(turn));
     await post("/api/workflows/screenshot-ingestion/run", { args: WINDOW });
@@ -175,9 +175,9 @@ describe("the run view's payload", () => {
 
   test("lists each subagent with the item it was given and what it answered", async () => {
     await world();
-    w.addScreenshot("shot-1", 3);
-    w.addScreenshot("shot-2", 2);
-    w.addScreenshot("shot-3", 1);
+    await w.addScreenshot("shot-1", 3);
+    await w.addScreenshot("shot-2", 2);
+    await w.addScreenshot("shot-3", 1);
     w.model.scripts.set("ingest-screenshot", (turn) => {
       if (/uuid: shot-2/.test(turn.opening.content)) return call("submit_result", { outcome: "rejected", reason: "a settings screen" });
       return childScript(turn);
@@ -198,10 +198,10 @@ describe("the run view's payload", () => {
 
   test("a very long answer is cut for the page, and still says how it ended", async () => {
     await world();
-    w.addScreenshot("shot-1", 1);
+    await w.addScreenshot("shot-1", 1);
     await post("/api/workflows/screenshot-ingestion/run", { args: WINDOW });
     await w.runtime.queue.idle();
-    w.db.update(s.agentRuns).set({ output: { outcome: "saved", notes: "n".repeat(9000) } }).where(eq(s.agentRuns.role, "child")).run();
+    await w.db.update(s.agentRuns).set({ output: { outcome: "saved", notes: "n".repeat(9000) } }).where(eq(s.agentRuns.role, "child"));
     const [run] = (await detail()).executions[0]!.detail!.subagents;
     expect(run!.outcome).toBe("saved");
     expect(typeof run!.output).toBe("string");
@@ -211,15 +211,15 @@ describe("the run view's payload", () => {
 
   test("a failed subagent carries its error, and a private one still carries its answer", async () => {
     await world();
-    w.addScreenshot("shot-1", 2);
-    w.addScreenshot("shot-2", 1);
+    await w.addScreenshot("shot-1", 2);
+    await w.addScreenshot("shot-2", 1);
     await post("/api/workflows/screenshot-ingestion/run", { args: WINDOW });
     await w.runtime.queue.idle();
     // Set on the stored rows: the read is what is under test, not how a run comes to fail.
-    const rows = w.db.select().from(s.agentRuns).where(eq(s.agentRuns.role, "child")).all();
+    const rows = await w.db.select().from(s.agentRuns).where(eq(s.agentRuns.role, "child"));
     const byKey = (key: string) => rows.find((row) => row.key === key)!.id;
-    w.db.update(s.agentRuns).set({ state: "failed", output: null, error: "the image could not be read", attempts: 2 }).where(eq(s.agentRuns.id, byKey("shot-1"))).run();
-    w.db.update(s.agentRuns).set({ private: true, output: { outcome: "kept_separate", reason: "not the same film" } }).where(eq(s.agentRuns.id, byKey("shot-2"))).run();
+    await w.db.update(s.agentRuns).set({ state: "failed", output: null, error: "the image could not be read", attempts: 2 }).where(eq(s.agentRuns.id, byKey("shot-1")));
+    await w.db.update(s.agentRuns).set({ private: true, output: { outcome: "kept_separate", reason: "not the same film" } }).where(eq(s.agentRuns.id, byKey("shot-2")));
 
     const subagents = (await detail()).executions[0]!.detail!.subagents;
     expect(subagents.find((run) => run.key === "shot-1")).toMatchObject({
@@ -233,7 +233,7 @@ describe("the run view's payload", () => {
 
   test("serves the image a reference names, and nothing for one it does not hold", async () => {
     await world();
-    w.addScreenshot("shot-1");
+    await w.addScreenshot("shot-1");
     const image = await app.handle(new Request("http://localhost/api/photos/shot-1/image"));
     expect(image.status).toBe(200);
     expect((await image.arrayBuffer()).byteLength).toBeGreaterThan(60);
@@ -252,13 +252,13 @@ describe("the run view's payload", () => {
       { capability: "collections.write", label: "Collections", mode: "allow", answered: true },
     ]);
 
-    updateSkill(w.db, "ingest-screenshot", { instructions: "Look twice, then save it." });
+    await updateSkill(w.db, "ingest-screenshot", { instructions: "Look twice, then save it." });
     const edited = (await detail()).skill!;
     expect(edited.skills[1]!.changed).toBe(true);
     expect(edited.approvable).toBe(true);
     expect(edited.blockers).toEqual(["the skill ingest-screenshot has changed since it was approved"]);
 
-    revoke();
+    await revoke();
     const unanswered = (await detail()).skill!;
     expect(unanswered.approvable).toBe(false);
     expect(unanswered.skills[1]!.capabilities[0]).toMatchObject({ answered: false });
@@ -268,8 +268,8 @@ describe("the run view's payload", () => {
 describe("approving", () => {
   test("is refused while a write is unanswered, and clears the edit once each has an answer", async () => {
     await world();
-    updateSkill(w.db, "ingest-screenshot", { instructions: "Look twice, then save it." });
-    revoke();
+    await updateSkill(w.db, "ingest-screenshot", { instructions: "Look twice, then save it." });
+    await revoke();
     const refused = await post("/api/workflows/screenshot-ingestion/approve");
     expect(refused.status).toBe(409);
     expect((await read(refused)).error).toContain("has no allow or deny yet");
@@ -295,9 +295,9 @@ describe("approving", () => {
 describe("a paused write, answered from the screen", () => {
   test("the gate's first button releases every subagent waiting on it", async () => {
     await world();
-    w.addScreenshot("shot-1");
-    w.addScreenshot("shot-2");
-    admittedThenRevoked();
+    await w.addScreenshot("shot-1");
+    await w.addScreenshot("shot-2");
+    await admittedThenRevoked();
     await w.runtime.queue.idle();
 
     const waiting = await detail();
@@ -322,8 +322,8 @@ describe("a paused write, answered from the screen", () => {
 
   test("the third button fails them, and nothing is saved", async () => {
     await world();
-    w.addScreenshot("shot-1");
-    admittedThenRevoked();
+    await w.addScreenshot("shot-1");
+    await admittedThenRevoked();
     await w.runtime.queue.idle();
     const deny = (await detail()).gate!.actions[2]!;
     const answered = await post("/api/workflows/decisions", { actionId: deny.id });
@@ -331,15 +331,15 @@ describe("a paused write, answered from the screen", () => {
     await w.runtime.queue.idle();
     const run = (await detail()).executions[0]!;
     expect(run.detail!.trace[0]!.children[0]!.children[0]).toMatchObject({ name: "shot-1", detail: "failed", note: "not approved", state: "failed" });
-    expect(w.db.select().from(s.collectionSources).all()).toEqual([]);
+    expect(await w.db.select().from(s.collectionSources)).toEqual([]);
   });
 });
 
 describe("killing and continuing", () => {
   test("Kill run cancels a run that is waiting on an answer", async () => {
     await world();
-    w.addScreenshot("shot-1");
-    const runId = admittedThenRevoked();
+    await w.addScreenshot("shot-1");
+    const runId = await admittedThenRevoked();
     await w.runtime.queue.idle();
     const stopped = await post("/api/workflows/screenshot-ingestion/stop");
     expect(await stopped.json()).toEqual({ runId });
@@ -352,7 +352,7 @@ describe("killing and continuing", () => {
 
   test("a stopped run says why, and Continue carries it on", async () => {
     await world();
-    updateSkill(w.db, "screenshot-ingestion", { maxSteps: 2 });
+    await updateSkill(w.db, "screenshot-ingestion", { maxSteps: 2 });
     await post("/api/workflows/screenshot-ingestion/approve");
     w.model.scripts.set("screenshot-ingestion", (turn) => {
       if (turn.said.startsWith("This run was stopped")) return say("Carried on and finished.");

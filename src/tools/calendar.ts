@@ -109,7 +109,7 @@ export function calendarGroup(context: ToolGroupContext): ToolGroup {
       // Overlap, not containment: a meeting that began before the window
       // and has not finished is on the grid the window draws. An item
       // with no end is a point, so it stands for its own end.
-      sql`coalesce(${s.calendarItems.endsAt}, ${s.calendarItems.startsAt}) >= ${start.getTime()}`, ...(kind ? [eq(s.calendarItems.kind, kind)] : []), ...(includeCancelled ? [] : [ne(s.calendarItems.status, "cancelled")]))).orderBy(asc(s.calendarItems.startsAt)).limit(limit);
+      sql`coalesce(${s.calendarItems.endsAt}, ${s.calendarItems.startsAt}) >= ${start.toISOString()}::timestamptz`, ...(kind ? [eq(s.calendarItems.kind, kind)] : []), ...(includeCancelled ? [] : [ne(s.calendarItems.status, "cancelled")]))).orderBy(asc(s.calendarItems.startsAt)).limit(limit);
       return {
         from: start.toISOString(),
         to: end.toISOString(),
@@ -140,7 +140,7 @@ export function calendarGroup(context: ToolGroupContext): ToolGroup {
         id: s.participants.id,
         name: s.participants.displayName
       }).from(s.participants).where(eq(s.participants.id, row.organizerId)).limit(1) : [];
-      const account = narrativeLines(db, id, "account");
+      const account = await narrativeLines(db, id, "account");
       return {
         ...brief(row),
         tz: row.tz,
@@ -158,7 +158,7 @@ export function calendarGroup(context: ToolGroupContext): ToolGroup {
           untilAt: repeat.untilAt?.toISOString() ?? null,
           exdates: repeat.exdates.map(ms => new Date(ms).toISOString())
         } : null,
-        attendees: attendeesOf(id),
+        attendees: await attendeesOf(id),
         hold: hold ? {
           holdGroupId: hold.holdGroupId,
           offeredById: hold.offeredById,
@@ -191,13 +191,13 @@ export function calendarGroup(context: ToolGroupContext): ToolGroup {
       }).optional().describe("How often it comes round. Omit for something that happens once."),
       account: z.array(z.string().min(1)).optional().describe("'Why it is here', one string per paragraph, in your own voice. Worth writing for anything you " + "put in their week without being asked: say what made you do it.")
     }),
-    execute: ({
+    execute: async ({
       startsAt,
       endsAt,
       repeats,
       ...rest
     }) => {
-      const id = createCalendarItem(db, {
+      const id = await createCalendarItem(db, {
         ...rest,
         startsAt: new Date(startsAt),
         ...(endsAt ? {
@@ -230,14 +230,14 @@ export function calendarGroup(context: ToolGroupContext): ToolGroup {
       movedBy: z.enum(s.AUTHOR).default("agent").describe("'agent' — you moved it. 'user' — they did, and you are writing it down."),
       because: z.string().optional().describe("Why, in the mover's voice: 'Latham asked for the morning'. Shown next to where it moved from.")
     }),
-    execute: ({
+    execute: async ({
       id,
       startsAt,
       endsAt,
       movedBy,
       because
     }) => {
-      rescheduleCalendarItem(db, id, {
+      await rescheduleCalendarItem(db, id, {
         startsAt: new Date(startsAt),
         ...(endsAt ? {
           endsAt: new Date(endsAt)
@@ -263,12 +263,12 @@ export function calendarGroup(context: ToolGroupContext): ToolGroup {
       cancelledBy: z.enum(s.AUTHOR).default("agent").describe("'agent' — you called it off. 'user' — they did, and you are writing it down."),
       because: z.string().optional().describe("Why it is off, in your voice. Kept on its history.")
     }),
-    execute: ({
+    execute: async ({
       id,
       cancelledBy,
       because
     }) => {
-      cancelCalendarItem(db, id, {
+      await cancelCalendarItem(db, id, {
         by: cancelledBy,
         ...(because ? {
           because
@@ -288,11 +288,11 @@ export function calendarGroup(context: ToolGroupContext): ToolGroup {
       id: idSchema,
       attendees: z.array(attendeeSchema).describe("The complete list. An empty array means nobody is coming, which is a real answer.")
     }),
-    execute: ({
+    execute: async ({
       id,
       attendees
     }) => {
-      setCalendarAttendees(db, id, attendees);
+      await setCalendarAttendees(db, id, attendees);
       return {
         id,
         attendees: attendees.length

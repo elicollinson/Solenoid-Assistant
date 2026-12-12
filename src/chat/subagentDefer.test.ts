@@ -1,9 +1,6 @@
 // Surface 6 — Background Subagent Auto-Turns, Non-Blocking Subagent `defer` End-to-End,
 // Live Permission Narrowing Before Click, Read-Only Subagents, and Monotonic Attenuation.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -19,7 +16,8 @@ import {
   type ToolGroup,
 } from "@elicollinson/solenoid-engine";
 import { AlreadySettledError } from "@elicollinson/solenoid-security";
-import { createDb, runMigrations, ulid, type Db } from "../db";
+import { ulid, type Db } from "../db";
+import { createTestDb } from "../db/test";
 import * as s from "../db/schema";
 import { DrizzleCheckpointStore } from "../db/chatCheckpoints";
 import { NoSuchDecisionError, startConversation } from "../db/mutations/chat";
@@ -131,14 +129,14 @@ class EventCollector {
   }
 }
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 let activeCoordinators: SessionCoordinator[];
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "chat-subagent-defer-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+beforeEach(async () => {
+  const t = await createTestDb("chat-subagent-defer");
+  db = t.db;
+  teardown = t.teardown;
   activeCoordinators = [];
 });
 
@@ -150,8 +148,7 @@ afterEach(async () => {
       // Ignore cleanup errors during Wave 1 stub red phase.
     }
   }
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+  await teardown();
 });
 
 function buildRemindersGroup(counter: { reads: number; writes: number; titles: string[] }): {
@@ -237,7 +234,7 @@ async function setupChatSubagents(options: {
 
 describe("background subagent onAutoTurn", () => {
   test("parent ends its turn immediately while subagent runs, then broadcasts and persists async synthesis turn", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const counter = { reads: 0, writes: 0, titles: ["Call dentist"] };
     const { group, tools } = buildRemindersGroup(counter);
 
@@ -292,7 +289,7 @@ describe("background subagent onAutoTurn", () => {
     expect(counter.reads).toBe(1);
 
     // Synthesis turn is persisted in the checkpoint and hydrated by loadChat().
-    const chat = loadChat(db, conversationId);
+    const chat = await loadChat(db, conversationId);
     const persistedSynthesis = chat.turns.find((t) => t.body.includes("Call dentist is pending"));
     expect(persistedSynthesis).toBeDefined();
     expect(persistedSynthesis?.by).toBe("agent");
@@ -308,7 +305,7 @@ describe("background subagent onAutoTurn", () => {
 
 describe("subagent defer end-to-end", () => {
   test("defers write non-blockingly into decisions/actions/activity_items, emits deferred_approval, executes once on Go ahead, and records settlement into parent checkpoint", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const counter = { reads: 0, writes: 0, titles: [] as string[] };
     const { group, tools } = buildRemindersGroup(counter);
 
@@ -368,11 +365,10 @@ describe("subagent defer end-to-end", () => {
     });
 
     // SQLite relational persistence: `decisions`, `actions` (`tool_call`), and `activity_items`.
-    const decisionBefore = db
+    const [decisionBefore] = await db
       .select()
       .from(s.decisions)
-      .where(eq(s.decisions.id, deferredEvent.decisionId))
-      .get();
+      .where(eq(s.decisions.id, deferredEvent.decisionId));
     expect(decisionBefore).toMatchObject({
       id: deferredEvent.decisionId,
       subjectId: conversationId,
@@ -384,21 +380,20 @@ describe("subagent defer end-to-end", () => {
     expect(approveAction).toBeDefined();
     expect(approveAction.label).toBe("Go ahead");
 
-    const actionRow = db.select().from(s.actions).where(eq(s.actions.id, approveAction.id)).get();
+    const [actionRow] = await db.select().from(s.actions).where(eq(s.actions.id, approveAction.id));
     expect(actionRow?.decisionId).toBe(deferredEvent.decisionId);
     expect(actionRow?.effectKind).toBe("tool_call");
 
-    const feedItem = db
+    const [feedItem] = await db
       .select()
       .from(s.activityItems)
-      .where(eq(s.activityItems.decisionId, deferredEvent.decisionId))
-      .get();
+      .where(eq(s.activityItems.decisionId, deferredEvent.decisionId));
     expect(feedItem).toBeDefined();
     expect(feedItem?.state).toBe("attention");
 
     // Both loadChat() and loadHome() expose the waiting deferred approval.
-    expect(loadChat(db, conversationId).waiting).toBe(1);
-    expect(loadHome(db).aside.waiting.some((w) => w.id === deferredEvent.decisionId)).toBe(true);
+    expect((await loadChat(db, conversationId)).waiting).toBe(1);
+    expect((await loadHome(db)).aside.waiting.some((w) => w.id === deferredEvent.decisionId)).toBe(true);
 
     // User clicks "Go ahead" -> recheckAndAuthorize() executes `reminders_create` ONCE!
     const result = await coordinator.answerDecision(approveAction.id);
@@ -416,13 +411,12 @@ describe("subagent defer end-to-end", () => {
     expect(counter.writes).toBe(1);
 
     // Relational decision settled & waiting count cleared.
-    const decisionAfter = db
+    const [decisionAfter] = await db
       .select()
       .from(s.decisions)
-      .where(eq(s.decisions.id, deferredEvent.decisionId))
-      .get();
+      .where(eq(s.decisions.id, deferredEvent.decisionId));
     expect(decisionAfter?.state).toBe("resolved");
-    expect(loadChat(db, conversationId).waiting).toBe(0);
+    expect((await loadChat(db, conversationId)).waiting).toBe(0);
 
     // Settlement note was appended into the parent Session checkpoint so the next typed turn sees it!
     const cpAfterApprove = await store.load(conversationId);
@@ -442,7 +436,7 @@ describe("subagent defer end-to-end", () => {
   });
 
   test("permission narrowed to deny between subagent defer and user click refuses execution (0 tool runs) and records refusal reason", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const counter = { reads: 0, writes: 0, titles: [] as string[] };
     const { group, tools } = buildRemindersGroup(counter);
 
@@ -486,15 +480,14 @@ describe("subagent defer end-to-end", () => {
 
     // Narrow standing rule to `deny` AFTER defer and BEFORE user clicks "Go ahead"!
     // Update both the global SQLite permission rule and the harness standing rules.
-    db.insert(s.workflowPermissions)
+    await db.insert(s.workflowPermissions)
       .values({
         id: ulid(),
         workflowId: null,
         capability: "reminders.write",
         mode: "deny",
         createdAt: new Date(),
-      })
-      .run();
+      });
     harness.setApprovalRules({ "reminders.write": "deny" });
 
     const approveAction = deferredEvent.actions.find((a) => a.stance === "affirm")!;
@@ -505,22 +498,21 @@ describe("subagent defer end-to-end", () => {
     expect(counter.titles).toEqual([]);
 
     // Decision is settled/closed and its outcome records why execution was refused.
-    const outcomeText = db
+    const outcomeText = (await db
       .select({ text: s.narratives.text })
       .from(s.narratives)
-      .where(eq(s.narratives.subjectId, deferredEvent.decisionId))
-      .all()
+      .where(eq(s.narratives.subjectId, deferredEvent.decisionId)))
       .map((r) => r.text)
       .join(" ");
     expect(outcomeText.toLowerCase()).toMatch(/deny|denied|refused|not/);
     expect(outcomeText).not.toContain("ran and finished");
-    expect(loadChat(db, conversationId).waiting).toBe(0);
+    expect((await loadChat(db, conversationId)).waiting).toBe(0);
 
     unsubscribe();
   });
 
   test('declining a deferred subagent approval ("Not this one") runs write 0 times and settles decision', async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const counter = { reads: 0, writes: 0, titles: [] as string[] };
     const { group, tools } = buildRemindersGroup(counter);
 
@@ -563,7 +555,7 @@ describe("subagent defer end-to-end", () => {
       deferred: true,
     });
     expect(counter.writes).toBe(0);
-    expect(loadChat(db, conversationId).waiting).toBe(0);
+    expect((await loadChat(db, conversationId)).waiting).toBe(0);
 
     unsubscribe();
   });
@@ -575,7 +567,7 @@ describe("subagent defer end-to-end", () => {
 
 describe("read-only subagent and monotonic privilege attenuation", () => {
   test("subagent spawned with readOnly: true has write tools stripped and cannot reach defer", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const counter = { reads: 0, writes: 0, titles: [] as string[] };
     const { group, tools } = buildRemindersGroup(counter);
 
@@ -623,13 +615,13 @@ describe("read-only subagent and monotonic privilege attenuation", () => {
     // Zero writes ran and zero deferred approvals were created!
     expect(counter.writes).toBe(0);
     expect(collector.events.some((e) => e.type === "deferred_approval")).toBe(false);
-    expect(db.select().from(s.decisions).all()).toHaveLength(0);
+    expect(await db.select().from(s.decisions)).toHaveLength(0);
 
     unsubscribe();
   });
 
   test("monotonic attenuation: chat parent with narrow groups cannot spawn a subagent with tools or groups outside those groups", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const counter = { reads: 0, writes: 0, titles: [] as string[] };
     const { group: remindersGroup, tools: remindersTools } = buildRemindersGroup(counter);
 

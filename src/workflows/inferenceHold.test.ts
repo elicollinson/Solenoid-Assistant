@@ -2,11 +2,9 @@
 // another machine's scripts call. That the worker's queue claims nothing while
 // one is live is ./v2/runtime.test.ts's to check.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { createDb, runMigrations, type Db } from "../db";
+import { type Db } from "../db";
+import { createTestDb } from "../db/test";
 import * as s from "../db/schema";
 import { createInferenceRoutes } from "../http/routes/inference";
 import { chatBusy, holdForChat, holdInference, inferenceHeld, inferenceStatus, releaseForChat, releaseInference, type InferenceHoldStatus } from "./inferenceHold";
@@ -15,87 +13,86 @@ import { requestWorkflowRun } from "./runner";
 import { syncWorkflowCatalog } from "./sync";
 import { linkCatalogSkills } from "./v2/link";
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 const at = (minutes: number) => new Date(Date.UTC(2026, 9, 24, 3, minutes));
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "solenoid-hold-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  syncWorkflowCatalog(db);
-  ensureBuiltinSkills(db);
-  linkCatalogSkills(db);
+beforeEach(async () => {
+  const t = await createTestDb("inference-hold");
+  db = t.db;
+  teardown = t.teardown;
+  await syncWorkflowCatalog(db);
+  await ensureBuiltinSkills(db);
+  await linkCatalogSkills(db);
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
 });
 
 describe("holds", () => {
-  test("are named, so one holder releasing leaves another's hold in place", () => {
-    holdInference(db, { holder: "evals:a" }, at(0));
-    holdInference(db, { holder: "evals:b", reason: "sweep" }, at(1));
-    expect(releaseInference(db, "evals:a", at(2)).holds.map((hold) => hold.holder)).toEqual(["evals:b"]);
-    expect(inferenceHeld(db, at(2))).toBe(true);
-    expect(releaseInference(db, "evals:b", at(3)).held).toBe(false);
+  test("are named, so one holder releasing leaves another's hold in place", async () => {
+    await holdInference(db, { holder: "evals:a" }, at(0));
+    await holdInference(db, { holder: "evals:b", reason: "sweep" }, at(1));
+    expect((await releaseInference(db, "evals:a", at(2))).holds.map((hold) => hold.holder)).toEqual(["evals:b"]);
+    expect(await inferenceHeld(db, at(2))).toBe(true);
+    expect((await releaseInference(db, "evals:b", at(3))).held).toBe(false);
   });
 
-  test("renew rather than stack when the same holder asks again", () => {
-    holdInference(db, { holder: "evals", minutes: 10 }, at(0));
-    const renewed = holdInference(db, { holder: "evals", minutes: 60 }, at(5));
+  test("renew rather than stack when the same holder asks again", async () => {
+    await holdInference(db, { holder: "evals", minutes: 10 }, at(0));
+    const renewed = await holdInference(db, { holder: "evals", minutes: 60 }, at(5));
     expect(renewed.holds).toHaveLength(1);
     expect(renewed.holds[0]!.expiresAt).toBe(at(65).toISOString());
   });
 
-  test("expire, so a script that dies before releasing cannot pause forever", () => {
-    holdInference(db, { holder: "evals", minutes: 10 }, at(0));
-    expect(inferenceHeld(db, at(9))).toBe(true);
-    expect(inferenceHeld(db, at(10))).toBe(false);
+  test("expire, so a script that dies before releasing cannot pause forever", async () => {
+    await holdInference(db, { holder: "evals", minutes: 10 }, at(0));
+    expect(await inferenceHeld(db, at(9))).toBe(true);
+    expect(await inferenceHeld(db, at(10))).toBe(false);
     // And the lapsed one does not block the same holder from holding again.
-    expect(holdInference(db, { holder: "evals", minutes: 10 }, at(20)).held).toBe(true);
+    expect((await holdInference(db, { holder: "evals", minutes: 10 }, at(20))).held).toBe(true);
   });
 
-  test("refuse a holder name that could not be released safely", () => {
-    expect(() => holdInference(db, { holder: "evals; drop" })).toThrow();
+  test("refuse a holder name that could not be released safely", async () => {
+    await expect(holdInference(db, { holder: "evals; drop" })).rejects.toThrow();
   });
 });
 
 describe("a chat turn's own hold", () => {
-  test("is seen by the workflow queue and not by anything that queues a run a person asked for", () => {
+  test("is seen by the workflow queue and not by anything that queues a run a person asked for", async () => {
     const now = new Date("2026-11-30T12:00:00Z");
-    holdForChat(db, "conversation-1", now);
-    expect(chatBusy(db, now)).toBe(true);
+    await holdForChat(db, "conversation-1", now);
+    expect(await chatBusy(db, now)).toBe(true);
     // Not a hold in the other sense: a run asked for from chat still starts, and an eval script's status is unchanged.
-    expect(inferenceHeld(db, now)).toBe(false);
-    expect(inferenceStatus(db, now).holds).toEqual([]);
+    expect(await inferenceHeld(db, now)).toBe(false);
+    expect((await inferenceStatus(db, now)).holds).toEqual([]);
 
-    holdForChat(db, "conversation-2", now);
-    releaseForChat(db, "conversation-1", now);
-    expect(chatBusy(db, now)).toBe(true);
-    releaseForChat(db, "conversation-2", now);
-    expect(chatBusy(db, now)).toBe(false);
+    await holdForChat(db, "conversation-2", now);
+    await releaseForChat(db, "conversation-1", now);
+    expect(await chatBusy(db, now)).toBe(true);
+    await releaseForChat(db, "conversation-2", now);
+    expect(await chatBusy(db, now)).toBe(false);
   });
 
-  test("runs out on its own, so a server that died mid-turn does not hold the queue for long", () => {
+  test("runs out on its own, so a server that died mid-turn does not hold the queue for long", async () => {
     const now = new Date("2026-11-30T12:00:00Z");
-    holdForChat(db, "conversation-1", now);
-    expect(chatBusy(db, new Date(now.getTime() + 9 * 60_000))).toBe(true);
-    expect(chatBusy(db, new Date(now.getTime() + 11 * 60_000))).toBe(false);
+    await holdForChat(db, "conversation-1", now);
+    expect(await chatBusy(db, new Date(now.getTime() + 9 * 60_000))).toBe(true);
+    expect(await chatBusy(db, new Date(now.getTime() + 11 * 60_000))).toBe(false);
   });
 });
 
 describe("what a hold reports as queued", () => {
-  test("is the runs asked for and not yet started, whoever asked", () => {
-    holdInference(db, { holder: "evals" }, at(0));
-    const fromChat = requestWorkflowRun(db, "log-monitoring", {}, { now: at(1), source: { kind: "chat" } });
-    requestWorkflowRun(db, "message-extraction", {}, { now: at(2), trigger: "schedule" });
-    expect(inferenceStatus(db, at(3)).queued).toBe(2);
+  test("is the runs asked for and not yet started, whoever asked", async () => {
+    await holdInference(db, { holder: "evals" }, at(0));
+    const fromChat = await requestWorkflowRun(db, "log-monitoring", {}, { now: at(1), source: { kind: "chat" } });
+    await requestWorkflowRun(db, "message-extraction", {}, { now: at(2), trigger: "schedule" });
+    expect((await inferenceStatus(db, at(3))).queued).toBe(2);
 
     // Started, as the worker would once the hold lifts.
-    db.update(s.workflowRuns).set({ state: "running" }).where(eq(s.workflowRuns.id, fromChat.runId)).run();
-    expect(releaseInference(db, "evals", at(4)).queued).toBe(1);
+    await db.update(s.workflowRuns).set({ state: "running" }).where(eq(s.workflowRuns.id, fromChat.runId));
+    expect((await releaseInference(db, "evals", at(4))).queued).toBe(1);
   });
 });
 

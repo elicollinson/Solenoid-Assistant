@@ -115,7 +115,7 @@ export async function completeInventory(
     }
     await rawRun(
       dbx,
-      "INSERT INTO source_status(kind,collected_at,coverage_from,coverage_to) VALUES(?,?,?,?) ON CONFLICT(kind) DO UPDATE SET collected_at=excluded.collected_at,coverage_from=min(source_status.coverage_from,excluded.coverage_from),coverage_to=max(source_status.coverage_to,excluded.coverage_to)",
+      "INSERT INTO source_status(kind,collected_at,coverage_from,coverage_to) VALUES(?,?,?,?) ON CONFLICT(kind) DO UPDATE SET collected_at=excluded.collected_at,coverage_from=LEAST(source_status.coverage_from,excluded.coverage_from),coverage_to=GREATEST(source_status.coverage_to,excluded.coverage_to)",
       [kind, new Date(), new Date(from), new Date(to)],
     );
   });

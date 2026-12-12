@@ -21,7 +21,7 @@ const doomed = await uncataloguedWorkflows(db);
 
 if (doomed.length === 0) {
   console.log(`${path} — nothing to prune; every workflow on the list has code behind it.`);
-  db.$client.close();
+  await db.$client.close();
   process.exit(0);
 }
 
@@ -39,7 +39,7 @@ if (!assumeYes) {
   rl.close();
   if (answer !== "y" && answer !== "yes") {
     console.log("Left alone.");
-    db.$client.close();
+    await db.$client.close();
     process.exit(0);
   }
 }
@@ -52,4 +52,4 @@ console.log(
     `${result.unscopedSuggestions ? `; ${result.unscopedSuggestions} suggestion(s) left unscoped` : ""}`,
 );
 
-db.$client.close();
+await db.$client.close();

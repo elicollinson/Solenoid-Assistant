@@ -79,7 +79,7 @@ This deployment intentionally runs the portable part of Solenoid. A Linux
 container cannot use macOS PhotoKit/`osxphotos`; direct Photos screenshot flows
 are unavailable. iMessage and Contacts also remain unavailable until a separate
 host-side, read-only snapshot bridge is added. The API, web UI, scheduled worker,
-Prompt Guard, remote model providers, SQLite state, OKF store, Phoenix traces,
+Prompt Guard, remote model providers, PostgreSQL state (through dbproxy), OKF store, Phoenix traces,
 and VictoriaLogs shipping run in mini-cloud.
 
 mini-cloud's app runbook contains the SOPS variable inventory, one-time Prompt

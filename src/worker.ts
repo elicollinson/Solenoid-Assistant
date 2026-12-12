@@ -32,7 +32,7 @@ initTracing();
 
 import { Cron } from "croner";
 import { eq } from "drizzle-orm";
-import { getDb } from "./db";
+import { getDb, runMigrations } from "./db";
 import * as s from "./db/schema";
 import { recordSkippedFiring, releaseAnsweredPauses, supersedeStoppedRun } from "./workflows/v2/runs";
 import { flushLogs, log, shutdownLogging, withLogContext } from "./core/logger";
@@ -62,6 +62,8 @@ const scheduler = log.child("scheduler");
 const RELOAD_MS = 30_000;
 
 const db = getDb();
+// The server migrates too; whichever starts first does the work.
+await runMigrations(db);
 const okfCapture = await installHistoryRuntime();
 const stopEmbeddings = startEmbeddingWorker(knowledgeIndex(undefined, () => db),
   state => scheduler.warn(`Knowledge embedding worker: ${state}`));

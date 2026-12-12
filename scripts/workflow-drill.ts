@@ -92,7 +92,7 @@ if (command === "setup") {
     ids.push(uuid);
   }
   await completeInventory("photos", ids, new Date(now - 7 * 24 * 3600_000).toISOString(), new Date(now).toISOString(), db);
-  db.$client.close();
+  await db.$client.close();
 
   console.log(`Drill database at ${DB} with ${count} stand-in screenshots.\n`);
   console.log("In every terminal you use for the drill, set:\n");
@@ -229,7 +229,7 @@ if (command === "setup") {
     const open = await rawAll<{ title: string }>(db, "SELECT title FROM decisions WHERE state = 'open'");
     console.log(`Saved to Collections: ${saved?.n ?? 0}. Open questions: ${open.length ? open.map((q) => q.title).join("; ") : "none"}.`);
   }
-  db.$client.close();
+  await db.$client.close();
 } else if (command === "revoke" || command === "edit-skill" || command === "skill-off" || command === "skill-on" || command === "drop") {
   // The things a person or the agent would do through the screen or chat, done
   // directly so a drill can be timed against a run in flight.
@@ -257,7 +257,7 @@ if (command === "setup") {
     await putRecord("photos", argument, null, new Date().toISOString(), db);
     console.log(`${argument} is gone from the source store.`);
   }
-  db.$client.close();
+  await db.$client.close();
 } else {
   console.error("Usage: bun run scripts/workflow-drill.ts setup [count] | model | set <mode> | status | revoke | edit-skill | skill-off | skill-on | drop <uuid>");
   process.exit(1);

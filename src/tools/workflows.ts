@@ -234,7 +234,7 @@ export function workflowsGroup(context: ToolGroupContext): ToolGroup {
       return {
         slug,
         count: runs.length,
-        runs: runs.map(async run => ({
+        runs: runs.map(run => ({
           id: run.id,
           label: `Run ${run.ordinal}`,
           ordinal: run.ordinal,

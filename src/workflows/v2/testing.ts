@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatMessage, ChatOptions, ChatProvider } from "@elicollinson/solenoid-engine";
 import { eq } from "drizzle-orm";
-import { createDb, runMigrations, ulid, type Db } from "../../db";
+import { ulid, type Db } from "../../db";
+import { createTestDb } from "../../db/test";
 import * as s from "../../db/schema";
 import { ensureBuiltinSkills } from "../../db/skills";
 import { assetPath } from "../../sources/assets";
@@ -78,7 +79,8 @@ export interface TestWorld {
   dir: string;
   model: ScriptedModel;
   runtime: WorkflowRuntime;
-  workflow: typeof s.workflows.$inferSelect;
+  /** The screenshot-ingestion row as it stands now: read each time, since approving and editing change it. */
+  workflow(): Promise<typeof s.workflows.$inferSelect>;
   notified: Array<{ id: string; title: string }>;
   /** Put a collected screenshot in the source store, captured `hoursAgo` before `now`. */
   addScreenshot(uuid: string, hoursAgo?: number): Promise<void>;
@@ -117,8 +119,8 @@ export async function testWorld(options: Partial<WorkflowRuntimeOptions> = {}): 
   process.env.SOURCE_ASSET_DIR = join(dir, "assets");
   mkdirSync(process.env.SOURCE_ASSET_DIR, { recursive: true });
 
-  const db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+  const t = await createTestDb("workflows-v2-world");
+  const db = t.db;
   await syncWorkflowCatalog(db, NOW);
   await ensureBuiltinSkills(db, NOW);
   await linkCatalogSkills(db, NOW);
@@ -135,18 +137,16 @@ export async function testWorld(options: Partial<WorkflowRuntimeOptions> = {}): 
     ...options,
   });
 
-  const workflowRow = (await db.select().from(s.workflows).where(eq(s.workflows.slug, "screenshot-ingestion")))[0]!;
-  const workflow = () => workflowRow;
+  const workflow = async () => (await db.select().from(s.workflows).where(eq(s.workflows.slug, "screenshot-ingestion")))[0]!;
   const ids: string[] = [];
+  let closed = false;
 
   return {
     db,
     dir,
     model,
     runtime,
-    get workflow() {
-      return workflow();
-    },
+    workflow,
     notified,
     async addScreenshot(uuid, hoursAgo = 1) {
       // Each screenshot is its own bytes, so each has its own hash.
@@ -159,14 +159,17 @@ export async function testWorld(options: Partial<WorkflowRuntimeOptions> = {}): 
       await completeInventory("photos", ids, "2026-01-01T00:00:00.000Z", NOW.toISOString(), db);
     },
     async run(args = { start: new Date(NOW.getTime() - 24 * 3600_000).toISOString(), end: NOW.toISOString() }) {
-      const { runId } = await requestSkillRun(db, workflow(), args, { now: NOW });
+      const { runId } = await requestSkillRun(db, await workflow(), args, { now: NOW });
       await runtime.queue.idle();
       return runId;
     },
     runRow: async (runId) => (await db.select().from(s.workflowRuns).where(eq(s.workflowRuns.id, runId)))[0]!,
     async close() {
+      // A file's afterEach closes the last world again after a test that made none.
+      if (closed) return;
+      closed = true;
       await runtime.close();
-      await db.$client.close();
+      await t.teardown();
       if (previousAssets === undefined) delete process.env.SOURCE_ASSET_DIR;
       else process.env.SOURCE_ASSET_DIR = previousAssets;
       rmSync(dir, { recursive: true, force: true });

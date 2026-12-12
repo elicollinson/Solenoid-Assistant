@@ -127,16 +127,18 @@ export class KnowledgeIndex {
    * from an existing corpus even if the process dies before the post-write hook. */
   async prepareWrite() {
     if (existsSync(this.root)) await this.reconcile();
-    else await rawRun(this.dbFactory(), "INSERT INTO okf_search_scopes(scope,created_at) VALUES (?,?) ON CONFLICT DO NOTHING", [this.root, new Date(this.now())]);
+    else await rawRun(this.dbFactory(), "INSERT INTO okf_search_scopes(scope,initialized_at) VALUES (?,?) ON CONFLICT DO NOTHING", [this.root, new Date(this.now())]);
   }
 
-  /** Synchronous transaction/scan keeps concurrent server and worker passes ordered.
+  /** A serialized transaction/scan keeps concurrent server and worker passes ordered.
    * Initial discovery does not opt old memories into a paid backfill. */
   async reconcile(options: { enroll?: "all" | string[]; retryFailed?: boolean } = {}): Promise<IndexStatus> {
     if (await this.writeInProgress()) return this.status();
     let problems = 0;
     const db = this.dbFactory();
     await db.transaction(async (tx) => {
+      // One pass per bundle at a time, as BEGIN IMMEDIATE gave on SQLite; released at commit or rollback.
+      await rawRun(tx, "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", [`okf-search:${this.root}`]);
       const scanned = scan(this.root, this.parsed); // throwing rolls back, including absence handling
       problems = scanned.problems.length;
       const initialized = (await rawAll(tx, "SELECT 1 FROM okf_search_scopes WHERE scope=?", [this.root])).length > 0;
@@ -184,9 +186,9 @@ export class KnowledgeIndex {
       // Jobs queued under another model are never worked: only this configuration's are claimed.
       // Finished vectors of another model are kept, so switching back does not embed them again.
       await rawRun(tx, "DELETE FROM okf_search_chunks WHERE scope=? AND config_id<>? AND state<>'ready'", [this.root, this.configId]);
-      if (options.retryFailed) await rawRun(tx, `UPDATE okf_search_chunks SET state='pending',attempts=0,next_attempt=NULL,error=NULL
+      if (options.retryFailed) await rawRun(tx, `UPDATE okf_search_chunks SET state='pending',attempts=0,next_attempt=to_timestamp(0),error=NULL
         WHERE scope=? AND config_id=? AND state='failed'`, [this.root, this.configId]);
-      await rawRun(tx, "INSERT INTO okf_search_scopes(scope,created_at) VALUES (?,?) ON CONFLICT DO NOTHING", [this.root, new Date(this.now())]);
+      await rawRun(tx, "INSERT INTO okf_search_scopes(scope,initialized_at) VALUES (?,?) ON CONFLICT DO NOTHING", [this.root, new Date(this.now())]);
     });
     return this.status(problems);
   }
@@ -257,7 +259,7 @@ export class KnowledgeIndex {
       const candidate = (await rawAll<Chunk>(tx, `SELECT c.* FROM okf_search_chunks c JOIN okf_search_documents d
         ON d.scope=c.scope AND d.concept_id=c.concept_id AND d.approved_config=c.config_id
         WHERE c.scope=? AND c.config_id=? AND ((c.state IN ('pending','retry') AND c.next_attempt<=?)
-        OR (c.state='running' AND c.lease_until<=?)) ORDER BY c.next_attempt,c.concept_id,c.input_hash LIMIT 1`,
+        OR (c.state='running' AND c.lease_until<=?)) ORDER BY c.next_attempt,c.concept_id,c.input_hash LIMIT 1 FOR UPDATE OF c SKIP LOCKED`,
         [this.root, this.configId, new Date(now), new Date(now)]))[0];
       if (!candidate) return undefined;
       await rawRun(tx, `UPDATE okf_search_chunks SET state='running',owner=?,lease_until=?,attempts=attempts+1
@@ -273,9 +275,9 @@ export class KnowledgeIndex {
       // The file may have changed while awaiting Google. Reconcile before publishing.
       const doc = (await rawAll<Pick<Document, "concept_id" | "source_hash">>(db, "SELECT concept_id,source_hash FROM okf_search_documents WHERE scope=? AND concept_id=?", [this.root, job.concept_id]))[0];
       if (!doc || !this.current(doc)) await this.reconcile();
-      const wrote = (await rawAll<{ 1: unknown }>(db, `UPDATE okf_search_chunks SET vector=?,state='ready',owner=NULL,lease_until=NULL,error=NULL
+      const wrote = (await rawAll<{ 1: unknown }>(db, `UPDATE okf_search_chunks SET vector=?::vector,dim=?,state='ready',owner=NULL,lease_until=to_timestamp(0),error=NULL
         WHERE scope=? AND concept_id=? AND config_id=? AND input_hash=? AND owner=? RETURNING 1`,
-        [encode(vector), this.root, job.concept_id, this.configId, job.input_hash, owner])).length;
+        [encode(vector), vector.length, this.root, job.concept_id, this.configId, job.input_hash, owner])).length;
       return wrote ? "ready" : "superseded";
     } catch (error) {
       const safe = error instanceof EmbeddingError ? error : new EmbeddingError("index_unavailable", true);
@@ -283,7 +285,7 @@ export class KnowledgeIndex {
       const retry = budget || (safe.retryable && job.attempts < 4);
       const next = budget ? new Date(Date.parse(this.today()) + 86_400_000)
         : new Date(this.now() + Math.min(300_000, 1000 * 2 ** job.attempts) + Math.floor(Math.random() * 1000));
-      await rawRun(db, `UPDATE okf_search_chunks SET state=?,error=?,next_attempt=?,owner=NULL,lease_until=NULL,
+      await rawRun(db, `UPDATE okf_search_chunks SET state=?,error=?,next_attempt=?,owner=NULL,lease_until=to_timestamp(0),
         attempts=attempts-? WHERE scope=? AND concept_id=? AND config_id=? AND input_hash=? AND owner=?`,
         [retry ? "retry" : "failed", safe.code, next, budget ? 1 : 0, this.root, job.concept_id, this.configId, job.input_hash, owner]);
       return safe.code;

@@ -14,7 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { createDb, runMigrations, type Db } from "../../../src/db";
+import { type Db } from "../../../src/db";
+import { createTestDb } from "../../../src/db/test";
 import { loadCalendar, loadCalendarItem, type CalendarPayload } from "../../../src/db/queries/calendar";
 import { loadHome, type HomePayload } from "../../../src/db/queries/home";
 import { loadActivity, type ActivityPage } from "../../../src/db/queries/activity";
@@ -39,7 +40,8 @@ import { loadRecommendation, loadRecommendations } from "../../../src/db/queries
 import { proposeRecommendation } from "../../../src/db/mutations/recommendations";
 import { PHONE_NAV, PhoneScreen, isPhoneTab, phoneFrame } from "./phone/chrome";
 
-let dir: string;
+let teardown: () => Promise<void>;
+let fixtureDir: string;
 let db: Db;
 let home: HomePayload;
 let page: ActivityPage;
@@ -67,26 +69,27 @@ const inFrame = (node: ReactNode) =>
   );
 
 beforeAll(async () => {
-  dir = mkdtempSync(join(tmpdir(), "solenoid-phone-render-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
-  await reindexOkf(db, { root: writeOkfFixture(join(dir, "okf")), now: MORNING });
-  seedDesignFixtures(db, { now: MORNING });
+  const t = await createTestDb("phone-render");
+  db = t.db;
+  teardown = t.teardown;
+  fixtureDir = mkdtempSync(join(tmpdir(), "phone-okf-"));
+  await reindexOkf(db, { root: writeOkfFixture(join(fixtureDir, "okf")), now: MORNING });
+  await seedDesignFixtures(db, { now: MORNING });
 
-  home = loadHome(db, MORNING, "phone");
-  page = loadActivity(db, { now: MORNING });
-  calendar = loadCalendar(db, MORNING, "phone");
-  knowledge = loadKnowledge(db, MORNING, "phone");
-  workflows = loadWorkflows(db, MORNING, "phone");
+  home = await loadHome(db, MORNING, "phone");
+  page = await loadActivity(db, { now: MORNING });
+  calendar = await loadCalendar(db, MORNING, "phone");
+  knowledge = await loadKnowledge(db, MORNING, "phone");
+  workflows = await loadWorkflows(db, MORNING, "phone");
 });
 
-afterAll(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterAll(async () => {
+  await teardown();
+  rmSync(fixtureDir, { recursive: true, force: true });
 });
 
 describe("the frame", () => {
-  test("the menu carries every destination, under the rail's groups and names", () => {
+  test("the menu carries every destination, under the rail's groups and names", async () => {
     // Nine places, one tap each from the drawer: nothing is filed behind
     // another screen, and nothing the phone has no screen for is offered.
     const markup = inFrame(null);
@@ -103,7 +106,7 @@ describe("the frame", () => {
     expect(isPhoneTab("Screening")).toBe(false);
   });
 
-  test("the menu marks the screen you are on, and a closed one is out of reach", () => {
+  test("the menu marks the screen you are on, and a closed one is out of reach", async () => {
     const markup = renderToStaticMarkup(
       <PhoneScreen tab="Reminders" onTab={noop}>
         {null}
@@ -117,14 +120,14 @@ describe("the frame", () => {
     expect(markup).not.toContain("tabbar");
   });
 
-  test("the frame is the phone's, and says so where the scrollbars are read off", () => {
+  test("the frame is the phone's, and says so where the scrollbars are read off", async () => {
     expect(inFrame(null)).toContain('data-frame="phone"');
   });
 });
 
 describe("frame", () => {
   // The frame is the window everywhere: no device-on-a-canvas border, corners or shadow.
-  test("it fills the window, measured in dvh because iOS moves vh", () => {
+  test("it fills the window, measured in dvh because iOS moves vh", async () => {
     const style = phoneFrame();
     expect(style.width).toBe("100%");
     expect(style.height).toBe("100dvh");
@@ -135,14 +138,14 @@ describe("frame", () => {
 
   // iOS reports a home-screen app's viewport shorter than its window; the frame
   // takes the measured height when there is one, pinned so the page can't scroll.
-  test("installed, it is pinned to the window and takes the measured height", () => {
+  test("installed, it is pinned to the window and takes the measured height", async () => {
     const style = phoneFrame(true);
     expect(style.position).toBe("fixed");
     expect(style.height).toBe("var(--app-height, 100dvh)");
   });
 
 
-  test("the header owns the inset the status bar sits in", () => {
+  test("the header owns the inset the status bar sits in", async () => {
     expect(inFrame(null)).toContain("var(--safe-top)");
   });
 });
@@ -159,17 +162,17 @@ describe("activity", () => {
     );
   const items = () => page.entries.map((e) => e.item);
 
-  test("says what I did overnight in the phone's words, not the desktop's", () => {
+  test("says what I did overnight in the phone's words, not the desktop's", async () => {
     expect(markup()).toContain("Nine things done overnight.");
     expect(markup()).not.toContain("I handled nine things overnight.");
   });
 
-  test("what is still stopped on you is the second half, and it is amber", () => {
+  test("what is still stopped on you is the second half, and it is amber", async () => {
     expect(markup()).toContain("a word from you before I go further.");
     expect(markup()).toContain("var(--signal-amber-text)");
   });
 
-  test("every entry the feed holds is drawn, grouped by day", () => {
+  test("every entry the feed holds is drawn, grouped by day", async () => {
     const drawn = markup();
     for (const entry of page.entries) {
       expect(drawn).toContain(entry.section);
@@ -177,7 +180,7 @@ describe("activity", () => {
     }
   });
 
-  test("only what needs you carries buttons", () => {
+  test("only what needs you carries buttons", async () => {
     const drawn = markup();
     const prominent = items()
       .filter((i) => i.prominent && i.actions.length && !(i.state === "running" && i.progress));
@@ -188,7 +191,7 @@ describe("activity", () => {
     if (quiet?.actions[0]) expect(drawn).not.toContain(`>${quiet.actions[0].label}<`);
   });
 
-  test("a running entry draws its progress, not the desktop's row of buttons", () => {
+  test("a running entry draws its progress, not the desktop's row of buttons", async () => {
     // The seed marks the running entry prominent as well. The design draws it
     // as a quiet line with its meter, and Open / Pause / Trace at 390px is
     // three half-buttons — so the meter wins.
@@ -199,7 +202,7 @@ describe("activity", () => {
     expect(drawn).toContain("var(--meter-fill)");
   });
 
-  test("settling one takes its buttons away and turns it done", () => {
+  test("settling one takes its buttons away and turns it done", async () => {
     const gated = items().find((i) => i.decisionId && i.prominent && i.actions.length);
     if (!gated?.decisionId || !gated.actions[0]) throw new Error("the fixtures no longer hold a gated entry");
     const after = markup(new Set([gated.decisionId]));
@@ -212,35 +215,35 @@ describe("the calendar", () => {
   const markup = () =>
     inFrame(<CalendarPhone calendar={calendar} detail={loading} openId={null} onOpen={noop} onInvoke={noop} />);
 
-  test("draws the week as seven cells and the day as a list", () => {
+  test("draws the week as seven cells and the day as a list", async () => {
     const drawn = markup();
     for (const day of calendar.days) expect(drawn).toContain(`>${day.date}<`);
     for (const item of calendar.items.filter((i) => i.day === "d0")) expect(drawn).toContain(esc(item.title));
   });
 
-  test("says something about the day you are on rather than about the week", () => {
+  test("says something about the day you are on rather than about the week", async () => {
     expect(markup()).toContain(esc(calendar.days[0]?.lede ?? ""));
   });
 
-  test("nothing from another day is on the page", () => {
+  test("nothing from another day is on the page", async () => {
     const drawn = markup();
     const elsewhere = calendar.items.find((i) => i.day === "d3" && !calendar.items.some((o) => o.day === "d0" && o.title === i.title));
     if (elsewhere) expect(drawn).not.toContain(`>${elsewhere.title}<`);
   });
 
-  test("the now-line marks where today has got to", () => {
+  test("the now-line marks where today has got to", async () => {
     // 09:20 in the fixture clock, drawn against the day rather than beside it.
     expect(markup()).toContain("09:20");
   });
 
-  test("what I am holding back from sits under the agenda", () => {
+  test("what I am holding back from sits under the agenda", async () => {
     expect(markup()).toContain("holding both boiler windows");
   });
 
-  test("a tapped block opens a sheet with its own account", () => {
+  test("a tapped block opens a sheet with its own account", async () => {
     const item = calendar.items.find((i) => i.day === "d0" && i.kind === "event");
     if (!item) throw new Error("the week no longer holds an event on day zero");
-    const detail = loadCalendarItem(db, item.id, MORNING);
+    const detail = await loadCalendarItem(db, item.id, MORNING);
     if (!detail) throw new Error(`${item.title} did not load`);
     const drawn = inFrame(
       <CalendarPhone
@@ -261,38 +264,38 @@ describe("the calendar", () => {
 describe("things I know", () => {
   const markup = () => inFrame(<MemoryPhone knowledge={knowledge} detail={loading} openId={null} onOpen={noop} />);
 
-  test("opens with a sentence rather than with two counts", () => {
+  test("opens with a sentence rather than with two counts", async () => {
     expect(markup()).toContain(esc("Everything I've written down."));
     expect(markup()).not.toContain("discrete facts pulled out of them");
   });
 
-  test("the group filters are folded behind one chip until asked for", () => {
+  test("the group filters are folded behind one chip until asked for", async () => {
     const drawn = markup();
     expect(drawn).toContain("Filter · ");
     // Folded, the only buttons above the list are that chip: no filter's own.
     for (const filter of knowledge.filters) expect(drawn).not.toContain(`>${esc(filter.label)}</button>`);
   });
 
-  test("every memory is a row under its own group", () => {
+  test("every memory is a row under its own group", async () => {
     const drawn = markup();
     for (const group of knowledge.groups) expect(drawn).toContain(esc(group));
     for (const row of knowledge.rows) expect(drawn).toContain(esc(row.name));
   });
 
-  test("a row says what the memory is, since there is no column to say it in", () => {
+  test("a row says what the memory is, since there is no column to say it in", async () => {
     const withBlurb = knowledge.rows.find((r) => r.blurb);
     if (!withBlurb) throw new Error("the bundle no longer produces a blurb");
     expect(markup()).toContain(esc(withBlurb.blurb));
   });
 
-  test("what I have not settled sits under the list", () => {
+  test("what I have not settled sits under the list", async () => {
     expect(markup()).toContain("I have not merged the two Ferris addresses.");
   });
 
-  test("a tapped memory opens a sheet with its fields and their provenance", () => {
+  test("a tapped memory opens a sheet with its fields and their provenance", async () => {
     const row = knowledge.rows.find((r) => r.facts > 0);
     if (!row) throw new Error("the bundle no longer produces a memory with fields");
-    const detail = loadKnowledgeObject(db, row.id, MORNING);
+    const detail = await loadKnowledgeObject(db, row.id, MORNING);
     if (!detail) throw new Error(`${row.name} did not load`);
     const drawn = inFrame(
       <MemoryPhone knowledge={knowledge} detail={{ status: "ready", data: detail }} openId={row.id} onOpen={noop} />,
@@ -302,10 +305,10 @@ describe("things I know", () => {
     expect(drawn).toContain(row.uri);
   });
 
-  test("nothing here claims a write path into the store it does not have", () => {
+  test("nothing here claims a write path into the store it does not have", async () => {
     const row = knowledge.rows[0];
     if (!row) throw new Error("the bundle produced no memories");
-    const detail = loadKnowledgeObject(db, row.id, MORNING);
+    const detail = await loadKnowledgeObject(db, row.id, MORNING);
     if (!detail) throw new Error(`${row.name} did not load`);
     const drawn = inFrame(
       <MemoryPhone knowledge={knowledge} detail={{ status: "ready", data: detail }} openId={row.id} onOpen={noop} />,
@@ -332,14 +335,14 @@ describe("workflows", () => {
       />,
     );
 
-  test("groups by what each one needs rather than only offering filters", () => {
+  test("groups by what each one needs rather than only offering filters", async () => {
     const drawn = markup();
     for (const heading of ["Waiting on you", "Going now", "Stopped", "Ran, nothing needed", "Paused by you"]) {
       expect(drawn).toContain(heading);
     }
   });
 
-  test("every workflow is there, each with the line written for this width", () => {
+  test("every workflow is there, each with the line written for this width", async () => {
     const drawn = markup();
     for (const row of workflows.rows) {
       expect(drawn).toContain(esc(row.name));
@@ -348,7 +351,7 @@ describe("workflows", () => {
     }
   });
 
-  test("the desktop's columns are not squeezed in beside them", () => {
+  test("the desktop's columns are not squeezed in beside them", async () => {
     // Cadence and step survive as one mono line; "last run" does not, because
     // three columns of machine facts at 390px is what the sheet is for.
     const drawn = markup();
@@ -356,7 +359,7 @@ describe("workflows", () => {
     expect(drawn).not.toContain("Running since 06:12");
   });
 
-  test("a pause the server has written moves the row rather than only dimming it", () => {
+  test("a pause the server has written moves the row rather than only dimming it", async () => {
     const running = workflows.rows.find((r) => r.state === "running");
     if (!running) throw new Error("nothing is running in the fixtures");
     const before = markup();
@@ -370,10 +373,10 @@ describe("workflows", () => {
     expect(after).toContain("Paused by you");
   });
 
-  test("a tapped row opens the summary, the gate and the rule, with the other three tabs behind chips", () => {
+  test("a tapped row opens the summary, the gate and the rule, with the other three tabs behind chips", async () => {
     const gated = workflows.rows.find((r) => r.state === "attention");
     if (!gated) throw new Error("nothing is waiting on you in the fixtures");
-    const detail = loadWorkflow(db, gated.slug, MORNING, "phone");
+    const detail = await loadWorkflow(db, gated.slug, MORNING, "phone");
     if (!detail) throw new Error(`${gated.slug} did not load`);
     const drawn = inFrame(
       <WorkflowsPhone
@@ -396,10 +399,10 @@ describe("workflows", () => {
     expect(drawn).not.toContain("Recent executions");
   });
 
-  test("a gate answered in this browser is drawn closed, not asked again", () => {
+  test("a gate answered in this browser is drawn closed, not asked again", async () => {
     const gated = workflows.rows.find((r) => r.state === "attention");
     if (!gated) throw new Error("nothing is waiting on you in the fixtures");
-    const detail = loadWorkflow(db, gated.slug, MORNING, "phone");
+    const detail = await loadWorkflow(db, gated.slug, MORNING, "phone");
     if (!detail?.gate) throw new Error(`${gated.slug} has no gate`);
     const sheet = (resolved: ReadonlySet<string>) =>
       inFrame(
@@ -419,9 +422,9 @@ describe("workflows", () => {
     expect(sheet(new Set([detail.gate.id]))).not.toContain(esc(detail.gate.title));
   });
 
-  test("the sheet says it in the phone's words, not the desktop's summary", () => {
-    const detail = loadWorkflow(db, "weekly-digest", MORNING, "phone");
-    const desktop = loadWorkflow(db, "weekly-digest", MORNING);
+  test("the sheet says it in the phone's words, not the desktop's summary", async () => {
+    const detail = await loadWorkflow(db, "weekly-digest", MORNING, "phone");
+    const desktop = await loadWorkflow(db, "weekly-digest", MORNING);
     if (!detail || !desktop) throw new Error("the digest did not load");
     const drawn = inFrame(
       <WorkflowsPhone
@@ -439,8 +442,8 @@ describe("workflows", () => {
     expect(drawn).not.toContain(esc(desktop.summary ?? ""));
   });
 
-  test("a design fixture, with no code behind it, does not claim it can start a run", () => {
-    const detail = loadWorkflow(db, "bill-watch", MORNING, "phone");
+  test("a design fixture, with no code behind it, does not claim it can start a run", async () => {
+    const detail = await loadWorkflow(db, "bill-watch", MORNING, "phone");
     if (!detail) throw new Error("bill-watch did not load");
     const drawn = inFrame(
       <WorkflowsPhone
@@ -457,8 +460,8 @@ describe("workflows", () => {
     expect(drawn).toMatch(/<button[^>]*disabled[^>]*>Run it now<\/button>/);
   });
 
-  test("the sheet carries the desktop's other three tabs, on the run you picked", () => {
-    const detail = loadWorkflow(db, "vendor-reconciliation", MORNING, "phone");
+  test("the sheet carries the desktop's other three tabs, on the run you picked", async () => {
+    const detail = await loadWorkflow(db, "vendor-reconciliation", MORNING, "phone");
     if (!detail || !detail.executions[0]) throw new Error("vendor-reconciliation kept no runs");
     const sheet = (tab: "Summary" | "Executions" | "Trace" | "Logs") =>
       inFrame(
@@ -491,8 +494,8 @@ describe("workflows", () => {
     expect(logs).toContain("raw log");
   });
 
-  test("a running workflow can be stopped from the sheet, and says so while it is", () => {
-    const detail = loadWorkflow(db, "vendor-reconciliation", MORNING, "phone");
+  test("a running workflow can be stopped from the sheet, and says so while it is", async () => {
+    const detail = await loadWorkflow(db, "vendor-reconciliation", MORNING, "phone");
     if (!detail || detail.state !== "running") throw new Error("vendor-reconciliation is not running in the fixtures");
     const sheet = (edits: Partial<WorkflowEdits>) =>
       inFrame(
@@ -534,7 +537,7 @@ describe("workflows", () => {
     expect(runGoing({ executions: [] })).toBe(false);
 
     // A workflow that is not running offers no stop.
-    const idleDetail = loadWorkflow(db, "bill-watch", MORNING, "phone");
+    const idleDetail = await loadWorkflow(db, "bill-watch", MORNING, "phone");
     if (!idleDetail) throw new Error("bill-watch did not load");
     expect(
       inFrame(
@@ -552,8 +555,8 @@ describe("workflows", () => {
     ).not.toContain("Kill run");
   });
 
-  test("the standing rule can be edited from the sheet", () => {
-    const detail = loadWorkflow(db, "contract-review", MORNING, "phone");
+  test("the standing rule can be edited from the sheet", async () => {
+    const detail = await loadWorkflow(db, "contract-review", MORNING, "phone");
     if (!detail) throw new Error("contract-review did not load");
     const drawn = inFrame(
       <WorkflowsPhone
@@ -572,14 +575,14 @@ describe("workflows", () => {
     expect(drawn).not.toMatch(/<button[^>]*disabled[^>]*>(Edit instructions|Give me a rule)<\/button>/);
   });
 
-  test("a catalogued workflow can be run from the sheet, with its form", () => {
+  test("a catalogued workflow can be run from the sheet, with its form", async () => {
     // The skill behind a catalogued row is what makes it runnable; the design fixtures have none.
-    syncWorkflowCatalog(db, MORNING);
-    ensureBuiltinSkills(db, MORNING);
-    linkCatalogSkills(db, MORNING);
-    const table = loadWorkflows(db, MORNING, "phone");
+    await syncWorkflowCatalog(db, MORNING);
+    await ensureBuiltinSkills(db, MORNING);
+    await linkCatalogSkills(db, MORNING);
+    const table = await loadWorkflows(db, MORNING, "phone");
     const row = table.rows.find((r) => r.slug === "log-monitoring");
-    const detail = loadWorkflow(db, "log-monitoring", MORNING, "phone");
+    const detail = await loadWorkflow(db, "log-monitoring", MORNING, "phone");
     if (!row || !detail) throw new Error("the catalog no longer holds log monitoring");
     expect(detail.runnable).toBe(true);
     expect(detail.inputs.length).toBeGreaterThan(0);
@@ -608,8 +611,8 @@ describe("workflows", () => {
 
 describe("reminders", () => {
   let reminders: RemindersPayload;
-  beforeAll(() => {
-    reminders = loadReminders(db, MORNING);
+  beforeAll(async () => {
+    reminders = await loadReminders(db, MORNING);
   });
   const NO_MARKS = new Map<string, "done" | "later">();
   const markup = (marks = NO_MARKS) =>
@@ -617,14 +620,14 @@ describe("reminders", () => {
       <RemindersPhone reminders={reminders} detail={loading} openId={null} onOpen={noop} marks={marks} onMark={noop} onInvoke={noop} />,
     );
 
-  test("every reminder is a row under its due bucket, with the three filters", () => {
+  test("every reminder is a row under its due bucket, with the three filters", async () => {
     const drawn = markup();
     for (const label of ["All", "Needs you", "Done"]) expect(drawn).toContain(`>${label}<`);
     for (const row of reminders.rows) expect(drawn).toContain(esc(row.title));
     expect(drawn).toContain("Overdue");
   });
 
-  test("a due row offers Done and Later, and a mark moves it to Closed or Someday", () => {
+  test("a due row offers Done and Later, and a mark moves it to Closed or Someday", async () => {
     const due = reminders.rows.find((r) => r.group === "Today" || r.group === "Overdue");
     if (!due) throw new Error("nothing is due in the fixtures");
     expect(markup()).toContain(">Done<");
@@ -636,10 +639,10 @@ describe("reminders", () => {
     expect(later).toContain("Someday");
   });
 
-  test("a tapped reminder opens a sheet with its reason, gate, evidence and history", () => {
+  test("a tapped reminder opens a sheet with its reason, gate, evidence and history", async () => {
     const gated = reminders.rows.find((r) => r.gated);
     if (!gated) throw new Error("no gated reminder in the fixtures");
-    const detail = loadReminder(db, gated.id, MORNING);
+    const detail = await loadReminder(db, gated.id, MORNING);
     if (!detail) throw new Error(`${gated.title} did not load`);
     const drawn = inFrame(
       <RemindersPhone
@@ -666,10 +669,10 @@ describe("reminders", () => {
 });
 
 describe("recommendations", () => {
-  test("an empty store says so rather than inventing a suggestion", () => {
+  test("an empty store says so rather than inventing a suggestion", async () => {
     const drawn = inFrame(
       <RecommendationsPhone
-        recommendations={loadRecommendations(db, MORNING)}
+        recommendations={await loadRecommendations(db, MORNING)}
         detail={loading}
         openId={null}
         onOpen={noop}
@@ -681,8 +684,8 @@ describe("recommendations", () => {
     for (const label of ["All", "Waiting on you", "Standing", "Set aside"]) expect(drawn).toContain(`>${label}<`);
   });
 
-  test("an open suggestion carries its two answers, a sheet, and moves when answered", () => {
-    const id = proposeRecommendation(db, {
+  test("an open suggestion carries its two answers, a sheet, and moves when answered", async () => {
+    const id = await proposeRecommendation(db, {
       title: "Let me settle vendor differences under £50 myself",
       blurb: "I asked you about fourteen of these last quarter and you approved every one.",
       confidence: "strong",
@@ -697,8 +700,8 @@ describe("recommendations", () => {
       quiet: "Keep asking me",
       formedAt: MORNING,
     });
-    const list = loadRecommendations(db, MORNING);
-    const detail = loadRecommendation(db, id, MORNING);
+    const list = await loadRecommendations(db, MORNING);
+    const detail = await loadRecommendation(db, id, MORNING);
     if (!detail) throw new Error("the proposed recommendation did not load");
     const sheet = (stances: ReadonlyMap<string, "adopted" | "declined">, openId: string | null) =>
       inFrame(

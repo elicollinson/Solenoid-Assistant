@@ -438,7 +438,7 @@ export class GeminiLiveSession {
           },
           onclose: (e: CloseEvent) => {
             if (!current()) return;
-            this.close();
+            void this.close();
             log.info("Gemini Live connection closed", { reason: e.reason });
             this.onEvent({ type: "close", reason: e.reason });
           },
@@ -482,13 +482,38 @@ export class GeminiLiveSession {
     await this.start();
   }
 
+  /**
+   * Queue a transcript write behind the ones before it. The callers are
+   * synchronous (a socket callback, close()), the database is not, and a
+   * user's words must land before the answer to them. A failed write is
+   * logged and never rejects the queue.
+   */
+  private persist(what: string, write: () => Promise<unknown>): void {
+    const next: Promise<void> = (this.pendingVoiceWrites ?? Promise.resolve())
+      .then(write)
+      .then(
+        () => {},
+        (err) => {
+          log.warn(`Failed to persist Gemini Live ${what}`, {
+            conversationId: this.conversationId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        },
+      )
+      .finally(() => {
+        if (this.pendingVoiceWrites === next) this.pendingVoiceWrites = null;
+      });
+    this.pendingVoiceWrites = next;
+  }
+
   private flushUserTranscript(): void {
     const text = this.currentUserText.trim();
     if (!text) return;
     if (this.coordinator) {
       this.pendingUserText = this.pendingUserText ? `${this.pendingUserText}\n${text}` : text;
     } else {
-      appendUserMessage(this.db, this.conversationId, text, new Date());
+      const at = new Date();
+      this.persist("user turn", () => appendUserMessage(this.db, this.conversationId, text, at));
     }
     this.currentUserText = "";
     this.onEvent({ type: "user_text", text });
@@ -565,6 +590,8 @@ export class GeminiLiveSession {
         this.currentTurnText += "\n";
       }
     }
+    // What this message finished is on disk before the next one is handled.
+    if (this.pendingVoiceWrites) await this.pendingVoiceWrites;
   }
 
   private async executeCall(call: FunctionCall, pending: { cancelled: boolean }): Promise<void> {
@@ -635,29 +662,19 @@ export class GeminiLiveSession {
       const toolCalls = this.currentTurnToolCalls.length ? [...this.currentTurnToolCalls] : undefined;
       const model = this.config.gemini.liveModel || "models/gemini-3.8-live-extended-thinking";
       const assistantText = hasAssistantContent ? body || "(Voice response)" : undefined;
-      const writePromise = this.coordinator
-        .appendVoiceTurn(this.conversationId, {
+      const coordinator = this.coordinator;
+      const timestamp = new Date().toISOString();
+      this.persist("turn via coordinator", () =>
+        coordinator.appendVoiceTurn(this.conversationId, {
           ...(userText ? { userText } : {}),
           ...(assistantText ? { assistantText } : {}),
           ...(toolCalls ? { toolCalls } : {}),
           source: "voice",
           model,
           screened: false,
-          timestamp: new Date().toISOString(),
-        })
-        .catch((err) => {
-          log.warn("Failed to persist Gemini Live turn via coordinator", {
-            conversationId: this.conversationId,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        });
-      const prev = this.pendingVoiceWrites ?? Promise.resolve();
-      const next = prev.then(() => writePromise).finally(() => {
-        if (this.pendingVoiceWrites === next) {
-          this.pendingVoiceWrites = null;
-        }
-      });
-      this.pendingVoiceWrites = next;
+          timestamp,
+        }),
+      );
       if (hasAssistantContent) {
         this.onEvent({ type: "turn_complete", agentText: body, toolSummary });
       }
@@ -670,11 +687,10 @@ export class GeminiLiveSession {
     }
 
     if (!hasAssistantContent) return;
-    try {
-      appendAgentMessage(this.db, this.conversationId, body || "(Voice response)", { toolSummary, note }, new Date());
-    } catch (err) {
-      log.warn("Failed to persist Gemini Live turn", { error: err instanceof Error ? err.message : String(err) });
-    }
+    const at = new Date();
+    this.persist("turn", () =>
+      appendAgentMessage(this.db, this.conversationId, body || "(Voice response)", { toolSummary, note }, at),
+    );
     this.onEvent({ type: "turn_complete", agentText: body, toolSummary });
     this.currentTurnText = "";
     this.currentTurnCalls = [];
@@ -701,7 +717,8 @@ export class GeminiLiveSession {
       if (this.coordinator) {
         this.pendingUserText = this.pendingUserText ? `${this.pendingUserText}\n${text}` : text;
       } else {
-        appendUserMessage(this.db, this.conversationId, text, new Date());
+        const at = new Date();
+        this.persist("user turn", () => appendUserMessage(this.db, this.conversationId, text, at));
       }
       this.onEvent({ type: "user_text", text });
       this.session.sendClientContent({
@@ -718,8 +735,16 @@ export class GeminiLiveSession {
     }
   }
 
-  close(): void {
-    if (this.closed) return;
+  /**
+   * Stop the session. Closing is immediate; the promise resolves once what was
+   * already said has been written, and never rejects.
+   */
+  close(): Promise<void> {
+    if (!this.closed) this.shutDown();
+    return this.pendingVoiceWrites ?? Promise.resolve();
+  }
+
+  private shutDown(): void {
     this.closed = true;
     this.connectionGeneration++;
     for (const pending of this.pendingCalls.values()) pending.cancelled = true;

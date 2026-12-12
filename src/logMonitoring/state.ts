@@ -44,7 +44,7 @@ export class MonitorState {
   }
   /** The window this owner's scan was given, if it has opened one. */
   async pending(owner: string): Promise<{ fromTime: number; toTime: number } | null> {
-    const row = await rawGet<{ fromTime: string | null; toTime: string | null }>(this.db, "SELECT pending_from AS fromTime,pending_to AS toTime FROM log_monitor_scans WHERE scope=? AND owner=?", [this.scope, owner]);
+    const row = await rawGet<{ fromTime: string | null; toTime: string | null }>(this.db, "SELECT pending_from AS \"fromTime\",pending_to AS \"toTime\" FROM log_monitor_scans WHERE scope=? AND owner=?", [this.scope, owner]);
     const from = toMs(row?.fromTime), to = toMs(row?.toTime);
     return from !== null && to !== null ? { fromTime: from, toTime: to } : null;
   }
@@ -58,7 +58,7 @@ export class MonitorState {
   }
   async window(owner: string, from: number, to: number): Promise<{ fromTime: number; toTime: number }> {
     await rawRun(this.db, "UPDATE log_monitor_scans SET pending_from=COALESCE(pending_from,?),pending_to=COALESCE(pending_to,?) WHERE scope=? AND owner=?", [new Date(from), new Date(to), this.scope, owner]);
-    const row = await rawGet<{ fromTime: string; toTime: string }>(this.db, "SELECT pending_from AS fromTime,pending_to AS toTime FROM log_monitor_scans WHERE scope=? AND owner=?", [this.scope, owner]);
+    const row = await rawGet<{ fromTime: string; toTime: string }>(this.db, "SELECT pending_from AS \"fromTime\",pending_to AS \"toTime\" FROM log_monitor_scans WHERE scope=? AND owner=?", [this.scope, owner]);
     return { fromTime: toMs(row?.fromTime) ?? from, toTime: toMs(row?.toTime) ?? to };
   }
   async unresolved(): Promise<number> {
@@ -70,14 +70,14 @@ export class MonitorState {
     if (!rows.length) throw new Error("Log scan lease lost");
   }
   async complete(owner: string, to: number, now = this.clock()) {
-    const rows = await rawAll<{ scope: string }>(this.db, "UPDATE log_monitor_scans SET completed_to=MAX(COALESCE(completed_to, '1970-01-01'::timestamptz),?),owner=NULL,lease_until='1970-01-01'::timestamptz,pending_from=NULL,pending_to=NULL,pending_failure=NULL WHERE scope=? AND owner=? AND lease_until>? RETURNING scope", [new Date(to), this.scope, owner, new Date(now)]);
+    const rows = await rawAll<{ scope: string }>(this.db, "UPDATE log_monitor_scans SET completed_to=GREATEST(COALESCE(completed_to, '1970-01-01'::timestamptz),?),owner=NULL,lease_until='1970-01-01'::timestamptz,pending_from=NULL,pending_to=NULL,pending_failure=NULL WHERE scope=? AND owner=? AND lease_until>? RETURNING scope", [new Date(to), this.scope, owner, new Date(now)]);
     if (!rows.length) throw new Error("Log scan lease lost before checkpoint");
   }
   async release(owner: string) {
     await rawRun(this.db, "UPDATE log_monitor_scans SET owner=NULL,lease_until='1970-01-01'::timestamptz WHERE scope=? AND owner=?", [this.scope, owner]);
   }
   async incident(id: string): Promise<IncidentState | null> {
-    return await rawGet<IncidentState>(this.db, "SELECT status,issue_number AS issueNumber,issue_url AS issueUrl FROM log_monitor_incidents WHERE scope=? AND fingerprint=?", [this.scope, id]);
+    return await rawGet<IncidentState>(this.db, "SELECT status,issue_number AS \"issueNumber\",issue_url AS \"issueUrl\" FROM log_monitor_incidents WHERE scope=? AND fingerprint=?", [this.scope, id]);
   }
   async reserve(ids: string[]) {
     // Committed before the HTTP request. A crash leaves 'posting', never an
@@ -102,10 +102,10 @@ export class MonitorState {
  */
 export async function skipPendingWindows(db: Db, now = Date.now()): Promise<Array<{ from: number; to: number }>> {
   return await db.transaction(async (tx) => {
-    const rows = await rawAll<{ scope: string; fromTime: string; toTime: string; lease: string }>(tx, "SELECT scope, pending_from AS fromTime, pending_to AS toTime, lease_until AS lease FROM log_monitor_scans WHERE pending_to IS NOT NULL");
+    const rows = await rawAll<{ scope: string; fromTime: string; toTime: string; lease: string }>(tx, "SELECT scope, pending_from AS \"fromTime\", pending_to AS \"toTime\", lease_until AS lease FROM log_monitor_scans WHERE pending_to IS NOT NULL");
     if (rows.some((row) => (toMs(row.lease) ?? 0) > now)) throw new Error("A log scan is running. Try again when it has stopped.");
     for (const row of rows) {
-      await rawRun(tx, "UPDATE log_monitor_scans SET completed_to=MAX(COALESCE(completed_to, '1970-01-01'::timestamptz),?),owner=NULL,lease_until='1970-01-01'::timestamptz,pending_from=NULL,pending_to=NULL,pending_failure=NULL WHERE scope=?", [new Date(toMs(row.toTime) ?? now), row.scope]);
+      await rawRun(tx, "UPDATE log_monitor_scans SET completed_to=GREATEST(COALESCE(completed_to, '1970-01-01'::timestamptz),?),owner=NULL,lease_until='1970-01-01'::timestamptz,pending_from=NULL,pending_to=NULL,pending_failure=NULL WHERE scope=?", [new Date(toMs(row.toTime) ?? now), row.scope]);
     }
     return rows.map((row) => ({ from: toMs(row.fromTime) ?? now, to: toMs(row.toTime) ?? now }));
   });

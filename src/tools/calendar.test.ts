@@ -8,18 +8,16 @@
 // second is the boundary: that the schemas refuse what they should and that
 // what each tool hands back is something the next call can use.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { readOnly, renderBriefing, type ToolGroup } from "../core/toolGroups";
 import type { AgentTool } from "../core/tools";
-import { createDb, runMigrations, ulid, type Db } from "../db";
+import { ulid, type Db } from "../db";
+import { createTestDb } from "../db/test";
 import * as s from "../db/schema";
 import { zonedTime } from "../db/seed/time";
 import { calendarGroup } from "./calendar";
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 let group: ToolGroup;
 
 const at = (day: number, hour: number, minute = 0) => zonedTime(2026, 8, day, hour, minute).toISOString();
@@ -40,27 +38,26 @@ async function call(name: string, args: unknown): Promise<any> {
 const kinds = () =>
   Object.fromEntries(group.tools.map((t: AgentTool) => [t.definition.function.name, t.kind]));
 
-function participant(displayName: string): string {
+async function participant(displayName: string): Promise<string> {
   const id = ulid();
   const now = new Date();
-  db.insert(s.entities).values({ id, kind: "participant", createdAt: now, updatedAt: now }).run();
-  db.insert(s.participants).values({ id, kind: "person", displayName, createdAt: now }).run();
+  await db.insert(s.entities).values({ id, kind: "participant", createdAt: now, updatedAt: now });
+  await db.insert(s.participants).values({ id, kind: "person", displayName, createdAt: now });
   return id;
 }
 
 const create = (over: Record<string, unknown> = {}) =>
   call("calendar_create", { title: "Latham review", startsAt: at(25, 14), endsAt: at(25, 15), ...over });
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "calendar-tools-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+beforeEach(async () => {
+  const t = await createTestDb("calendar-tools");
+  db = t.db;
+  teardown = t.teardown;
   group = calendarGroup({ db });
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
 });
 
 describe("the group", () => {
@@ -139,7 +136,7 @@ describe("reading the week", () => {
   });
 
   test("reads one in full, with who is coming and how often it comes round", async () => {
-    const marta = participant("Marta Reyes");
+    const marta = await participant("Marta Reyes");
     const { id } = await create({
       attendees: [{ participantId: marta, response: "accepted", isExternal: true }],
       repeats: { rrule: "FREQ=WEEKLY;BYDAY=TU;BYHOUR=14;BYMINUTE=0" },
@@ -177,8 +174,8 @@ describe("changing the week", () => {
   });
 
   test("setting who is coming replaces the whole list", async () => {
-    const marta = participant("Marta Reyes");
-    const fenwick = participant("Fenwick");
+    const marta = await participant("Marta Reyes");
+    const fenwick = await participant("Fenwick");
     const { id } = await create({ attendees: [{ participantId: marta }] });
 
     const answer = await call("calendar_set_attendees", { id, attendees: [{ participantId: fenwick }] });
@@ -187,7 +184,7 @@ describe("changing the week", () => {
   });
 
   test("held time is offered as one question with two answers", async () => {
-    const fenwick = participant("Fenwick");
+    const fenwick = await participant("Fenwick");
     const offer = await call("calendar_hold", {
       title: "Boiler service",
       offeredById: fenwick,

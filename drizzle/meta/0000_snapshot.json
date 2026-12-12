@@ -1,5 +1,5 @@
 {
-  "id": "508f4fc1-9ce7-4726-af51-11602e6f54b1",
+  "id": "31e3a614-8689-4669-8e28-dfd5025c5457",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -282,7 +282,7 @@
         },
         "relevance": {
           "name": "relevance",
-          "type": "real",
+          "type": "double precision",
           "primaryKey": false,
           "notNull": false
         },
@@ -728,13 +728,13 @@
         },
         "score": {
           "name": "score",
-          "type": "real",
+          "type": "double precision",
           "primaryKey": false,
           "notNull": false
         },
         "threshold": {
           "name": "threshold",
-          "type": "real",
+          "type": "double precision",
           "primaryKey": false,
           "notNull": false
         },
@@ -8153,7 +8153,7 @@
         },
         "acquired_at": {
           "name": "acquired_at",
-          "type": "integer",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
         }
@@ -8221,22 +8221,22 @@
         },
         "created_at": {
           "name": "created_at",
-          "type": "integer",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
         },
         "expires_at": {
           "name": "expires_at",
-          "type": "integer",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
         },
         "refresh_pending": {
           "name": "refresh_pending",
-          "type": "integer",
+          "type": "boolean",
           "primaryKey": false,
           "notNull": true,
-          "default": 0
+          "default": false
         }
       },
       "indexes": {
@@ -8836,7 +8836,7 @@
         },
         "scheduled_for": {
           "name": "scheduled_for",
-          "type": "integer",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
         },
@@ -8862,17 +8862,15 @@
         },
         "next_attempt_at": {
           "name": "next_attempt_at",
-          "type": "integer",
+          "type": "timestamp with time zone",
           "primaryKey": false,
-          "notNull": true,
-          "default": 0
+          "notNull": true
         },
         "updated_at": {
           "name": "updated_at",
-          "type": "integer",
+          "type": "timestamp with time zone",
           "primaryKey": false,
-          "notNull": true,
-          "default": 0
+          "notNull": true
         },
         "provider_request_id": {
           "name": "provider_request_id",
@@ -8969,10 +8967,9 @@
         },
         "blocked_until": {
           "name": "blocked_until",
-          "type": "integer",
+          "type": "timestamp with time zone",
           "primaryKey": false,
-          "notNull": true,
-          "default": 0
+          "notNull": false
         }
       },
       "indexes": {},
@@ -9852,7 +9849,7 @@
         },
         "score": {
           "name": "score",
-          "type": "real",
+          "type": "double precision",
           "primaryKey": false,
           "notNull": false
         },

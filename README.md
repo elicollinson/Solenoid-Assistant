@@ -5,6 +5,7 @@ A local Bun service for experimenting with tool-using agents and personal-assist
 ## Requirements
 
 - Bun 1.3+
+- PostgreSQL 18 with the `vector`, `pg_trgm` and `unaccent` extensions
 - An Ollama-native or OpenAI-compatible model endpoint
 - macOS with Full Disk Access for the iMessage, Contacts, and Photos workflows
 - `osxphotos` for screenshot workflows
@@ -635,10 +636,12 @@ below — but the screens are not ported yet.
 
 ## Database
 
-State lives in one SQLite file, `data/solenoid.db` by default, overridable with
-`DATABASE_URL`. The schema is derived from the UI design and defined in
-Drizzle under `src/db/schema/`; migrations are generated into `drizzle/` and are
-tracked in git. The database file is not.
+State lives in PostgreSQL, at `DATABASE_URL`. In deployment that URL points at
+[dbproxy](https://github.com/elicollinson/dbproxy) on the Mini's loopback with
+a scoped caller token as the password; the proxy holds the real credential and
+relays to the server on the Studio. The schema is derived from the UI design
+and defined in Drizzle under `src/db/schema/`; migrations are generated into
+`drizzle/` and are tracked in git.
 
 ```bash
 bun run db:generate --name=<change>   # diff the schema and write a migration
@@ -646,16 +649,26 @@ bun run db:migrate                    # apply pending migrations
 bun run db:seed                       # load the design's content (safe to re-run)
 bun run db:index-okf                  # project okf/ (safe to re-run)
 bun run db:studio                     # browse the data
+bun run db:import-sqlite --sqlite <file>   # plan the copy of a SQLite database; --apply to do it
 ```
 
-`initDb()` migrates on open, so the server and worker need no separate step.
+The server and the worker apply pending migrations at boot, under an advisory
+lock, so neither needs a separate step.
+
+**Tests run against the real server, each file in a schema of its own.**
+`src/db/test.ts` creates `test_<name>_…` in the same database, migrates it,
+points every connection's `search_path` at it and drops it afterwards; the
+application's tables in `public` are never named. On the Mini, set
+`SOLENOID_DBPROXY_TOKEN` and the suite goes through dbproxy; anywhere else
+(CI) set `TEST_DATABASE_URL` to any Postgres 18 with pgvector.
 
 Three things are worth knowing before writing rows.
 
-**Generate through the script, not `drizzle-kit` directly.** Every table is
-`STRICT`, which drizzle-kit cannot emit, so `scripts/db-generate.ts` rewrites the
-generated SQL. `src/db/schema.test.ts` fails if a table ever reaches the database
-without it.
+**Generate through the script, not `drizzle-kit` directly.** drizzle-kit
+qualifies foreign-key targets with `"public".`, and migration SQL must name no
+schema (the tests run it in their own), so `scripts/db-generate.ts` strips the
+qualifier. Triggers, views and the vector indexes are hand-written at the end
+of the migration; drizzle-kit cannot express them.
 
 **Write the entity row first.** Every citable object has a row in `entities`
 whose id the domain table reuses as its primary key, which is what lets

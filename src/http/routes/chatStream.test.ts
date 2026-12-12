@@ -5,11 +5,9 @@
 // against a real temp SQLite database and an injected deterministic
 // `SessionCoordinator` test double — no real TCP sockets or live LLM calls.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { ExternalTurnInput, ReconciledSession } from "@elicollinson/solenoid-engine";
-import { createDb, runMigrations, type Db } from "../../db";
+import { type Db } from "../../db";
+import { createTestDb } from "../../db/test";
 import {
   NoSuchDecisionError,
   openApproval,
@@ -211,7 +209,7 @@ class SseClient {
   }
 }
 
-let dir: string;
+let teardown: () => Promise<void>;
 let db: Db;
 let coordinator: FakeSessionCoordinator;
 let openStreams: SseClient[];
@@ -243,10 +241,10 @@ async function openStream(app: ReturnType<typeof makeApp>, conversationId: strin
   return client;
 }
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "solenoid-chat-stream-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+beforeEach(async () => {
+  const t = await createTestDb("chat-stream");
+  db = t.db;
+  teardown = t.teardown;
   coordinator = new FakeSessionCoordinator(db);
   openStreams = [];
 });
@@ -256,13 +254,12 @@ afterEach(async () => {
     await stream.close();
   }
   await coordinator.close();
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+  await teardown();
 });
 
 describe("GET /api/chat/:id/stream", () => {
   test("returns 200 with SSE headers and immediately pushes an idle snapshot frame", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const app = makeApp();
     const controller = new AbortController();
     const response = await app.handle(
@@ -301,7 +298,7 @@ describe("GET /api/chat/:id/stream", () => {
   });
 
   test("immediately pushes in-flight LiveTurnSnapshot when a turn or approval is active on connect", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const inFlight: LiveTurnSnapshot = {
       turnId: "turn-active-1",
       asked: "Schedule dentist appointment Thursday",
@@ -353,7 +350,7 @@ describe("GET /api/chat/:id/stream", () => {
   });
 
   test("pushes live frames across multiple turns AND async onAutoTurn completions over one persistent connection", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const app = makeApp();
     const client = await openStream(app, conversationId);
 
@@ -428,7 +425,7 @@ describe("GET /api/chat/:id/stream", () => {
   });
 
   test("fans out identical live frames and approval settlements to multiple concurrent tabs", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const app = makeApp();
     const tab1 = await openStream(app, conversationId);
     const tab2 = await openStream(app, conversationId);
@@ -475,7 +472,7 @@ describe("GET /api/chat/:id/stream", () => {
   });
 
   test("closing one subscriber stream cleans up its listener without aborting active turns or subagents", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     coordinator.activeConversations.add(conversationId);
     const app = makeApp();
     const tab1 = await openStream(app, conversationId);
@@ -504,7 +501,7 @@ describe("GET /api/chat/:id/stream", () => {
 
 describe("POST /api/chat/:id/messages", () => {
   test("returns 202 with { turnId } accepted into SessionCoordinator queue", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const app = makeApp();
 
     const response = await app.handle(
@@ -539,7 +536,7 @@ describe("POST /api/chat/:id/messages", () => {
   });
 
   test("returns 400 or 422 on empty text without invoking coordinator.send", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const app = makeApp();
     const response = await app.handle(
       new Request(`http://localhost/api/chat/${conversationId}/messages`, {
@@ -556,7 +553,7 @@ describe("POST /api/chat/:id/messages", () => {
 
 describe("POST /api/chat/:id/cancel", () => {
   test("cancels active turn via coordinator, returns 200, and broadcasts terminal cancelled frame", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     coordinator.activeConversations.add(conversationId);
     const app = makeApp();
 
@@ -580,7 +577,7 @@ describe("POST /api/chat/:id/cancel", () => {
   });
 
   test("returns 200 { cancelled: false } when conversation is idle", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const app = makeApp();
 
     const response = await app.handle(
@@ -615,7 +612,7 @@ describe("POST /api/chat/:id/cancel", () => {
 
 describe("POST /api/chat/decisions", () => {
   test("handles live blocking interrupt approval via coordinator (200) and notifies subscribers", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const app = makeApp();
     const stream = await openStream(app, conversationId);
     expect((await stream.next()).data).toEqual({ type: "snapshot", live: null });
@@ -651,9 +648,9 @@ describe("POST /api/chat/decisions", () => {
   });
 
   test("handles post-restart resumed blocking approval from SQLite checkpoint (200, not 410)", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     // Persisted open decision row with NO legacy in-memory `pending` entry (simulating process restart).
-    const opened = openApproval(db, {
+    const opened = await openApproval(db, {
       conversationId,
       title: "Put a hold on Thursday morning",
       facts: [["Call", "calendar.create"]],
@@ -688,7 +685,7 @@ describe("POST /api/chat/decisions", () => {
   });
 
   test("handles deferred subagent write approval via coordinator (200) and broadcasts settlement", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const app = makeApp();
     const stream = await openStream(app, conversationId);
     expect((await stream.next()).data).toEqual({ type: "snapshot", live: null });

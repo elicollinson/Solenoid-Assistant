@@ -827,22 +827,47 @@ export class SessionCoordinator {
     entry.inFlightCount++;
     // Chat goes first: while a turn runs here, the worker's workflow queue
     // claims nothing new. Never allowed to fail the turn it is making room for.
-    await this.chatHold(entry.conversationId, true);
+    // Not awaited here: `execute` below must still be called before any await.
+    const held = this.chatHold(entry.conversationId, true);
 
     const bufferedTerminal: ChatEvent[] = [];
+
+    // Events are translated as they arrive, except from an interrupt on: its
+    // approval rows are written to the database first, so the approval the
+    // screen is sent names the stored decision and its real choice ids. That
+    // write is asynchronous, so the interrupt event and everything after it
+    // queue behind it, in order.
+    let deferred: Promise<void> | null = null;
 
     const onEvent = (aguiEvent: AGUIEvent) => {
       if (entry.closed) return;
 
       this.trackSubagentLifecycle(entry, aguiEvent);
 
-      if (
-        aguiEvent.type === EventType.RUN_FINISHED &&
-        aguiEvent.outcome?.type === "interrupt"
-      ) {
-        void this.prepareBlockingApprovals(entry, aguiEvent.outcome.interrupts);
+      const interrupts =
+        aguiEvent.type === EventType.RUN_FINISHED && aguiEvent.outcome?.type === "interrupt"
+          ? aguiEvent.outcome.interrupts
+          : null;
+      if (!interrupts && !deferred) {
+        translate(aguiEvent);
+        return;
       }
+      deferred = (deferred ?? Promise.resolve()).then(async () => {
+        if (interrupts) {
+          try {
+            await this.prepareBlockingApprovals(entry, interrupts);
+          } catch (error) {
+            log.warn("could not record a blocking approval", {
+              conversationId: entry.conversationId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        if (!entry.closed) translate(aguiEvent);
+      });
+    };
 
+    const translate = (aguiEvent: AGUIEvent) => {
       const rawEvents = entry.translator.push(aguiEvent);
       if (!rawEvents.length) return;
 
@@ -889,8 +914,10 @@ export class SessionCoordinator {
         },
       )
       .finally(async () => {
+        if (deferred) await deferred;
         entry.activeAborts.delete(abort);
         entry.inFlightCount--;
+        await held;
         if (entry.inFlightCount <= 0) await this.chatHold(entry.conversationId, false);
         if (!entry.closed && bufferedTerminal.length) {
           this.broadcast(entry.conversationId, bufferedTerminal);

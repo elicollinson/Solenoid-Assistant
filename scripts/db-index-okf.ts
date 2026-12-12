@@ -20,4 +20,4 @@ console.log(
 );
 for (const problem of result.problems) console.log(`  could not parse ${problem.path}: ${problem.message}`);
 
-db.$client.close();
+await db.$client.close();

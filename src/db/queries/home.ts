@@ -36,7 +36,9 @@ export async function loadHome(db: Db, now: Date = new Date(), surface: Surface 
   const waiting = await db.select({
     id: s.vNeedsYou.decisionId,
     title: s.vNeedsYou.title
-  }).from(s.vNeedsYou).where(or(isNull(s.vNeedsYou.subjectKind), ne(s.vNeedsYou.subjectKind, "recommendation")));
+  }).from(s.vNeedsYou).where(or(isNull(s.vNeedsYou.subjectKind), ne(s.vNeedsYou.subjectKind, "recommendation")))
+  // What blocks me first, then whatever is due soonest. The view does not order its rows.
+  .orderBy(desc(s.vNeedsYou.blocking), asc(sql`coalesce(${s.vNeedsYou.dueAt}, ${s.vNeedsYou.openedAt})`), asc(s.vNeedsYou.decisionId));
 
   // ── next up ───────────────────────────────────────────────────────────
   const upcoming: {
@@ -110,24 +112,24 @@ export async function loadHome(db: Db, now: Date = new Date(), surface: Surface 
     dueAt: s.reminders.dueAt
   }).from(s.reminders).where(and(ne(s.reminders.state, "done"), ne(s.reminders.state, "cancelled")))).filter(r => r.dueAt != null && dayKey(r.dueAt) <= dayKey(endOfToday)).length;
   const workflowCount = await count(db.select({
-    n: sql<number>`count(*)`
+    n: sql<number>`count(*)::int`
   }).from(s.workflows));
   const running = await count(await db.select({
-    n: sql<number>`count(*)`
+    n: sql<number>`count(*)::int`
   }).from(s.workflowRuns).where(eq(s.workflowRuns.state, "running")));
 
   // Open approvals on user chats — both blocking turn gates and deferred
   // subagent approvals — count toward the Chat rail waiting badge.
   const chatWaiting = await count(db.select({
-    n: sql<number>`count(*)`
+    n: sql<number>`count(*)::int`
   }).from(s.decisions).innerJoin(s.conversations, eq(s.conversations.id, s.decisions.subjectId)).where(and(eq(s.decisions.state, "open"), eq(s.conversations.channel, "agent_chat"), notInArray(s.conversations.id, db.select({
     id: s.workflowRuns.transcriptConversationId
   }).from(s.workflowRuns).where(isNotNull(s.workflowRuns.transcriptConversationId))))));
   const unsettled = await count(db.select({
-    n: sql<number>`count(*)`
+    n: sql<number>`count(*)::int`
   }).from(s.okfConflicts).where(sql`${s.okfConflicts.resolvedAt} is null`));
   const unanswered = await count(await db.select({
-    n: sql<number>`count(*)`
+    n: sql<number>`count(*)::int`
   }).from(s.recommendations).where(eq(s.recommendations.status, "proposed")));
   const rail: HomePayload["rail"] = {
     groups: [{

@@ -72,7 +72,7 @@ function message(
 }
 
 function retrieval(messages: TrustedMessageView[]) {
-  return () => ({
+  return async () => ({
     returned: messages.length,
     totalTrustedInWindow: messages.length,
     totalInWindow: messages.length,
@@ -431,10 +431,10 @@ describe("message extraction chunks", () => {
       return { actionsTaken: [`write-${index}`], resultSummary: `summary-${index}` };
     });
     const pending = extractMessages(window, {
-      retrieveMessages: (params: { start?: Date; end?: Date; limit?: number }) => {
+      retrieveMessages: async (params: { start?: Date; end?: Date; limit?: number }) => {
         reads++;
         expect(params).toEqual(window);
-        return retrieval(params.limit ? messages.slice(-params.limit) : messages)();
+        return await retrieval(params.limit ? messages.slice(-params.limit) : messages)();
       },
       intake: agent(intake),
       grader: passGrader(),

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { initDb, type Db } from "../db";
+import { createTestDb } from "../db/test";
+import { rawGet } from "../db/raw";
+import type { Db } from "../db";
 import { collect, digest, evidenceOf, type Query } from "./collection";
 import { loadMonitorConfig } from "./config";
 import { GitHubClient, marker, type GitHubIssues, type Issue } from "./github";
@@ -13,8 +15,14 @@ import { runRawQuery } from "../core/logging/query";
 import { loadRuntimeConfig } from "../core/config";
 
 let db: Db;
-beforeEach(() => { db = initDb(":memory:"); resetLogScans(); });
-afterEach(() => { db.$client.close(); });
+let teardown: () => Promise<void>;
+beforeEach(async () => {
+  const t = await createTestDb("monitoring");
+  db = t.db;
+  teardown = t.teardown;
+  resetLogScans();
+});
+afterEach(async () => { await teardown(); });
 const now = Date.now();
 const at = new Date(now - 120000).toISOString();
 const records: RawLog[] = [
@@ -78,10 +86,10 @@ test("lost POST response reconciles committed remote issue by marker without dup
   const fake = fakeGitHub();
   const github = { ...fake.github, create: async (...args: Parameters<GitHubIssues["create"]>) => { await fake.github.create(...args); throw new Error("response lost"); } };
   await expect(scan("run-1", github)).rejects.toThrow("response lost");
-  expect(new MonitorState(db, scope).unresolved()).toBe(3);
+  expect(await new MonitorState(db, scope).unresolved()).toBe(3);
   await scan("run-2", fake.github);
   expect(fake.count()).toBe(1);
-  expect(new MonitorState(db, scope).unresolved()).toBe(0);
+  expect(await new MonitorState(db, scope).unresolved()).toBe(0);
 });
 
 test("ambiguous POST with no visible issue fails closed on retry", async () => {
@@ -104,17 +112,17 @@ test("row saturation never advances the checkpoint", async () => {
   const fake = fakeGitHub();
   await expect(scan("run-1", fake.github, { config: { ...config, maxRows: 1 } })).rejects.toThrow("row budget");
   expect(fake.count()).toBe(0);
-  expect((db.$client.query("SELECT completed_to AS at FROM log_monitor_scans WHERE scope=?").get(scope) as { at: number | null } | null)?.at ?? null).toBeNull();
+  expect((await rawGet<{ at: Date | null }>(db, "SELECT completed_to AS at FROM log_monitor_scans WHERE scope=?", [scope]))?.at ?? null).toBeNull();
 });
 
-test("leases exclude concurrent scans and fence expired owners", () => {
+test("leases exclude concurrent scans and fence expired owners", async () => {
   const state = new MonitorState(db, scope);
-  const first = state.acquire(now);
-  expect(() => state.acquire(now)).toThrow("lease");
-  const second = state.acquire(now + 120001);
-  expect(() => state.complete(first.owner, now, now + 120001)).toThrow("lease lost");
-  state.release(first.owner);
-  state.complete(second.owner, now, now + 120001);
+  const first = await state.acquire(now);
+  await expect(state.acquire(now)).rejects.toThrow("lease");
+  const second = await state.acquire(now + 120001);
+  await expect(state.complete(first.owner, now, now + 120001)).rejects.toThrow("lease lost");
+  await state.release(first.owner);
+  await state.complete(second.owner, now, now + 120001);
 });
 
 test("sanitization removes secrets/private payloads from context, issue prose and snippets", async () => {
@@ -154,12 +162,12 @@ test("strict raw reader rejects malformed evidence instead of silently skipping 
 });
 
 test("failed tool reads cannot be concealed by an otherwise complete agent result", async () => {
-  const state = new MonitorState(db, scope); const { owner } = state.acquire(now);
+  const state = new MonitorState(db, scope); const { owner } = await state.acquire(now);
   const collection = await collect(now - 3600000, now, { signal: new AbortController().signal, maxRows: 100, maxGroups: 100, expectedServices: [], query: queryFor(records) });
   const session = createMonitorTools({ collection, state, owner, dryRun: false, signal: new AbortController().signal, github: { list: async () => { throw new Error("rate limited"); }, create: fakeGitHub().github.create } });
   await call(session.tools, "logs_recent");
   await expect(call(session.tools, "github_find_issues", { terms: [], page: 1 })).rejects.toThrow();
-  expect(() => session.verify({ reviewed: collection.groups.map(g => ({ id: g.id, disposition: "not_actionable", reason: "fine" })) })).toThrow("rate limited");
+  await expect(session.verify({ reviewed: collection.groups.map(g => ({ id: g.id, disposition: "not_actionable", reason: "fine" })) })).rejects.toThrow("rate limited");
 });
 
 test("GitHub client sends requests to the configured API host", async () => {

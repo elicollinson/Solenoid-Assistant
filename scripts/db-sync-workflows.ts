@@ -33,4 +33,4 @@ console.log(
     (linked.length ? ` Linked to their skill: ${linked.join(", ")}.` : ""),
 );
 
-db.$client.close();
+await db.$client.close();

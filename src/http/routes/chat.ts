@@ -103,8 +103,8 @@ export function createChatRoutes(
     )
     .get(
       "/api/chat/skills",
-      () => ({
-        skills: new DrizzleSkillStore(resolveDb()).listSlashCommands(),
+      async () => ({
+        skills: await new DrizzleSkillStore(resolveDb()).listSlashCommands(),
       }),
       {
         detail: { summary: "Enabled reusable skills invocable as /<slug> commands in chat" },
@@ -398,7 +398,8 @@ export function createChatRoutes(
             } else if (data.type === "set_extended_thinking" && typeof data.enabled === "boolean") {
               await liveSession.setExtendedThinking(data.enabled);
             } else if (data.type === "stop") {
-              liveSession.close();
+              // Saved before the socket closes: the screen re-reads the transcript then.
+              await liveSession.close();
               ws.close();
             }
           }
@@ -410,7 +411,7 @@ export function createChatRoutes(
       },
       close(ws) {
         const liveSession = (ws.data as unknown as { liveSession?: GeminiLiveSession }).liveSession;
-        liveSession?.close();
+        void liveSession?.close();
       },
     });
 }

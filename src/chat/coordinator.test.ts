@@ -2,9 +2,6 @@
 // Durable Phase 2 Crash-Resume Mid-Approval, Orphan Boot Reconciliation,
 // Write-Tool Quarantine 3-Case Matrix, and Double-Click / Forgery Safety.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -24,7 +21,8 @@ import {
   createSecurity,
   type ScreeningAssessment,
 } from "@elicollinson/solenoid-security";
-import { createDb, runMigrations, type Db } from "../db";
+import { type Db } from "../db";
+import { createTestDb } from "../db/test";
 import * as s from "../db/schema";
 import { DrizzleCheckpointStore } from "../db/chatCheckpoints";
 import { NoSuchDecisionError, startConversation } from "../db/mutations/chat";
@@ -141,16 +139,14 @@ class EventCollector {
   }
 }
 
-let dir: string;
-let dbPath: string;
 let db: Db;
+let teardown: () => Promise<void>;
 let activeCoordinators: SessionCoordinator[];
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "chat-coordinator-"));
-  dbPath = join(dir, "test.db");
-  db = createDb(dbPath);
-  runMigrations(db);
+beforeEach(async () => {
+  const t = await createTestDb("chat-coordinator");
+  db = t.db;
+  teardown = t.teardown;
   activeCoordinators = [];
 });
 
@@ -162,8 +158,7 @@ afterEach(async () => {
       // Ignore cleanup errors during Wave 1 stub red phase.
     }
   }
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+  await teardown();
 });
 
 async function buildCoordinator(options: {
@@ -229,7 +224,7 @@ function makeRemindersCreateTool(counter: { calls: number; titles: string[] }): 
 
 describe("SessionCoordinator lifecycle", () => {
   test("lazily hydrates Session from SQLite checkpoint on first send and emits initial snapshot on subscribe", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const seedStore = new DrizzleCheckpointStore(db);
     await seedStore.save({
       sessionId: conversationId,
@@ -266,7 +261,7 @@ describe("SessionCoordinator lifecycle", () => {
     const spoken = provider.calls[0]!.filter((m) => m.role !== "system").map((m) => m.content);
     expect(spoken).toEqual(["Remember code cobalt-9", "Noted: cobalt-9.", "What was the code?"]);
 
-    const hydrated = loadChat(db, conversationId);
+    const hydrated = await loadChat(db, conversationId);
     expect(hydrated.turns.map((t) => t.body)).toEqual([
       "Remember code cobalt-9",
       "Noted: cobalt-9.",
@@ -278,7 +273,7 @@ describe("SessionCoordinator lifecycle", () => {
   });
 
   test("serializes concurrent send(), appendVoiceTurn(), and onAutoTurn() without losing turns", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const childGate = Promise.withResolvers<void>();
     const turn2Gate = Promise.withResolvers<void>();
     const turn2Started = Promise.withResolvers<void>();
@@ -366,7 +361,7 @@ describe("SessionCoordinator lifecycle", () => {
   });
 
   test("evicts idle in-memory sessions after idleEvictMs without losing persisted checkpoints", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const provider = new ScriptedProvider([
       say("Stored alpha-7."),
       say("Still remember alpha-7 after eviction."),
@@ -411,7 +406,7 @@ describe("SessionCoordinator lifecycle", () => {
 
 describe("durable server restart mid-approval (Phase 2 crash-resume)", () => {
   test("approved across full coordinator restart resumes from interrupt checkpoint, runs write once, notes outcome, and finishes idle", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const counter = { calls: 0, titles: [] as string[] };
     const remindersTool = makeRemindersCreateTool(counter);
 
@@ -443,7 +438,7 @@ describe("durable server restart mid-approval (Phase 2 crash-resume)", () => {
     expect(counter.calls).toBe(0);
 
     // Verify relational `decisions` row AND Phase 2 `interrupt` checkpoint exist in SQLite BEFORE restart.
-    const decisionBefore = db.select().from(s.decisions).where(eq(s.decisions.id, approval.decisionId)).get();
+    const decisionBefore = (await db.select().from(s.decisions).where(eq(s.decisions.id, approval.decisionId)).limit(1))[0];
     expect(decisionBefore).toMatchObject({ id: approval.decisionId, state: "open", blocking: true });
 
     const cpBefore = await store1.load(conversationId);
@@ -452,7 +447,7 @@ describe("durable server restart mid-approval (Phase 2 crash-resume)", () => {
     expect(cpBefore?.checkpoint.pending).toMatchObject({
       interrupts: [expect.objectContaining({ tool: "reminders_create", toolCallId: "tc-plumber" })],
     });
-    expect(loadChat(db, conversationId).waiting).toBe(1);
+    expect((await loadChat(db, conversationId)).waiting).toBe(1);
 
     // Simulate full server process restart: close and discard Coordinator #1 completely.
     unsub1();
@@ -491,7 +486,7 @@ describe("durable server restart mid-approval (Phase 2 crash-resume)", () => {
     expect(counter.titles).toEqual(["Call the plumber"]);
 
     // (c) `noteApprovalOutcome` recorded execution outcome on the decision.
-    const reloaded = loadChat(db, conversationId);
+    const reloaded = await loadChat(db, conversationId);
     const bubble = reloaded.turns.find((t) => t.approval?.decisionId === approval.decisionId)?.approval;
     expect(bubble).toMatchObject({ state: "resolved" });
     expect(bubble?.settled).toContain('You said "Go ahead"');
@@ -507,7 +502,7 @@ describe("durable server restart mid-approval (Phase 2 crash-resume)", () => {
   });
 
   test('declined ("Not this one") across full coordinator restart runs write 0 times and delivers declined feedback', async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const counter = { calls: 0, titles: [] as string[] };
     const remindersTool = makeRemindersCreateTool(counter);
 
@@ -561,7 +556,7 @@ describe("durable server restart mid-approval (Phase 2 crash-resume)", () => {
     const toolResult = provider2.calls[0]!.find((m) => m.role === "tool");
     expect(toolResult?.content.toLowerCase()).toMatch(/declined|nothing was written/);
 
-    const reloaded = loadChat(db, conversationId);
+    const reloaded = await loadChat(db, conversationId);
     const bubble = reloaded.turns.find((t) => t.approval?.decisionId === approval.decisionId)?.approval;
     expect(bubble?.state).toBe("resolved");
     expect(bubble?.settled).toContain('You said "Not this one"');
@@ -574,7 +569,7 @@ describe("durable server restart mid-approval (Phase 2 crash-resume)", () => {
   });
 
   test("expired blocking approval (approvalTimeoutMs: 40) settles expired and never executes tool", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const counter = { calls: 0, titles: [] as string[] };
     const remindersTool = makeRemindersCreateTool(counter);
 
@@ -603,7 +598,7 @@ describe("durable server restart mid-approval (Phase 2 crash-resume)", () => {
     expect(settled).toMatchObject({ decisionId: approval.decisionId, outcome: "expired" });
     expect(counter.calls).toBe(0);
 
-    const reloaded = loadChat(db, conversationId);
+    const reloaded = await loadChat(db, conversationId);
     const bubble = reloaded.turns.find((t) => t.approval?.decisionId === approval.decisionId)?.approval;
     expect(bubble).toMatchObject({
       state: "expired",
@@ -625,9 +620,9 @@ describe("durable server restart mid-approval (Phase 2 crash-resume)", () => {
 
 describe("boot orphan reconciliation", () => {
   test("reconcileOnBoot marks orphaned running sessions cleanly without replaying writes and preserves waiting_approval", async () => {
-    const committedConv = startConversation(db);
-    const uncommittedConv = startConversation(db);
-    const waitingConv = startConversation(db);
+    const committedConv = await startConversation(db);
+    const uncommittedConv = await startConversation(db);
+    const waitingConv = await startConversation(db);
     const store = new DrizzleCheckpointStore(db);
 
     await store.save({
@@ -698,7 +693,7 @@ describe("write-tool response quarantine matrix", () => {
   ])(
     "executes approved write once, quarantines response without leaking payload, and terminates turn with error ($label)",
     async ({ mode }) => {
-      const conversationId = startConversation(db);
+      const conversationId = await startConversation(db);
       let writes = 0;
 
       const receiptTool = defineTool({
@@ -785,7 +780,7 @@ describe("write-tool response quarantine matrix", () => {
       });
 
       // Reloaded decision settlement records execution + quarantine without leaking payload or args.
-      const chat = loadChat(db, conversationId);
+      const chat = await loadChat(db, conversationId);
       const settled = chat.turns.find((t) => t.approval?.decisionId === approval.decisionId)?.approval;
       expect(settled?.state).toBe("resolved");
       expect(settled?.settled).toContain("record.external_receipt ran and finished");
@@ -805,7 +800,7 @@ describe("write-tool response quarantine matrix", () => {
 
 describe("double-click and forgery safety", () => {
   test("rejects unknown actionId and already-settled actionId with 409 error types and uses opaque choice IDs", async () => {
-    const conversationId = startConversation(db);
+    const conversationId = await startConversation(db);
     const counter = { calls: 0, titles: [] as string[] };
     const remindersTool = makeRemindersCreateTool(counter);
 

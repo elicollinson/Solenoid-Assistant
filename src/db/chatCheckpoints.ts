@@ -400,7 +400,7 @@ export class DrizzleCheckpointStore implements CheckpointStore {
         : eq(s.chatCheckpoints.deviceId, deviceId);
 
       const countRow = await tx
-        .select({ n: sql<number>`count(*)` })
+        .select({ n: sql<number>`count(*)::int` })
         .from(s.chatSessions)
         .where(or(originCond, lastCond))
         .limit(1).then((rows) => rows[0]);
@@ -543,9 +543,9 @@ async function writeApprovalMeta(tx: Tx, decisionId: string, meta: StoredApprova
     .limit(1).then((rows) => rows[0]);
 
   if (existing) {
-    tx.update(s.attributes)
+    await tx.update(s.attributes)
       .set({ value: encoded })
-      .where(eq(s.attributes.id, existing.id))
+      .where(eq(s.attributes.id, existing.id));
 
     return;
   }
@@ -557,7 +557,7 @@ async function writeApprovalMeta(tx: Tx, decisionId: string, meta: StoredApprova
     .orderBy(desc(s.attributes.ordinal))
     .limit(1).then((rows) => rows[0]);
 
-  tx.insert(s.attributes)
+  await tx.insert(s.attributes)
     .values({
       id: ulid(),
       subjectId: decisionId,
@@ -565,7 +565,7 @@ async function writeApprovalMeta(tx: Tx, decisionId: string, meta: StoredApprova
       ordinal: (maxOrd?.ordinal ?? 0) + 1,
       label: APPROVAL_META_LABEL,
       value: encoded,
-    })
+    });
 
 }
 
@@ -915,11 +915,15 @@ export class DrizzleApprovalStore implements ApprovalStore {
     const settleAt = input.now ?? new Date();
 
     return await this.db.transaction(async (tx): Promise<ApprovalRecord> => {
+      // Row lock: two answers to one decision must queue here, so the second
+      // sees the first's settlement instead of both reading "open".
       const decision = await tx
         .select()
         .from(s.decisions)
         .where(eq(s.decisions.id, input.approvalId))
-        .limit(1).then((rows) => rows[0]);
+        .limit(1)
+        .for("update")
+        .then((rows) => rows[0]);
 
       if (!decision) {
         throw new ApprovalNotFoundError(input.approvalId);

@@ -6,42 +6,38 @@
 // about visibility: a rule that cannot run has to come back as a reason, never
 // as an absence.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createDb, runMigrations, ulid, type Db } from "../db";
+import { ulid, type Db } from "../db";
+import { createTestDb } from "../db/test";
 import * as s from "../db/schema";
 import { ensureBuiltinSkills } from "../db/skills";
 import { Cron } from "croner";
 import { cancelOneOffRun, pendingOneOffRuns, scheduleOneOffRun } from "../db/mutations/workflows";
 import { dueOneOffRuns, noteOneOffFired, readSchedules, rruleToCron, scheduleFingerprint } from "./schedule";
 
-let dir: string;
 let db: Db;
+let teardown: () => Promise<void>;
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "schedule-"));
-  db = createDb(join(dir, "test.db"));
-  runMigrations(db);
+beforeEach(async () => {
+  const t = await createTestDb("workflows-schedule");
+  db = t.db; teardown = t.teardown;
   // What makes a slug something that can run: the skill its catalog entry names.
-  ensureBuiltinSkills(db);
+  await ensureBuiltinSkills(db);
 });
 
-afterEach(() => {
-  db.$client.close();
-  rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  await teardown();
 });
 
 /** A workflow with a schedule, as the catalog and the agent between them make one. */
-function scheduled(
+async function scheduled(
   slug: string,
   rrule: string,
   options: { enabled?: boolean; paused?: boolean; args?: Record<string, unknown> } = {},
-): string {
+): Promise<string> {
   const now = new Date();
   const id = ulid();
-  db.insert(s.entities).values({ id, kind: "workflow", createdAt: now, updatedAt: now }).run();
-  db.insert(s.workflows)
+  await db.insert(s.entities).values({ id, kind: "workflow", createdAt: now, updatedAt: now });
+  await db.insert(s.workflows)
     .values({
       id,
       slug,
@@ -49,9 +45,8 @@ function scheduled(
       triggerKind: "schedule",
       createdAt: now,
       ...(options.paused ? { pausedAt: now } : {}),
-    })
-    .run();
-  db.insert(s.workflowSchedules)
+    });
+  await db.insert(s.workflowSchedules)
     .values({
       id: ulid(),
       workflowId: id,
@@ -59,8 +54,7 @@ function scheduled(
       label: rrule,
       enabled: options.enabled ?? true,
       ...(options.args ? { args: options.args } : {}),
-    })
-    .run();
+    });
   return id;
 }
 
@@ -114,9 +108,9 @@ describe("rruleToCron", () => {
 });
 
 describe("readSchedules", () => {
-  test("hands back what can run, with the arguments to run it with", () => {
-    scheduled("log-monitoring", "FREQ=DAILY;BYHOUR=7;BYMINUTE=0", { args: { dryRun: true } });
-    const { due, unusable } = readSchedules(db);
+  test("hands back what can run, with the arguments to run it with", async () => {
+    await scheduled("log-monitoring", "FREQ=DAILY;BYHOUR=7;BYMINUTE=0", { args: { dryRun: true } });
+    const { due, unusable } = await readSchedules(db);
 
     expect(unusable).toEqual([]);
     expect(due).toHaveLength(1);
@@ -127,9 +121,9 @@ describe("readSchedules", () => {
     });
   });
 
-  test("a rule it cannot read is reported, not dropped", () => {
-    scheduled("log-monitoring", "FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=1;BYHOUR=9");
-    const { due, unusable } = readSchedules(db);
+  test("a rule it cannot read is reported, not dropped", async () => {
+    await scheduled("log-monitoring", "FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=1;BYHOUR=9");
+    const { due, unusable } = await readSchedules(db);
 
     expect(due).toEqual([]);
     expect(unusable).toHaveLength(1);
@@ -141,9 +135,9 @@ describe("readSchedules", () => {
     expect(unusable[0]?.scheduleId).toBeTruthy();
   });
 
-  test("a schedule with no skill behind it is reported too", () => {
-    scheduled("not-a-real-workflow", "FREQ=DAILY;BYHOUR=3;BYMINUTE=0");
-    const { due, unusable } = readSchedules(db);
+  test("a schedule with no skill behind it is reported too", async () => {
+    await scheduled("not-a-real-workflow", "FREQ=DAILY;BYHOUR=3;BYMINUTE=0");
+    const { due, unusable } = await readSchedules(db);
 
     expect(due).toEqual([]);
     expect(unusable[0]).toMatchObject({ slug: "not-a-real-workflow", reason: "there is no skill behind it" });
@@ -151,35 +145,35 @@ describe("readSchedules", () => {
 
   // Disabled and paused are the two ways to mean "not now", and neither is a
   // fault, so neither is reported as one.
-  test("a disabled rule and a paused workflow are simply absent", () => {
-    scheduled("log-monitoring", "FREQ=DAILY;BYHOUR=7;BYMINUTE=0", { enabled: false });
-    scheduled("message-extraction", "FREQ=DAILY;BYHOUR=3;BYMINUTE=0", { paused: true });
-    expect(readSchedules(db)).toEqual({ due: [], unusable: [] });
+  test("a disabled rule and a paused workflow are simply absent", async () => {
+    await scheduled("log-monitoring", "FREQ=DAILY;BYHOUR=7;BYMINUTE=0", { enabled: false });
+    await scheduled("message-extraction", "FREQ=DAILY;BYHOUR=3;BYMINUTE=0", { paused: true });
+    expect(await readSchedules(db)).toEqual({ due: [], unusable: [] });
   });
 
-  test("defaults to no arguments rather than to null", () => {
-    scheduled("message-extraction", "FREQ=DAILY;BYHOUR=3;BYMINUTE=0");
-    expect(readSchedules(db).due[0]?.args).toEqual({});
+  test("defaults to no arguments rather than to null", async () => {
+    await scheduled("message-extraction", "FREQ=DAILY;BYHOUR=3;BYMINUTE=0");
+    expect((await readSchedules(db)).due[0]?.args).toEqual({});
   });
 });
 
 describe("scheduleFingerprint", () => {
-  test("moves when a rule changes and holds still when nothing does", () => {
-    scheduled("message-extraction", "FREQ=DAILY;BYHOUR=3;BYMINUTE=0");
-    const before = scheduleFingerprint(readSchedules(db));
-    expect(scheduleFingerprint(readSchedules(db))).toBe(before);
+  test("moves when a rule changes and holds still when nothing does", async () => {
+    await scheduled("message-extraction", "FREQ=DAILY;BYHOUR=3;BYMINUTE=0");
+    const before = scheduleFingerprint(await readSchedules(db));
+    expect(scheduleFingerprint(await readSchedules(db))).toBe(before);
 
-    db.update(s.workflowSchedules).set({ rrule: "FREQ=DAILY;BYHOUR=4;BYMINUTE=0" }).run();
-    expect(scheduleFingerprint(readSchedules(db))).not.toBe(before);
+    await db.update(s.workflowSchedules).set({ rrule: "FREQ=DAILY;BYHOUR=4;BYMINUTE=0" });
+    expect(scheduleFingerprint(await readSchedules(db))).not.toBe(before);
   });
 
   // The reason it exists: the worker rebuilds its jobs when this moves, so a
   // fingerprint that changed on every read would tear down and rebuild every
   // job twice a minute.
-  test("does not depend on the order rows come back in", () => {
-    scheduled("message-extraction", "FREQ=DAILY;BYHOUR=3;BYMINUTE=0");
-    scheduled("log-monitoring", "FREQ=DAILY;BYHOUR=7;BYMINUTE=0");
-    const reading = readSchedules(db);
+  test("does not depend on the order rows come back in", async () => {
+    await scheduled("message-extraction", "FREQ=DAILY;BYHOUR=3;BYMINUTE=0");
+    await scheduled("log-monitoring", "FREQ=DAILY;BYHOUR=7;BYMINUTE=0");
+    const reading = await readSchedules(db);
     const reversed = { ...reading, due: [...reading.due].reverse() };
     expect(scheduleFingerprint(reversed)).toBe(scheduleFingerprint(reading));
   });
@@ -189,46 +183,46 @@ describe("a run asked for once", () => {
   const NOW = new Date("2026-12-06T12:00:00Z");
   const LATER = new Date("2026-12-06T21:00:00Z");
 
-  test("is due once its time has passed, and not before", () => {
-    scheduled("log-monitoring", "FREQ=HOURLY;BYMINUTE=0");
-    const { id } = scheduleOneOffRun(db, "log-monitoring", { runAt: LATER, args: { dryRun: true } }, NOW);
+  test("is due once its time has passed, and not before", async () => {
+    await scheduled("log-monitoring", "FREQ=HOURLY;BYMINUTE=0");
+    const { id } = await scheduleOneOffRun(db, "log-monitoring", { runAt: LATER, args: { dryRun: true } }, NOW);
 
-    expect(dueOneOffRuns(db, new Date("2026-12-06T20:59:59Z"))).toEqual([]);
-    expect(dueOneOffRuns(db, LATER)).toEqual([{ id, slug: "log-monitoring", runAt: LATER, args: { dryRun: true } }]);
+    expect(await dueOneOffRuns(db, new Date("2026-12-06T20:59:59Z"))).toEqual([]);
+    expect(await dueOneOffRuns(db, LATER)).toEqual([{ id, slug: "log-monitoring", runAt: LATER, args: { dryRun: true } }]);
     // The repeating rule is left as it was.
-    expect(readSchedules(db).due.map((entry) => entry.cron)).toEqual(["0 * * * *"]);
+    expect((await readSchedules(db)).due.map((entry) => entry.cron)).toEqual(["0 * * * *"]);
   });
 
-  test("one missed while the worker was down is still due, and starts only once", () => {
-    scheduled("log-monitoring", "FREQ=HOURLY;BYMINUTE=0");
-    const { id } = scheduleOneOffRun(db, "log-monitoring", { runAt: LATER }, NOW);
+  test("one missed while the worker was down is still due, and starts only once", async () => {
+    await scheduled("log-monitoring", "FREQ=HOURLY;BYMINUTE=0");
+    const { id } = await scheduleOneOffRun(db, "log-monitoring", { runAt: LATER }, NOW);
     const nextDay = new Date("2026-12-07T09:00:00Z");
-    expect(dueOneOffRuns(db, nextDay).map((due) => due.id)).toEqual([id]);
+    expect((await dueOneOffRuns(db, nextDay)).map((due) => due.id)).toEqual([id]);
 
-    noteOneOffFired(db, id, "run-1", nextDay);
-    expect(dueOneOffRuns(db, nextDay)).toEqual([]);
-    expect(cancelOneOffRun(db, id)).toBe(false);
+    await noteOneOffFired(db, id, "run-1", nextDay);
+    expect(await dueOneOffRuns(db, nextDay)).toEqual([]);
+    expect(await cancelOneOffRun(db, id)).toBe(false);
   });
 
-  test("a cancelled one never starts, and a paused workflow's waits", () => {
-    const workflowId = scheduled("log-monitoring", "FREQ=HOURLY;BYMINUTE=0");
-    const first = scheduleOneOffRun(db, "log-monitoring", { runAt: LATER }, NOW);
-    const second = scheduleOneOffRun(db, "log-monitoring", { runAt: new Date(LATER.getTime() + 60_000) }, new Date(NOW.getTime() + 1));
-    expect(pendingOneOffRuns(db, workflowId).map((run) => run.id)).toEqual([first.id, second.id]);
+  test("a cancelled one never starts, and a paused workflow's waits", async () => {
+    const workflowId = await scheduled("log-monitoring", "FREQ=HOURLY;BYMINUTE=0");
+    const first = await scheduleOneOffRun(db, "log-monitoring", { runAt: LATER }, NOW);
+    const second = await scheduleOneOffRun(db, "log-monitoring", { runAt: new Date(LATER.getTime() + 60_000) }, new Date(NOW.getTime() + 1));
+    expect((await pendingOneOffRuns(db, workflowId)).map((run) => run.id)).toEqual([first.id, second.id]);
 
-    expect(cancelOneOffRun(db, first.id)).toBe(true);
+    expect(await cancelOneOffRun(db, first.id)).toBe(true);
     const after = new Date(LATER.getTime() + 120_000);
-    expect(dueOneOffRuns(db, after).map((due) => due.id)).toEqual([second.id]);
+    expect((await dueOneOffRuns(db, after)).map((due) => due.id)).toEqual([second.id]);
 
-    db.update(s.workflows).set({ pausedAt: NOW }).run();
-    expect(dueOneOffRuns(db, after)).toEqual([]);
-    db.update(s.workflows).set({ pausedAt: null }).run();
-    expect(dueOneOffRuns(db, after).map((due) => due.id)).toEqual([second.id]);
+    await db.update(s.workflows).set({ pausedAt: NOW });
+    expect(await dueOneOffRuns(db, after)).toEqual([]);
+    await db.update(s.workflows).set({ pausedAt: null });
+    expect((await dueOneOffRuns(db, after)).map((due) => due.id)).toEqual([second.id]);
   });
 
-  test("a time that is not in the future is refused", () => {
-    scheduled("log-monitoring", "FREQ=HOURLY;BYMINUTE=0");
-    expect(() => scheduleOneOffRun(db, "log-monitoring", { runAt: NOW }, NOW)).toThrow("still to come");
-    expect(() => scheduleOneOffRun(db, "log-monitoring", { runAt: new Date("nonsense") }, NOW)).toThrow("real date");
+  test("a time that is not in the future is refused", async () => {
+    await scheduled("log-monitoring", "FREQ=HOURLY;BYMINUTE=0");
+    await expect(scheduleOneOffRun(db, "log-monitoring", { runAt: NOW }, NOW)).rejects.toThrow("still to come");
+    await expect(scheduleOneOffRun(db, "log-monitoring", { runAt: new Date("nonsense") }, NOW)).rejects.toThrow("real date");
   });
 });

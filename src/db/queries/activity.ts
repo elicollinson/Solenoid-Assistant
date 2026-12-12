@@ -367,7 +367,7 @@ export async function loadActivityToolCalls(db: Db, itemId: string): Promise<Hom
     .limit(TOOL_CALL_LIMIT + 1)
     ;
   const [{ n } = { n: 0 }] = await db
-    .select({ n: sql<number>`count(*)` })
+    .select({ n: sql<number>`count(*)::int` })
     .from(s.runSteps)
     .where(and(eq(s.runSteps.isTool, true), eq(s.runSteps.runId, item.runId)))
     ;

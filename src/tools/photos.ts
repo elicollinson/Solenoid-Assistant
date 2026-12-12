@@ -985,9 +985,12 @@ const FETCH_SAMPLE = 3;
  */
 const INGEST_SKILL = "ingest-screenshot";
 async function rejectedScreenshots(db: Db): Promise<Set<string>> {
+  // `#>> '{}'` then back to jsonb reads the answer whether the column holds
+  // the object or, as drizzle's jsonb writes it through Bun's client today, a
+  // JSON string of the object. A bare `output->>'outcome'` is null on the latter.
   const rows = await rawAll<{ key: string }>(db, `SELECT r.key AS key FROM agent_runs r JOIN skills k ON k.slug = r.skill
        WHERE r.role = 'child' AND r.skill = ? AND r.state = 'done' AND r.skill_revision = k.revision
-         AND r.output->>'outcome' = 'rejected'`, [INGEST_SKILL]);
+         AND (r.output #>> '{}')::jsonb ->> 'outcome' = 'rejected'`, [INGEST_SKILL]);
   return new Set(rows.map(row => row.key));
 }
 function createFetchScreenshotsTool(db: Db, lists: ListStore, runId: string | undefined) {
@@ -1047,8 +1050,8 @@ function createFetchScreenshotsTool(db: Db, lists: ListStore, runId: string | un
           end: windowEnd.toISOString()
         },
         inWindow: photos.length,
-        alreadyInCollections: photos.length - uncollected.length,
-        alreadyRejected: uncollected.length - fresh.length,
+        alreadyInCollections: photos.length - uncollectedPhotos.length,
+        alreadyRejected: uncollectedPhotos.length - fresh.length,
         sample: fresh.slice(0, FETCH_SAMPLE).map(photo => ({
           key: photo.uuid,
           filename: photo.original_filename || photo.filename,

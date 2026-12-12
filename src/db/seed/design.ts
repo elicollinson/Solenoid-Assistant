@@ -726,7 +726,7 @@ export async function seedDesignFixtures(db: Db, options: { now?: Date } = {}): 
 
       if (decisionId) reminderDecisionByKey.set(r.key, decisionId);
       if (detail.actions) await addActions(id, decisionId, detail.actions);
-      if (detail.evidence) seedEvidence(id, detail.evidence);
+      if (detail.evidence) await seedEvidence(id, detail.evidence);
     }
 
     // ── the week ─────────────────────────────────────────────────────────

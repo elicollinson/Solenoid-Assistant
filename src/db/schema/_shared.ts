@@ -5,7 +5,7 @@
 // `enum` option narrows types but emits no constraint, so the pair is what
 // makes an invalid state impossible in both directions.
 import { sql, type SQL } from "drizzle-orm";
-import { boolean, jsonb, customType, timestamp } from "drizzle-orm/pg-core";
+import { boolean, customType, timestamp } from "drizzle-orm/pg-core";
 
 /** The four states behind the design's Bauhaus marks, plus a quiet fifth. */
 export const STATE = ["attention", "running", "done", "failed", "idle"] as const;
@@ -75,7 +75,17 @@ export const bool = () => boolean().notNull().default(false);
 export const boolTrue = () => boolean().notNull().default(true);
 
 /** JSON held as JSONB. Read as a typed object, not a string. */
-export const json = <T>() => jsonb().$type<T>();
+export const json = <T>() =>
+  customType<{ data: T; driverData: unknown }>({
+    dataType: () => "jsonb",
+    // Bun's client JSON-encodes whatever it is handed for a jsonb parameter,
+    // so drizzle's own jsonb() (which stringifies first) stores a JSON string
+    // holding the document rather than the document. Typing the parameter as
+    // text and casting on the server stores the value itself, so `->>`, `@>`
+    // and the rest see an object or an array.
+    toDriver: (value) => sql`${JSON.stringify(value)}::text::jsonb`,
+    fromDriver: (value) => value as T,
+  })();
 
 /**
  * Untyped pgvector column. Vector widths vary by provider/model (e.g. 768 for

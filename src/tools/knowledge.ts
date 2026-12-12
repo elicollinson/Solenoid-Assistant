@@ -248,7 +248,7 @@ export function knowledgeGroup(context: ToolGroupContext): ToolGroup {
       id
     }) => {
       await refresh(db);
-      index.reconcile();
+      await index.reconcile();
       const objectId = await resolveObjectId(db, id);
       const memory = objectId && await index.containsObject(objectId) ? await loadKnowledgeObject(db, objectId) : null;
       return memory ?? {

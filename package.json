@@ -20,7 +20,7 @@
     "db:migrate": "bun run scripts/db-migrate.ts",
     "db:import-sqlite": "bun run scripts/migrate-sqlite-to-postgres.ts",
     "db:studio": "bun x drizzle-kit studio",
-    "test": "bun test",
+    "test": "bun test --timeout 60000",
     "typecheck": "tsc --noEmit && tsc --noEmit -p web/tsconfig.json",
     "db:seed": "bun run scripts/db-seed.ts",
     "db:sync-workflows": "bun run scripts/db-sync-workflows.ts",

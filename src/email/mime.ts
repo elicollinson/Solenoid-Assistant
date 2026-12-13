@@ -48,23 +48,144 @@ function decodeEntities(text: string): string {
   });
 }
 
-/** Convert an HTML email body into readable plain text. */
+const SKIP_RAW_ELEMENTS = new Set(["head", "style", "script"]);
+const BLOCK_CLOSE_TAGS = new Set([
+  "p",
+  "div",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "tr",
+  "section",
+  "article",
+  "blockquote",
+  "header",
+  "footer",
+]);
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 45;
+}
+
+function isHtmlSpace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 12 || code === 13;
+}
+
+/** Find the closing `>` of an HTML tag starting at `<`, honoring quoted attribute values. */
+function findTagEnd(html: string, start: number): number {
+  let quote = 0;
+  for (let i = start + 1; i < html.length; i++) {
+    const code = html.charCodeAt(i);
+    if (quote !== 0) {
+      if (code === quote) quote = 0;
+      continue;
+    }
+    if (code === 34 || code === 39) {
+      quote = code;
+    } else if (code === 62) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Find the end of a raw-text element (`head`, `style`, `script`), matching
+ * closing tags with optional whitespace/attributes like `</script >`.
+ */
+function findRawElementEnd(html: string, lowerHtml: string, from: number, tagName: string): number {
+  const needle = `</${tagName}`;
+  let pos = from;
+  while (pos < lowerHtml.length) {
+    const idx = lowerHtml.indexOf(needle, pos);
+    if (idx === -1) return html.length;
+    const afterName = idx + needle.length;
+    if (afterName >= html.length) return html.length;
+    const nextCode = html.charCodeAt(afterName);
+    if (nextCode === 62 || nextCode === 47 || isHtmlSpace(nextCode)) {
+      const closeEnd = html.indexOf(">", afterName);
+      return closeEnd === -1 ? html.length : closeEnd + 1;
+    }
+    pos = afterName;
+  }
+  return html.length;
+}
+
+/**
+ * Convert an HTML email body into readable plain text using a single-pass
+ * linear-time HTML tokenizer (no fragile tag-filtering regexes).
+ */
 export function htmlToPlainText(html: string): string {
-  const withoutBlocks = html
-    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, "")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-    .replace(/<!--[\s\S]*?-->/g, "");
+  const lowerHtml = html.toLowerCase();
+  const out: string[] = [];
+  let i = 0;
 
-  const withBreaks = withoutBlocks
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(p|div|h[1-6]|tr|section|article|blockquote|header|footer)>/gi, "\n")
-    .replace(/<li\b[^>]*>/gi, "\n- ")
-    .replace(/<\/li>/gi, "")
-    .replace(/<td\b[^>]*>/gi, " ")
-    .replace(/<[^>]+>/g, "");
+  while (i < html.length) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) {
+      out.push(html.slice(i));
+      break;
+    }
+    if (lt > i) out.push(html.slice(i, lt));
 
-  return decodeEntities(withBreaks)
+    // HTML comment `<!-- ... -->` (or unclosed to EOF).
+    if (html.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt + 4);
+      i = end === -1 ? html.length : end + 3;
+      continue;
+    }
+
+    // Doctype / declaration / processing instruction `<!...>` or `<?...>`.
+    const next = lt + 1 < html.length ? html.charCodeAt(lt + 1) : -1;
+    if (next === 33 || next === 63) {
+      const end = html.indexOf(">", lt + 2);
+      i = end === -1 ? html.length : end + 1;
+      continue;
+    }
+
+    const closing = next === 47; // '/'
+    const nameStart = closing ? lt + 2 : lt + 1;
+    if (nameStart >= html.length || !isAsciiLetter(html.charCodeAt(nameStart))) {
+      // Bare `<` in text (e.g. `x < 5`), preserve literally.
+      out.push("<");
+      i = lt + 1;
+      continue;
+    }
+
+    let nameEnd = nameStart + 1;
+    while (nameEnd < html.length && isTagNameChar(html.charCodeAt(nameEnd))) nameEnd++;
+    const tagName = lowerHtml.slice(nameStart, nameEnd);
+    const tagEnd = findTagEnd(html, lt);
+    if (tagEnd === -1) {
+      // Unclosed tag at EOF: drop the partial tag safely.
+      break;
+    }
+
+    if (!closing && SKIP_RAW_ELEMENTS.has(tagName)) {
+      const selfClosing = html.charCodeAt(tagEnd - 1) === 47;
+      i = selfClosing ? tagEnd + 1 : findRawElementEnd(html, lowerHtml, tagEnd + 1, tagName);
+      continue;
+    }
+
+    if (!closing) {
+      if (tagName === "br") out.push("\n");
+      else if (tagName === "li") out.push("\n- ");
+      else if (tagName === "td" || tagName === "th") out.push(" ");
+    } else if (BLOCK_CLOSE_TAGS.has(tagName)) {
+      out.push("\n");
+    }
+
+    i = tagEnd + 1;
+  }
+
+  return decodeEntities(out.join(""))
     .replace(/\r\n?/g, "\n")
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")

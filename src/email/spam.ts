@@ -99,6 +99,35 @@ export class SpamRuleValidationError extends Error {
   }
 }
 
+/** Validate an RFC-1035 style domain name in linear time without regex backtracking. */
+function isValidDomain(domain: string): boolean {
+  if (!domain || domain.length > 253) return false;
+  const labels = domain.split(".");
+  if (labels.length < 2) return false;
+  for (const label of labels) {
+    if (label.length === 0 || label.length > 63) return false;
+    if (label.startsWith("-") || label.endsWith("-")) return false;
+    for (let i = 0; i < label.length; i++) {
+      const code = label.charCodeAt(i);
+      const isLower = code >= 97 && code <= 122;
+      const isDigit = code >= 48 && code <= 57;
+      const isHyphen = code === 45;
+      if (!isLower && !isDigit && !isHyphen) return false;
+    }
+  }
+  return true;
+}
+
+/** Validate a normalized email address in linear time. */
+function isValidEmailAddress(addr: string): boolean {
+  const at = addr.indexOf("@");
+  if (at <= 0 || at !== addr.lastIndexOf("@") || at === addr.length - 1) return false;
+  const local = addr.slice(0, at);
+  const domain = addr.slice(at + 1);
+  if (local.length > 64 || /\s/.test(local)) return false;
+  return isValidDomain(domain);
+}
+
 /** Validate and canonicalize a spam rule pattern for storage and dedup. */
 export function normalizeSpamPattern(kind: EmailSpamRuleKind, raw: string): string {
   const trimmed = raw.trim();
@@ -107,7 +136,7 @@ export function normalizeSpamPattern(kind: EmailSpamRuleKind, raw: string): stri
 
   if (kind === "address") {
     const addr = extractEmailAddress(trimmed);
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr)) {
+    if (!isValidEmailAddress(addr)) {
       throw new SpamRuleValidationError(`Invalid email address for spam rule: ${trimmed}`);
     }
     return addr;
@@ -119,7 +148,7 @@ export function normalizeSpamPattern(kind: EmailSpamRuleKind, raw: string): stri
       : trimmed.includes("@")
         ? (extractEmailDomain(trimmed) ?? "")
         : trimmed.toLowerCase().replace(/^[.*]+/, "");
-    if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(cleaned)) {
+    if (!isValidDomain(cleaned)) {
       throw new SpamRuleValidationError(`Invalid domain for spam rule: ${trimmed}`);
     }
     return cleaned;

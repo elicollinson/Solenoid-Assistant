@@ -71,6 +71,17 @@ describe("MIME normalization & thread derivation", () => {
     expect(plain).not.toContain("alert(1)");
   });
 
+  test("handles whitespace in raw closing tags, comments, quoted '>' attrs, and bare '<'", () => {
+    const html = [
+      "<!-- hidden comment -->",
+      "<script type='text/javascript'>evil()</script >",
+      "<style>body { display: none; }</style\t>",
+      '<p><a title="a > b">Check</a> when x < 5</p>',
+    ].join("");
+    const plain = htmlToPlainText(html);
+    expect(plain).toBe("Check when x < 5");
+  });
+
   test("splits new body from quoted reply chains and trims standard signature", () => {
     const text = [
       "Sounds great, let's meet at 3pm.",

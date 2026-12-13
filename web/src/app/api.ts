@@ -435,3 +435,20 @@ export function useScreeningEvent(id: string | null) {
 export function actOnScreening(id: string, action: "release" | "unrelease" | "retry" | "skip") {
   return send<import("../../../src/shared/screening").ScreeningDetail>(`/api/screening/${encodeURIComponent(id)}/${action}`, "POST");
 }
+
+export function useEmailSpamRules(nonce = 0) {
+  return useJson<import("../../../src/shared/email").EmailSpamRulesPayload>("/api/email/spam-rules", nonce);
+}
+
+export function addEmailSpamRuleApi(input: {
+  kind: import("../../../src/shared/email").EmailSpamRuleKindName;
+  pattern: string;
+  reason?: string | null;
+  source?: "user" | "screening" | "agent" | "collector";
+}) {
+  return send<{ created: boolean; rule: import("../../../src/shared/email").EmailSpamRuleItem }>("/api/email/spam-rules", "POST", input);
+}
+
+export function deleteEmailSpamRuleApi(id: string) {
+  return send<{ removed: true }>(`/api/email/spam-rules/${encodeURIComponent(id)}`, "DELETE");
+}

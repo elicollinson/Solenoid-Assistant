@@ -45,6 +45,17 @@ export interface IngestionAdapter<TPayload = Record<string, unknown>> {
   /** Timestamp when the underlying item occurred upstream. */
   occurredAtOf(payload: TPayload): Date;
   /**
+   * Decide whether an incoming item should be dropped BEFORE entering
+   * `ingestion_queue` (for example, emails from Junk/Trash mailboxes or
+   * senders matching the operator's spam blocklist). Dropped items never burn
+   * screener calls and never enter internal stores.
+   */
+  shouldDrop?(
+    db: Db,
+    payload: TPayload,
+    now: Date,
+  ): Promise<{ drop: true; reason: string } | { drop: false }>;
+  /**
    * Decide whether this item should be sent to the prompt-injection screener.
    * Returning `{ scan: false, reason }` marks the item `exempt` and commits it
    * immediately without touching the screener or skewing attack positive rates.
@@ -98,6 +109,8 @@ export interface EnqueueBatchResult {
   exempt: number;
   deduplicated: number;
   updated: number;
+  /** Items dropped pre-queue (e.g. junk mailbox or spam-list match). Present when > 0. */
+  filtered?: number;
 }
 
 export type ScanStepOutcome =

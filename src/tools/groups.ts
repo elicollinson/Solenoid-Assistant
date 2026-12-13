@@ -24,6 +24,8 @@ import { calendarGroup } from "./calendar";
 import { collectionsGroup } from "./collections";
 import { contactsGroup } from "./contacts";
 import { conversationsGroup, type ReadMessages } from "./conversations";
+import { emailGroup } from "./email";
+import { emailThreadsGroup } from "./emailThreads";
 import { imessageGroup, type ReadWindow } from "./imessage";
 import { reflectionGroup, synthesisGroup, type ReflectionDeps } from "./reflection";
 import { knowledgeGroup } from "./knowledge";
@@ -122,8 +124,9 @@ export const TOOL_GROUP_CATALOG: Readonly<Record<string, ToolGroupFactory>> = {
   logs: logsGroup,
   // One scan of every service's logs, for the log-monitoring skill. Not `logs`: that is chat's on-demand query.
   logscan: logScanGroup,
-  // What the parents of message extraction and memory reflection fetch, and what a reflection subagent saves with.
+  // What the parents of message extraction, email extraction and memory reflection fetch, and what a reflection subagent saves with.
   conversations: conversationsGroup,
+  email_threads: emailThreadsGroup,
   reflection: reflectionGroup,
   synthesis: synthesisGroup,
   github: githubGroup,
@@ -141,6 +144,7 @@ export const TOOL_GROUP_CATALOG: Readonly<Record<string, ToolGroupFactory>> = {
   // is the whole reason `readOnly` filters rather than asserts.
   okf: okfGroup,
   imessage: imessageGroup,
+  email: emailGroup,
   photos: photosGroup,
   contacts: contactsGroup,
   // What has been saved out of screenshots, and the write that saves another.

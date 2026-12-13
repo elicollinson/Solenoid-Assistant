@@ -9,7 +9,7 @@
 // Uses `FOR UPDATE SKIP LOCKED` with a 5-minute lease so concurrent workers
 // never double-scan an item and a crashed worker's lease recovers on its own.
 import type { Screener } from "@elicollinson/solenoid-engine";
-import { and, asc, eq, lte, or } from "drizzle-orm";
+import { and, asc, desc, eq, lte, or } from "drizzle-orm";
 import { log } from "../core/logger";
 import { ulid, type Db } from "../db";
 import * as s from "../db/schema";
@@ -91,7 +91,8 @@ export async function processOneIngestionItem(
     };
   }
 
-  // Claim the oldest ready row with row-level lock skipping.
+  // Claim the newest-occurred ready row first (tie-breaking by enqueue order)
+  // so live incoming mail jumps ahead of older historic backfill batches.
   const claimed = await db.transaction(async (tx) => {
     const [next] = await tx
       .select()
@@ -108,7 +109,7 @@ export async function processOneIngestionItem(
           ),
         ),
       )
-      .orderBy(asc(s.ingestionQueue.enqueuedAt), asc(s.ingestionQueue.id))
+      .orderBy(desc(s.ingestionQueue.occurredAt), asc(s.ingestionQueue.enqueuedAt), asc(s.ingestionQueue.id))
       .for("update", { skipLocked: true })
       .limit(1);
 

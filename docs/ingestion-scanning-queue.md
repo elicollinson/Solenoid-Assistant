@@ -33,8 +33,10 @@ promotes clean items to their internal store, and routes flagged items to the
    5. `chat_cooldown`: stays paused for `INGESTION_CHAT_IDLE_MS` (default 5
       minutes) after the latest released `chat:*` hold or user `chat_sessions`
       update, then resumes automatically.
-3. **Background Scan (`src/ingestion/worker.ts`)** — Claims one ready row with
-   `FOR UPDATE SKIP LOCKED` and a 5-minute crash-recovery lease:
+3. **Background Scan (`src/ingestion/worker.ts`)** — Claims one ready row
+   ordered newest-occurred first (`occurred_at DESC, enqueued_at ASC`) with
+   `FOR UPDATE SKIP LOCKED` and a 5-minute crash-recovery lease so newly arrived
+   live mail always scans ahead of historic backfill batches:
    - **`allow`**: commits via `adapter.commit()`, clears staged `payload` to
      avoid duplicating private text, marks `clean`, and appends a PII-free
      `clean` row to `ingestion_scan_events`.
@@ -58,7 +60,7 @@ promotes clean items to their internal store, and routes flagged items to the
 | Source | Mode | Entry Point | Policy |
 | :--- | :--- | :--- | :--- |
 | `imessage` | Active | `POST /api/sources/batch` (`kind: "messages"`) | Scans all incoming messages (including unknown senders); `isFromMe` and empty bodies are exempt. Commits to `source_records`. |
-| `email` | Active (ready) | `POST /api/ingestion/enqueue` (`kind: "email"`) | Scans inbound emails (`subject` + `body`); outbound mail and drafts are exempt. Commits to `conversations`, `messages`, `email_messages`. |
+| `email` | Active | `POST /api/ingestion/enqueue` (`kind: "email"`) | Drops Junk/Trash mailboxes and `email_spam_rules` matches pre-queue; scans inbound emails (`subject` + `body`); outbound mail and drafts are exempt. Commits to `conversations`, `messages`, `email_messages`, `attachments`, Postgres FTS `search`, and non-bulk `email_search_chunks`. |
 | `screenshot` | Stub (TODO) | Existing `source_candidates` / `src/sources/consumer.ts` | Pending image-based prompt-injection screening. |
 | `finance` | Stub (TODO) | Existing `src/finance/sync.ts` | Planned for future SimpleFin transaction text (`description`, `payee`, `memo`) screening. |
 | *(contacts)* | Exempt | `POST /api/sources/batch` (`kind: "contacts"`) | Never queued or scanned; writes directly to `source_records`. |

@@ -46,6 +46,7 @@ export async function enqueueIngestionItems(
   let exempt = 0;
   let deduplicated = 0;
   let updated = 0;
+  let filtered = 0;
 
   if (parsed.length === 0) {
     return { kind, received: 0, enqueued, exempt, deduplicated, updated };
@@ -55,6 +56,13 @@ export async function enqueueIngestionItems(
     const txDb = tx as unknown as Db;
 
     for (const payload of parsed) {
+      if (adapter.shouldDrop) {
+        const drop = await adapter.shouldDrop(txDb, payload, now);
+        if (drop.drop) {
+          filtered += 1;
+          continue;
+        }
+      }
       const externalId = adapter.externalIdOf(payload);
       const occurredAt = adapter.occurredAtOf(payload);
       const revision = payloadRevisionOf(payload);
@@ -182,6 +190,7 @@ export async function enqueueIngestionItems(
     exempt,
     deduplicated,
     updated,
+    ...(filtered > 0 ? { filtered } : {}),
   };
 }
 

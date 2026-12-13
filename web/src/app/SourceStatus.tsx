@@ -63,7 +63,7 @@ export function SourceStatus({ style }: { style?: CSSProperties } = {}) {
     >
       {unavailable
         ? "Data collection status is unavailable."
-        : ["messages", "contacts", "photos"]
+        : ["messages", "contacts", "photos", "email"]
             .map((kind) => {
               const row = snapshot?.sources.find((s) => s.kind === kind);
               const age = row

@@ -6,6 +6,7 @@ import { loadRuntimeConfig } from "./core/config";
 import { startIngestionWorker } from "./ingestion";
 import { createRawSecurityScreener } from "./safety/modelArmor";
 import { knowledgeIndex, startEmbeddingWorker } from "./knowledgeSearch/runtime";
+import { startEmailEmbeddingWorker } from "./email/embeddings";
 // The cron worker: runs what the DATABASE says to run, when it says to.
 //
 // Runs as its own process (`bun run start:worker`), separate from the HTTP
@@ -71,6 +72,9 @@ await runMigrations(db);
 const okfCapture = await installHistoryRuntime();
 const stopEmbeddings = startEmbeddingWorker(knowledgeIndex(undefined, () => db),
   state => scheduler.warn(`Knowledge embedding worker: ${state}`));
+const stopEmailEmbeddings = startEmailEmbeddingWorker(db, {
+  onProblem: state => scheduler.warn(`Email embedding worker: ${state}`),
+});
 let jobs: Cron[] = [];
 let fingerprint = "";
 
@@ -291,6 +295,7 @@ installShutdownHandler(async () => {
   await workflows?.close();
   await ingestionWorker.stop();
   clearInterval(retentionTimer);
+  await stopEmailEmbeddings();
   await stopEmbeddings();
   clearInterval(poll);
   clearInterval(sourceTimer);

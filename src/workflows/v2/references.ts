@@ -9,6 +9,7 @@
 //   subagent_output   a finished child's answer
 //
 //   message_range     part of one iMessage conversation, as text (private)
+//   email_thread      part of one synced email thread, as text (private)
 //   memory_group      a set of related memories to synthesize, as JSON (private)
 import { readFile } from "node:fs/promises";
 import {
@@ -38,6 +39,13 @@ import {
   renderRange,
   type ReadMessages,
 } from "../../tools/conversations";
+import {
+  EMAIL_THREAD_KIND,
+  emailRangeHash,
+  emailRangeMessages,
+  parseEmailRangeId,
+  renderEmailRange,
+} from "../../tools/emailThreads";
 import { readAllTrustedMessageWindow } from "../../tools/imessage";
 import { MEMORY_GROUP_KIND, type ReflectionDeps } from "../../tools/reflection";
 import { visionImage } from "../../utils/visionImage";
@@ -191,6 +199,40 @@ export function memoryGroupResolver(root: string): ResolverRegistration {
   };
 }
 
+/**
+ * Part of one synced email thread, as text for an extraction subagent.
+ *
+ * Private: emails are third-party content, so subagents holding one suppress
+ * trace spans and mark output private.
+ */
+export function emailThreadResolver(db: Db): ResolverRegistration {
+  const find = async (ref: Reference) => {
+    const range = parseEmailRangeId(ref.id);
+    const messages = range ? await emailRangeMessages(db, range) : [];
+    return range && messages.length ? { range, messages } : undefined;
+  };
+  return {
+    media: ["text"],
+    exists: async (ref) => (await find(ref)) !== undefined,
+    resolve: async (ref): Promise<Resolved> => {
+      const found = await find(ref);
+      if (!found) {
+        throw new ReferenceResolutionError("missing", ref, `${describeReference(ref)} has no emails in the synced store any more`);
+      }
+      const text = renderEmailRange(found.range, found.messages);
+      const subject = found.messages.find((m) => m.subject)?.subject;
+      return {
+        mediaType: "text/plain",
+        text,
+        hash: emailRangeHash(found.messages),
+        size: text.length,
+        private: true,
+        label: subject ? `email · ${subject.slice(0, 60)}` : `email thread · ${found.messages.length} messages`,
+      };
+    },
+  };
+}
+
 /** Every resolver this app has, over one database. */
 export function createReferences(
   db: Db,
@@ -200,6 +242,7 @@ export function createReferences(
   return new ReferenceRegistry()
     .register(PHOTO_KIND, photoResolver(db))
     .register(MESSAGE_RANGE_KIND, messageRangeResolver(sources.messages))
+    .register(EMAIL_THREAD_KIND, emailThreadResolver(db))
     .register(MEMORY_GROUP_KIND, memoryGroupResolver(canonicalBundleRoot(sources.reflection?.root ?? DEFAULT_OKF_ROOT)))
     .register(SCRATCH_KIND, scratchResolver(stores.scratch))
     .register(SUBAGENT_OUTPUT_KIND, subagentOutputResolver(stores.queue));

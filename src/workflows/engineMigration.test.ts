@@ -392,8 +392,9 @@ describe("architectural & dependency cleanliness", () => {
 // ============================================================================
 
 describe("GraderReviewer and the weather agent on solenoid-engine", () => {
-  test("WORKFLOW_CATALOG registers the four workflows, each with a skill behind it", () => {
+  test("WORKFLOW_CATALOG registers the five workflows, each with a skill behind it", () => {
     expect(WORKFLOW_CATALOG.map((e) => e.slug).sort()).toEqual([
+      "email-extraction",
       "log-monitoring",
       "message-extraction",
       "okf-reflection",

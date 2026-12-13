@@ -43,8 +43,8 @@ afterEach(async () => {
 describe("the catalog", () => {
   test("offers the ten groups this service was built for", () => {
     expect(NAMES).toEqual([
-      "recommendations", "reminders", "calendar", "workflows", "logs", "logscan", "conversations", "reflection", "synthesis", "github", "knowledge",
-      "activity", "okf", "imessage", "photos", "contacts", "collections", "finance", "tavily", "pushover", "skills", "pi",
+      "recommendations", "reminders", "calendar", "workflows", "logs", "logscan", "conversations", "email_threads", "reflection", "synthesis", "github", "knowledge",
+      "activity", "okf", "imessage", "email", "photos", "contacts", "collections", "finance", "tavily", "pushover", "skills", "pi",
     ]);
   });
 

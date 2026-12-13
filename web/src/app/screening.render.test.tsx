@@ -6,8 +6,9 @@ import { Window } from "happy-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
+import type { EmailSpamRuleItem } from "../../../src/shared/email";
 import type { IngestionOverviewView, ScreeningDetail, ScreeningEvent } from "../../../src/shared/screening";
-import { IngestionQueuePanel, ScreeningActions, ScreeningRow } from "./ScreeningView";
+import { EmailSpamListPanel, IngestionQueuePanel, ScreeningActions, ScreeningRow, emailSenderFromSummary } from "./ScreeningView";
 
 const EVENT: ScreeningEvent = {
   id: "event-1",
@@ -273,5 +274,79 @@ describe("acting on an event", () => {
     await click("Yes, skip it");
     expect(container.querySelector('[role="alert"]')?.textContent).toBe("A log scan is running. Wait for it to finish, then skip.");
     expect(buttons()).toEqual(["Release this text", "Skip this scan window"]);
+  });
+
+  test("email screening event offers one-click Block sender and Block domain actions", async () => {
+    const emailEvent: ScreeningEvent = {
+      ...EVENT,
+      workflow: null,
+      tool: null,
+      boundary: "ingestion",
+      sourceKind: "email",
+      ingestionItemId: "ing-email-1",
+      sourceSummary: "[icloud] Email from promo@phishy.example.com — Urgent account check",
+    };
+    expect(emailSenderFromSummary(emailEvent.sourceSummary)).toEqual({
+      address: "promo@phishy.example.com",
+      domain: "phishy.example.com",
+    });
+
+    const added: Array<{ kind: string; pattern: string }> = [];
+    const fakeBlock = async (input: { kind: "address" | "domain" | "subject"; pattern: string }) => {
+      added.push({ kind: input.kind, pattern: input.pattern });
+      return {
+        created: true,
+        rule: {
+          id: "r1",
+          kind: input.kind,
+          pattern: input.pattern,
+          reason: null,
+          source: "screening" as const,
+          matchCount: 0,
+          lastMatchedAt: null,
+          createdAt: "2026-12-12T18:00:00.000Z",
+        },
+      };
+    };
+
+    await act(async () =>
+      root.render(<ScreeningActions event={emailEvent} act={async () => detailOf(emailEvent)} blockSpam={fakeBlock} />),
+    );
+    await click("Block domain (phishy.example.com)");
+    expect(added).toEqual([{ kind: "domain", pattern: "phishy.example.com" }]);
+    expect(container.textContent).toContain("Added phishy.example.com to the email spam list");
+  });
+
+  test("EmailSpamListPanel renders rules, blocked counts, and allows removing a rule", async () => {
+    const rules: EmailSpamRuleItem[] = [
+      {
+        id: "rule-1",
+        kind: "domain",
+        pattern: "noisy.example.com",
+        reason: "Promo blasts",
+        source: "user",
+        matchCount: 14,
+        lastMatchedAt: "2026-12-12T17:00:00.000Z",
+        createdAt: "2026-12-10T10:00:00.000Z",
+      },
+    ];
+    const removed: string[] = [];
+    await act(async () =>
+      root.render(
+        <EmailSpamListPanel
+          rules={rules}
+          onRemove={async (id) => {
+            removed.push(id);
+            return { removed: true };
+          }}
+        />,
+      ),
+    );
+    expect(container.textContent).toContain("1 rule");
+    expect(container.textContent).toContain("14 blocked pre-scan");
+    await click("Manage spam list");
+    expect(container.textContent).toContain("noisy.example.com");
+    await click("Remove");
+    expect(removed).toEqual(["rule-1"]);
   });
 });

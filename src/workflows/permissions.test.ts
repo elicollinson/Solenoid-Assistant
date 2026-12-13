@@ -143,6 +143,7 @@ describe("what the catalog ships with", () => {
       .where(isNull(s.workflowPermissions.retiredAt));
 
     expect(seeded.map((r) => `${r.slug}:${r.capability}=${r.mode}`).sort()).toEqual([
+      "email-extraction:okf.write=allow",
       "log-monitoring:github.write=allow",
       "message-extraction:okf.write=allow",
       "okf-reflection:okf.write=allow",
@@ -158,9 +159,9 @@ describe("what the catalog ships with", () => {
     await syncWorkflowCatalog(db);
 
     const okf = await db.select().from(s.workflowPermissions).where(eq(s.workflowPermissions.capability, "okf.write"));
-    // Both workflows retain their retired rule. A sync is not the moment to hand
+    // All workflows retain their retired rule. A sync is not the moment to hand
     // back a permission somebody took away.
-    expect(okf.length).toBe(2);
+    expect(okf.length).toBe(3);
     expect(okf.every(rule => rule.retiredAt !== null)).toBe(true);
   });
 });

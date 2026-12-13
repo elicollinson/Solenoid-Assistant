@@ -1,6 +1,19 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties, type FormEvent } from "react";
 import { Badge, Button, MonoLabel } from "../kit";
-import { actOnScreening, useScreening, useScreeningEvent } from "./api";
+import {
+  actOnScreening,
+  addEmailSpamRuleApi,
+  deleteEmailSpamRuleApi,
+  useEmailSpamRules,
+  useScreening,
+  useScreeningEvent,
+} from "./api";
+import {
+  EMAIL_SPAM_RULE_KINDS,
+  EMAIL_SPAM_RULE_KIND_LABELS,
+  type EmailSpamRuleItem,
+  type EmailSpamRuleKindName,
+} from "../../../src/shared/email";
 import {
   SCREENING_OUTCOMES,
   SCREENING_OUTCOME_LABELS,
@@ -214,12 +227,178 @@ export function IngestionQueuePanel({
   );
 }
 
+/** Extract the sender address from an email ingestion summary like "[icloud] Email from foo@bar.com — Subject". */
+export function emailSenderFromSummary(summary: string | null | undefined): { address: string; domain: string } | null {
+  if (!summary) return null;
+  const match = /Email from\s+([^\s<>—]+@[^\s<>—]+)/i.exec(summary);
+  if (!match?.[1]) return null;
+  const address = match[1].toLowerCase();
+  const at = address.lastIndexOf("@");
+  const domain = at > 0 ? address.slice(at + 1) : "";
+  if (!domain.includes(".")) return null;
+  return { address, domain };
+}
+
+export function EmailSpamListPanel({
+  rules,
+  loading = false,
+  error = null,
+  onAdd = addEmailSpamRuleApi,
+  onRemove = deleteEmailSpamRuleApi,
+  onChanged,
+}: {
+  rules: EmailSpamRuleItem[];
+  loading?: boolean;
+  error?: string | null;
+  onAdd?: typeof addEmailSpamRuleApi;
+  onRemove?: typeof deleteEmailSpamRuleApi;
+  onChanged?: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [kind, setKind] = useState<EmailSpamRuleKindName>("domain");
+  const [pattern, setPattern] = useState("");
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const totalBlocked = rules.reduce((sum, r) => sum + r.matchCount, 0);
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!pattern.trim() || busy) return;
+    setBusy(true);
+    setFormError(null);
+    onAdd({ kind, pattern: pattern.trim(), reason: reason.trim() || null, source: "user" })
+      .then(() => {
+        setPattern("");
+        setReason("");
+        onChanged?.();
+      })
+      .catch((err: unknown) => setFormError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setBusy(false));
+  };
+
+  const handleRemove = (id: string) => {
+    if (busy) return;
+    setBusy(true);
+    setFormError(null);
+    onRemove(id)
+      .then(() => onChanged?.())
+      .catch((err: unknown) => setFormError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <section aria-label="Email spam list" style={panel}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "var(--sp-4)" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--sp-3)" }}>
+          <MonoLabel>Email spam list</MonoLabel>
+          <Badge>{rules.length} {rules.length === 1 ? "rule" : "rules"}</Badge>
+          {totalBlocked > 0 ? <MonoLabel>{totalBlocked.toLocaleString()} blocked pre-scan</MonoLabel> : null}
+        </div>
+        <Button size="sm" variant="quiet" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+          {expanded ? "Hide spam list" : "Manage spam list"}
+        </Button>
+      </div>
+
+      {expanded ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-4)" }}>
+          <p style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--text-3)", maxWidth: "var(--measure)" }}>
+            Incoming emails matching any rule below are dropped before prompt-injection screening and never enter the database.
+            Adding a rule blocks future mail only and leaves already-ingested emails intact.
+          </p>
+
+          <form onSubmit={handleSubmit} style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-end", gap: "var(--sp-3)" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: "var(--sp-1)" }}>
+              <MonoLabel>Match</MonoLabel>
+              <select style={field} value={kind} onChange={(e) => setKind(e.target.value as EmailSpamRuleKindName)}>
+                {EMAIL_SPAM_RULE_KINDS.map((k) => (
+                  <option key={k} value={k}>
+                    {EMAIL_SPAM_RULE_KIND_LABELS[k]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "var(--sp-1)", flex: "1 1 200px" }}>
+              <MonoLabel>Pattern</MonoLabel>
+              <input
+                type="text"
+                style={field}
+                placeholder={kind === "address" ? "promo@example.com" : kind === "domain" ? "marketing.example.com" : "limited time offer"}
+                value={pattern}
+                onChange={(e) => setPattern(e.target.value)}
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "var(--sp-1)", flex: "1 1 180px" }}>
+              <MonoLabel>Reason (optional)</MonoLabel>
+              <input
+                type="text"
+                style={field}
+                placeholder="Unwanted promos"
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+              />
+            </label>
+            <Button size="sm" type="submit" disabled={busy || !pattern.trim()}>
+              {busy ? "Saving…" : "Add rule"}
+            </Button>
+          </form>
+
+          {formError ? <p role="alert" style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--danger-text)" }}>{formError}</p> : null}
+          {error ? <p role="alert" style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--danger-text)" }}>Could not load spam list: {error}</p> : null}
+          {loading ? <p style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--text-3)" }}>Loading spam rules…</p> : null}
+
+          {!loading && rules.length === 0 ? (
+            <p style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--text-3)" }}>
+              No custom spam rules yet. Junk and Trash folders are excluded automatically.
+            </p>
+          ) : null}
+
+          {rules.length > 0 ? (
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead>
+                  <tr>
+                    <th style={thCell}>Type</th>
+                    <th style={thCell}>Pattern</th>
+                    <th style={thCell}>Reason</th>
+                    <th style={thCell}>Blocked</th>
+                    <th style={thCell}>Source</th>
+                    <th style={thCell}>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rules.map((rule) => (
+                    <tr key={rule.id}>
+                      <td style={tdCell}><Badge>{EMAIL_SPAM_RULE_KIND_LABELS[rule.kind]}</Badge></td>
+                      <td style={{ ...tdCell, font: "var(--text-mono-control)", color: "var(--text-1)" }}>{rule.pattern}</td>
+                      <td style={tdCell}>{rule.reason ?? "—"}</td>
+                      <td style={tdCell}>{rule.matchCount.toLocaleString()}</td>
+                      <td style={tdCell}>{rule.source}</td>
+                      <td style={tdCell}>
+                        <Button size="sm" variant="bare" disabled={busy} onClick={() => handleRemove(rule.id)}>
+                          Remove
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 export function ScreeningView({ run, onAll }: { run: string | null; onAll: () => void }) {
   const [outcome, setOutcome] = useState<"" | ScreeningOutcomeName>("");
   const [source, setSource] = useState<"" | ScreeningSourceFilter>("");
   const [window, setWindow] = useState<ScreeningWindow>("30d");
   const [offset, setOffset] = useState(0);
   const [nonce, setNonce] = useState(0);
+  const [spamNonce, setSpamNonce] = useState(0);
   const [open, setOpen] = useState<string | null>(null);
   const query = new URLSearchParams({
     limit: String(PAGE),
@@ -230,6 +409,7 @@ export function ScreeningView({ run, onAll }: { run: string | null; onAll: () =>
     ...(run ? { run } : {}),
   });
   const result = useScreening(query.toString(), nonce);
+  const spamResult = useEmailSpamRules(spamNonce);
 
   return (
     <main style={{ gridColumn: "2 / span 2", display: "flex", flexDirection: "column", minHeight: 0 }}>
@@ -252,7 +432,7 @@ export function ScreeningView({ run, onAll }: { run: string | null; onAll: () =>
             Open an event to read the text, and release it if it is safe.
           </p>
         </div>
-        <Button size="sm" variant="quiet" onClick={() => setNonce((n) => n + 1)}>Refresh</Button>
+        <Button size="sm" variant="quiet" onClick={() => { setNonce((n) => n + 1); setSpamNonce((n) => n + 1); }}>Refresh</Button>
       </header>
       <div
         style={{
@@ -272,6 +452,13 @@ export function ScreeningView({ run, onAll }: { run: string | null; onAll: () =>
             onWindowChange={(next) => { setWindow(next); setOffset(0); }}
           />
         ) : null}
+
+        <EmailSpamListPanel
+          rules={spamResult.status === "ready" ? spamResult.data.rules : []}
+          loading={spamResult.status === "loading"}
+          error={spamResult.status === "error" ? spamResult.message : null}
+          onChanged={() => setSpamNonce((n) => n + 1)}
+        />
 
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-end", gap: "var(--sp-5)" }}>
           <label style={{ display: "flex", flexDirection: "column", gap: "var(--sp-2)" }}>
@@ -330,7 +517,7 @@ export function ScreeningView({ run, onAll }: { run: string | null; onAll: () =>
                 event={event}
                 open={open === event.id}
                 onOpen={() => setOpen(open === event.id ? null : event.id)}
-                onChanged={() => setNonce((n) => n + 1)}
+                onChanged={() => { setNonce((n) => n + 1); setSpamNonce((n) => n + 1); }}
               />
             ))}
             <div style={{ display: "flex", gap: "var(--sp-3)" }}>
@@ -433,10 +620,12 @@ const BUTTONS: CSSProperties = { display: "flex", flexWrap: "wrap", alignItems: 
 export function ScreeningActions({
   event,
   act = actOnScreening,
+  blockSpam = addEmailSpamRuleApi,
   onActed,
 }: {
   event: ScreeningEvent;
   act?: (id: string, action: ScreeningAction) => Promise<ScreeningDetail>;
+  blockSpam?: typeof addEmailSpamRuleApi;
   /** Called once the server has answered, so the list can be read again. */
   onActed?: () => void;
 }) {
@@ -448,7 +637,30 @@ export function ScreeningActions({
   const [confirming, setConfirming] = useState<"release" | "skip" | null>(null);
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
+  const [spamNotice, setSpamNotice] = useState<string | null>(null);
   const now = answered ?? event;
+  const emailSender = now.sourceKind === "email" ? emailSenderFromSummary(now.sourceSummary) : null;
+
+  const block = (kind: "address" | "domain", pattern: string) => {
+    setBusy(true);
+    setRefused(null);
+    blockSpam({
+      kind,
+      pattern,
+      reason: `Blocked from Screening event ${now.id}`,
+      source: "screening",
+    })
+      .then((res) => {
+        setSpamNotice(
+          res.created
+            ? `Added ${pattern} to the email spam list (future mail only).`
+            : `${pattern} is already on the email spam list.`,
+        );
+        onActed?.();
+      })
+      .catch((error: unknown) => setRefused(error instanceof Error ? error.message : String(error)))
+      .finally(() => setBusy(false));
+  };
 
   const send = (action: ScreeningAction) => {
     setBusy(true);
@@ -554,6 +766,23 @@ export function ScreeningActions({
         </div>
       ) : null}
 
+      {emailSender ? (
+        <div style={ACTION}>
+          <div style={BUTTONS}>
+            <Button size="sm" variant="quiet" disabled={busy} onClick={() => block("address", emailSender.address)}>
+              Block sender ({emailSender.address})
+            </Button>
+            <Button size="sm" variant="quiet" disabled={busy} onClick={() => block("domain", emailSender.domain)}>
+              Block domain ({emailSender.domain})
+            </Button>
+          </div>
+          <p style={NOTE}>
+            Drop future incoming mail from this sender or domain before prompt-injection screening.
+          </p>
+        </div>
+      ) : null}
+
+      {spamNotice ? <p style={{ ...NOTE, color: "var(--text-2)" }}>{spamNotice}</p> : null}
       {now.resolutionNote ? <p style={{ ...NOTE, color: "var(--text-2)" }}>{now.resolutionNote}</p> : null}
       {refused ? <p role="alert" style={{ margin: 0, font: "var(--text-body-sm)", color: "var(--danger-text)", maxWidth: "var(--measure)" }}>{refused}</p> : null}
     </div>

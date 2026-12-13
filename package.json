@@ -35,6 +35,8 @@
     "okf:embeddings": "bun run scripts/okf-embeddings.ts",
     "source:collect": "bun run scripts/collect-host-data.ts",
     "source:catch-up": "bun run scripts/source-catch-up.ts",
+    "email:collect": "bun run scripts/collect-email.ts",
+    "email:account": "bun run scripts/email-account.ts",
     "import:collections": "bun run scripts/import-collections.ts"
   },
   "devDependencies": {
@@ -69,8 +71,10 @@
     "drizzle-orm": "^0.45.2",
     "elysia": "^1.4.29",
     "google-auth-library": "^9.15.1",
+    "imapflow": "^2.12.2",
     "openai": "^6.47.0",
     "p-limit": "^7.3.1",
+    "postal-mime": "^4.2.1",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-markdown": "^10.1.0",

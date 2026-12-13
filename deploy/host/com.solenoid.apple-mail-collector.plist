@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.solenoid.apple-mail-collector</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/eli/.bun/bin/bun</string>
+    <string>run</string>
+    <string>/Users/eli/Documents/Solenoid-Assistant/scripts/collect-apple-mail.ts</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/eli/Documents/Solenoid-Assistant</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/eli/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>SOURCE_API_URL</key>
+    <string>https://solenoid.tailde1d78.ts.net</string>
+    <key>SOURCE_TOKEN_FILE</key>
+    <string>/Users/eli/.solenoid-collector/ingest-token</string>
+    <key>EMAIL_LIVE_BATCH</key>
+    <string>200</string>
+    <key>EMAIL_BACKFILL_BATCH</key>
+    <string>100</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StartInterval</key>
+  <integer>180</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/eli/.solenoid-collector/apple-mail-stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/eli/.solenoid-collector/apple-mail-stderr.log</string>
+</dict>
+</plist>

@@ -36,6 +36,7 @@
     "source:collect": "bun run scripts/collect-host-data.ts",
     "source:catch-up": "bun run scripts/source-catch-up.ts",
     "email:collect": "bun run scripts/collect-email.ts",
+    "email:collect:apple-mail": "bun run scripts/collect-apple-mail.ts",
     "email:account": "bun run scripts/email-account.ts",
     "import:collections": "bun run scripts/import-collections.ts"
   },

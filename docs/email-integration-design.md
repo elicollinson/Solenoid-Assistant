@@ -72,6 +72,47 @@ with full-text (`tsvector` + GIN) and local `pgvector` semantic search.
 
 ## Mac Mini Setup
 
+Two host collectors are supported on the Mac Mini — both push normalized emails
+into the same scanning queue, spam list, search index, and `email_accounts`
+table:
+
+### Option A: Apple Mail Local Collector (Recommended for Google Advanced Protection & Multi-Account macOS)
+
+Google's Advanced Protection Program disables both IMAP App Passwords and
+unverified Google Cloud OAuth projects, but explicitly allows **Apple Mail on
+macOS**. If your accounts (Gmail, iCloud, Fastmail, Exchange, etc.) are signed
+into Apple Mail on the Mac Mini, the local Apple Mail collector reads
+`~/Library/Mail/V10` (`Envelope Index` + `.emlx` files) directly with **zero
+mail passwords or Keychain entries**:
+
+1. **Grant Full Disk Access** to Terminal (for manual runs) and `/Users/eli/.bun/bin/bun`
+   (for the LaunchAgent) in *System Settings → Privacy & Security → Full Disk Access*.
+
+2. **Verify discovered accounts** (read-only, confirms Junk/Spam/Trash/Drafts are skipped):
+
+   ```sh
+   bun run email:collect:apple-mail --list-accounts
+   ```
+
+3. **Dry-run and run initial collection** (requires `SOURCE_API_URL` and `SOURCE_INGEST_TOKEN` / `SOURCE_TOKEN_FILE`):
+
+   ```sh
+   bun run email:collect:apple-mail --dry-run
+   bun run email:collect:apple-mail --backfill-batch 100
+   ```
+
+4. **Install the Mac Mini LaunchAgent** (polls every 3 minutes at login, zero Studio resources):
+
+   ```sh
+   cp deploy/host/com.solenoid.apple-mail-collector.plist ~/Library/LaunchAgents/
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.solenoid.apple-mail-collector.plist
+   ```
+
+Optional per-account overrides (aliases, custom labels, or `enabled: false`) can
+be placed in `~/.solenoid-collector/apple-mail-accounts.json`.
+
+### Option B: Direct Headless IMAP Collector (Keychain App Passwords)
+
 1. **Add each email account** (stores metadata in `~/.solenoid-collector/email-accounts.json`
    mode `0600` and the app-specific password in macOS Keychain):
 
@@ -85,7 +126,7 @@ with full-text (`tsvector` + GIN) and local `pgvector` semantic search.
      --host imap.mail.me.com \
      --username you@icloud.com
 
-   # Gmail (optional; uses an IMAP app password, no Google OAuth app required)
+   # Gmail (standard 2SV accounts only; uses an IMAP app password)
    bun run email:account add \
      --id gmail-personal \
      --address you@gmail.com \

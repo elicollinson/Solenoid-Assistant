@@ -111,13 +111,60 @@ try {
   process.exit(0);
 }
 
+async function resolveIngestToken(): Promise<string> {
+  const direct = (process.env.SOURCE_INGEST_TOKEN ?? process.env.SOLENOID_SOURCE_INGEST_TOKEN ?? "").trim();
+  if (direct) return direct;
+
+  if (process.env.SOURCE_TOKEN_FILE) {
+    const fromFile = (await readFile(process.env.SOURCE_TOKEN_FILE, "utf8")).trim();
+    if (fromFile) return fromFile;
+  }
+
+  const sopsEnvFile = process.env.SOURCE_SOPS_ENV_FILE?.trim();
+  if (sopsEnvFile) {
+    // Decrypt in memory as a child of `bun` so `bun` remains launchd's direct
+    // child for macOS Full Disk Access without writing plaintext tokens to disk.
+    const sopsBin = process.env.SOPS_BINARY?.trim() || "sops";
+    const proc = Bun.spawn([sopsBin, "-d", "--output-type", "dotenv", sopsEnvFile], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (exitCode !== 0) {
+      throw new Error(`Failed to decrypt SOURCE_SOPS_ENV_FILE via sops: ${stderr.trim().slice(0, 200)}`);
+    }
+    for (const line of stdout.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim();
+      if (key === "SOURCE_INGEST_TOKEN" || key === "SOLENOID_SOURCE_INGEST_TOKEN") {
+        let val = trimmed.slice(eq + 1).trim();
+        if (
+          (val.startsWith('"') && val.endsWith('"')) ||
+          (val.startsWith("'") && val.endsWith("'"))
+        ) {
+          val = val.slice(1, -1).trim();
+        }
+        if (val) return val;
+      }
+    }
+  }
+
+  return "";
+}
+
 try {
-  const token = (
-    process.env.SOURCE_INGEST_TOKEN ??
-    (process.env.SOURCE_TOKEN_FILE ? await readFile(process.env.SOURCE_TOKEN_FILE, "utf8") : "")
-  ).trim();
+  const token = await resolveIngestToken();
   if (!opts.dryRun && !token) {
-    throw new Error("Missing SOURCE_INGEST_TOKEN or SOURCE_TOKEN_FILE");
+    throw new Error(
+      "Missing SOURCE_INGEST_TOKEN, SOLENOID_SOURCE_INGEST_TOKEN, SOURCE_TOKEN_FILE, or SOURCE_SOPS_ENV_FILE",
+    );
   }
 
   const statePath = path.join(root, "apple-mail-state.json");

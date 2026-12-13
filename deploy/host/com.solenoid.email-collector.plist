@@ -19,7 +19,7 @@
   <dict>
     <key>PATH</key>
     <string>/Users/eli/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-    <key>SOURCE_API_URL</key>
+    <key>SOURCE_REMOTE_URL</key>
     <string>https://solenoid.tailde1d78.ts.net</string>
     <key>SOURCE_TOKEN_FILE</key>
     <string>/Users/eli/.solenoid-collector/ingest-token</string>

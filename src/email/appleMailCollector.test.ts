@@ -205,19 +205,28 @@ describe("end-to-end Apple Mail store sync into Postgres ingestion queue", () =>
     const gmailUuid = "11111111-2222-3333-4444-555555555555";
     const icloudUuid = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
 
-    // Optional macOS Accounts4.sqlite giving explicit label + email address for Gmail.
+    // Optional macOS Accounts4.sqlite with parent-child ZACCOUNT rows (as macOS stores Google/iCloud Mail).
     const accountsDbPath = path.join(workDir, "Accounts4.sqlite");
     const accountsDb = new Database(accountsDbPath);
     accountsDb.exec(`
       CREATE TABLE ZACCOUNT (
+        Z_PK INTEGER PRIMARY KEY,
+        ZPARENTACCOUNT INTEGER,
         ZIDENTIFIER TEXT,
         ZUSERNAME TEXT,
         ZACCOUNTDESCRIPTION TEXT
       );
     `);
     accountsDb
-      .query("INSERT INTO ZACCOUNT (ZIDENTIFIER, ZUSERNAME, ZACCOUNTDESCRIPTION) VALUES (?, ?, ?)")
-      .run(gmailUuid, "eli@gmail.com", "Google Advanced Protection");
+      .query(
+        "INSERT INTO ZACCOUNT (Z_PK, ZPARENTACCOUNT, ZIDENTIFIER, ZUSERNAME, ZACCOUNTDESCRIPTION) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(1, null, "PARENT-GOOGLE-UUID", "eli@gmail.com", "Google Advanced Protection");
+    accountsDb
+      .query(
+        "INSERT INTO ZACCOUNT (Z_PK, ZPARENTACCOUNT, ZIDENTIFIER, ZUSERNAME, ZACCOUNTDESCRIPTION) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(2, 1, gmailUuid, null, null);
     accountsDb.close();
 
     // Envelope Index SQLite DB matching Apple Mail V10 schema.

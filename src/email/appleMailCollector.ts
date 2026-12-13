@@ -456,13 +456,31 @@ export async function readMacOsAccountDirectory(
       }
     }
     db = new Database(snapDb, { readonly: true });
-    const rows = db
-      .query(
-        `SELECT ZIDENTIFIER AS id, ZUSERNAME AS username, ZACCOUNTDESCRIPTION AS label
-         FROM ZACCOUNT
-         WHERE ZIDENTIFIER IS NOT NULL`,
-      )
-      .all() as Array<{ id: string | null; username: string | null; label: string | null }>;
+    const cols = new Set(
+      (db.query("PRAGMA table_info(ZACCOUNT)").all() as Array<{ name: string }>).map((c) => c.name.toUpperCase()),
+    );
+    const hasParent = cols.has("ZPARENTACCOUNT") && cols.has("Z_PK");
+    const rows = (
+      hasParent
+        ? db
+            .query(
+              `SELECT
+                 child.ZIDENTIFIER AS id,
+                 COALESCE(NULLIF(TRIM(child.ZUSERNAME), ''), NULLIF(TRIM(parent.ZUSERNAME), '')) AS username,
+                 COALESCE(NULLIF(TRIM(child.ZACCOUNTDESCRIPTION), ''), NULLIF(TRIM(parent.ZACCOUNTDESCRIPTION), '')) AS label
+               FROM ZACCOUNT child
+               LEFT JOIN ZACCOUNT parent ON parent.Z_PK = child.ZPARENTACCOUNT
+               WHERE child.ZIDENTIFIER IS NOT NULL`,
+            )
+            .all()
+        : db
+            .query(
+              `SELECT ZIDENTIFIER AS id, ZUSERNAME AS username, ZACCOUNTDESCRIPTION AS label
+               FROM ZACCOUNT
+               WHERE ZIDENTIFIER IS NOT NULL`,
+            )
+            .all()
+    ) as Array<{ id: string | null; username: string | null; label: string | null }>;
     for (const row of rows) {
       if (!row.id) continue;
       const username = row.username?.trim() ?? "";
@@ -755,25 +773,47 @@ function queryAccountMessages(db: Database, mailboxIds: readonly number[]): Enve
   return out;
 }
 
-function mostFrequentAddress(addresses: readonly string[]): string | null {
+function mostFrequentAddress(
+  addresses: readonly string[],
+  preferredDomains: readonly string[] = [],
+): string | null {
   const counts = new Map<string, number>();
   for (const raw of addresses) {
     const addr = extractEmailAddress(raw);
     if (!addr.includes("@") || !addr.includes(".")) continue;
     counts.set(addr, (counts.get(addr) ?? 0) + 1);
   }
-  let best: string | null = null;
-  let bestCount = 0;
-  for (const [addr, count] of counts) {
-    if (count > bestCount) {
-      best = addr;
-      bestCount = count;
+
+  const pickBest = (predicate?: (addr: string) => boolean): string | null => {
+    let best: string | null = null;
+    let bestCount = 0;
+    for (const [addr, count] of counts) {
+      if (predicate && !predicate(addr)) continue;
+      if (count > bestCount || (count === bestCount && best !== null && addr.localeCompare(best) < 0)) {
+        best = addr;
+        bestCount = count;
+      }
     }
+    return best;
+  };
+
+  if (preferredDomains.length > 0) {
+    const domainSet = new Set(preferredDomains.map((d) => d.toLowerCase()));
+    const preferred = pickBest((addr) => {
+      const at = addr.lastIndexOf("@");
+      return at > 0 && domainSet.has(addr.slice(at + 1).toLowerCase());
+    });
+    if (preferred) return preferred;
   }
-  return best;
+
+  return pickBest();
 }
 
-function inferRecipientAddress(db: Database, mailboxIds: readonly number[]): string | null {
+function inferRecipientAddress(
+  db: Database,
+  mailboxIds: readonly number[],
+  preferredDomains: readonly string[] = [],
+): string | null {
   if (mailboxIds.length === 0) return null;
   const hasRecipients = Boolean(
     db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recipients'").get(),
@@ -791,7 +831,7 @@ function inferRecipientAddress(db: Database, mailboxIds: readonly number[]): str
     if (collected.length >= 200) break;
   }
 
-  return mostFrequentAddress(collected);
+  return mostFrequentAddress(collected, preferredDomains);
 }
 
 function findMatchingOverride(
@@ -839,17 +879,27 @@ function buildDiscoveredAccounts(
       .filter((m) => sentBoxIds.has(m.mailboxId) && m.senderAddress)
       .map((m) => m.senderAddress!);
 
+    const mailboxNames = [...new Set(boxes.map((b) => b.mailboxName))].sort();
+    const isGmailByFolder = mailboxNames.some(
+      (m) => m.toLowerCase().startsWith("[gmail]/") || m.toLowerCase().startsWith("[google mail]/"),
+    );
+    const preferredDomains = isGmailByFolder ? ["gmail.com", "googlemail.com"] : [];
+
+    const nonSentBoxIds = boxes
+      .filter((b) => !b.isSent)
+      .sort((a, b) => {
+        const rank = (name: string) => (name.toUpperCase() === "INBOX" ? 0 : 1);
+        return rank(a.mailboxName) - rank(b.mailboxName) || a.mailboxName.localeCompare(b.mailboxName);
+      })
+      .map((b) => b.rowId);
+
     const inferredAddress =
       macMeta?.address ??
       boxes.find((b) => b.embeddedAddress)?.embeddedAddress ??
-      mostFrequentAddress(sentSenders) ??
-      inferRecipientAddress(
-        db,
-        boxes.filter((b) => !b.isSent).map((b) => b.rowId),
-      ) ??
+      mostFrequentAddress(sentSenders, preferredDomains) ??
+      inferRecipientAddress(db, nonSentBoxIds, preferredDomains) ??
       (first.accountKey === "local" ? "local@apple-mail.local" : `${accountId}@apple-mail.local`);
 
-    const mailboxNames = [...new Set(boxes.map((b) => b.mailboxName))].sort();
     const provider = inferAppleMailProvider(inferredAddress, mailboxNames, first.scheme);
     const override = findMatchingOverride(
       { id: accountId, accountKey: first.accountKey, address: inferredAddress },

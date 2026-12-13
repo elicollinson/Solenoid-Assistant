@@ -99,6 +99,12 @@ export const KNOWN_WRITE_CAPABILITIES: readonly WriteCapabilityInfo[] = [
     description: "Create, update, or remove reusable skills and slash commands",
     tools: ["skills_create", "skills_update", "skills_delete"],
   },
+  {
+    capability: "email.write",
+    label: "Email Spam List",
+    description: "Add or remove sender, domain, and subject rules on the email spam blocklist",
+    tools: ["email_spam_add", "email_spam_remove"],
+  },
 ];
 
 const CAPABILITIES_BY_NAME = new Map(KNOWN_WRITE_CAPABILITIES.map((c) => [c.capability, c]));
@@ -200,6 +206,29 @@ export const WORKFLOW_CATALOG: readonly WorkflowCatalogEntry[] = [
         help: "Leave both blank and I read the last 24 hours.",
       }),
       field("end", "To", { kind: "datetime", help: "Defaults to now." }),
+    ],
+  },
+  {
+    slug: "email-extraction",
+    name: "Email extraction",
+    description:
+      "Read synced email threads across accounts in a window (excluding bulk mail), pull out action items, bookings, and summaries, and offer durable facts to memory.",
+    trigger: "on_demand",
+    cadence: "On demand",
+    rrule: null,
+    permissions: [{ capability: "okf.write", mode: "allow" }],
+    skill: "email-extraction",
+    inputs: [
+      field("start", "From", {
+        kind: "datetime",
+        help: "Leave both blank and I read the last 24 hours.",
+      }),
+      field("end", "To", { kind: "datetime", help: "Defaults to now." }),
+      field("account", "Account", {
+        kind: "text",
+        placeholder: "All accounts",
+        help: "Optional account slug (e.g. icloud, gmail-personal). Leave blank for every account.",
+      }),
     ],
   },
   {

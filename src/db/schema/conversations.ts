@@ -92,6 +92,7 @@ export const emailMessages = pgTable("email_messages", {
   inReplyTo: text(),
   referencesHdr: text(),
   fromAddr: text().notNull(),
+  fromName: text(),
   toAddrs: json<string[]>().notNull().default(sql`'[]'`),
   ccAddrs: json<string[]>().notNull().default(sql`'[]'`),
   bccAddrs: json<string[]>().notNull().default(sql`'[]'`),
@@ -99,10 +100,22 @@ export const emailMessages = pgTable("email_messages", {
   snippet: text(),
   /** The "> ..." block, kept apart so a pin never lands in quoted text. */
   quotedText: text(),
+  /** Account slug from `email_accounts` (e.g. "icloud", "gmail-personal"). */
+  account: text(),
+  /** Source mailbox/folder name (e.g. "INBOX", "Archive", "Sent"). */
+  mailbox: text(),
+  /** Bulk/newsletter marker (List-Unsubscribe, Precedence: bulk/list, Auto-Submitted). */
+  isBulk: boolean().notNull().default(false),
+  /** IMAP/provider flags (e.g. ["seen", "flagged"]). */
+  flags: json<string[]>().notNull().default(sql`'[]'`),
   provider: text(),
   providerId: text(),
   labels: json<string[]>().notNull().default(sql`'[]'`),
-});
+}, (t) => [
+  index("email_messages_account").on(t.account),
+  index("email_messages_from_addr").on(t.fromAddr),
+  index("email_messages_rfc_message_id").on(t.rfcMessageId),
+]);
 
 export const attachments = pgTable("attachments", {
   id: entityId(),

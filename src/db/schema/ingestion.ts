@@ -97,7 +97,7 @@ export const ingestionQueue = pgTable("ingestion_queue", {
   updatedAt: tsReq(),
 }, (t) => [
   uniqueIndex("ingestion_queue_source_external").on(t.sourceKind, t.externalId),
-  index("ingestion_queue_claim").on(t.status, t.nextRetryAt, t.leaseUntil, t.enqueuedAt),
+  index("ingestion_queue_claim").on(t.status, t.nextRetryAt, t.leaseUntil, t.occurredAt, t.enqueuedAt),
   index("ingestion_queue_source_status").on(t.sourceKind, t.status),
   index("ingestion_queue_occurred").on(t.sourceKind, t.occurredAt),
   check("ingestion_queue_source_kind_check", inList(t.sourceKind, INGESTION_SOURCE_KIND)),

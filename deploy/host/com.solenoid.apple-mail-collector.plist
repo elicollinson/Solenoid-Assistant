@@ -19,10 +19,12 @@
   <dict>
     <key>PATH</key>
     <string>/Users/eli/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-    <key>SOURCE_API_URL</key>
+    <key>SOURCE_REMOTE_URL</key>
     <string>https://solenoid.tailde1d78.ts.net</string>
-    <key>SOURCE_TOKEN_FILE</key>
-    <string>/Users/eli/.solenoid-collector/ingest-token</string>
+    <key>SOPS_AGE_KEY_FILE</key>
+    <string>/Users/eli/.config/sops/age/keys.txt</string>
+    <key>SOURCE_SOPS_ENV_FILE</key>
+    <string>/Users/eli/Documents/Code/mini-cloud/secrets/prod.env</string>
     <key>EMAIL_LIVE_BATCH</key>
     <string>200</string>
     <key>EMAIL_BACKFILL_BATCH</key>

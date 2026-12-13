@@ -94,11 +94,13 @@ mail passwords or Keychain entries**:
    bun run email:collect:apple-mail --list-accounts
    ```
 
-3. **Dry-run and run initial collection** (requires `SOURCE_API_URL` and `SOURCE_INGEST_TOKEN` / `SOURCE_TOKEN_FILE`):
+3. **Dry-run and run initial collection** (requires `SOURCE_REMOTE_URL` and `SOURCE_INGEST_TOKEN` / `SOLENOID_SOURCE_INGEST_TOKEN` / `SOURCE_TOKEN_FILE` / `SOURCE_SOPS_ENV_FILE`):
 
    ```sh
    bun run email:collect:apple-mail --dry-run
-   bun run email:collect:apple-mail --backfill-batch 100
+   SOURCE_REMOTE_URL=https://solenoid.tailde1d78.ts.net \
+     SOURCE_SOPS_ENV_FILE=/Users/eli/Documents/Code/mini-cloud/secrets/prod.env \
+     bun run email:collect:apple-mail --backfill-batch 100
    ```
 
 4. **Install the Mac Mini LaunchAgent** (polls every 3 minutes at login, zero Studio resources):

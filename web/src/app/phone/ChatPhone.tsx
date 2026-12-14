@@ -179,7 +179,11 @@ function Thread({ chat, voice, chrome }: { chat: ChatState; voice: VoiceModeStat
                 backgroundColor: chat.voiceInvoked || voice.active ? "var(--signal-green)" : "var(--text-4)",
               }}
             />
-            {chat.voiceInvoked || voice.active ? "Gemini Live" : modelLabel(chat.model) ?? "Model"}
+            {chat.voiceInvoked || voice.active
+              ? (voice.model ?? chat.model)?.toLowerCase().includes("gemini")
+                ? "Gemini Live"
+                : "AmphionLive"
+              : modelLabel(chat.model) ?? "Model"}
           </span>
         </div>
         <h1
@@ -233,12 +237,17 @@ function Thread({ chat, voice, chrome }: { chat: ChatState; voice: VoiceModeStat
             analyserNode={voice.analyserNode}
             isWorking={voice.isWorking} isSpeaking={voice.isSpeaking}
             isMuted={voice.isMuted}
+            providerLabel={voice.model?.toLowerCase().includes("gemini") ? "Gemini Live" : "AmphionLive"}
             extendedThinking={voice.extendedThinking}
             thinkingDisabled={voice.status !== "open" || voice.isWorking || voice.isSpeaking}
             thinkingLevel={voice.thinkingLevel}
             reconnecting={voice.status === "connecting"}
-            onToggleThinking={voice.toggleExtendedThinking}
-            onSetThinkingLevel={voice.setThinkingLevel}
+            {...(voice.model?.toLowerCase().includes("gemini")
+              ? {
+                  onToggleThinking: voice.toggleExtendedThinking,
+                  onSetThinkingLevel: voice.setThinkingLevel,
+                }
+              : {})}
             onToggleMute={voice.toggleMute}
             onEndVoice={voice.stopVoice}
           />
@@ -578,7 +587,7 @@ function Bar({
             textTransform: "uppercase",
             flexShrink: 0,
           }}
-          title={voiceActive ? "End voice session" : "Start voice mode with Gemini Live"}
+          title={voiceActive ? "End voice session" : "Start live voice mode"}
         >
           <span
             aria-hidden="true"

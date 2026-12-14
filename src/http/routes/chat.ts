@@ -1,6 +1,6 @@
 // The Chat surface's routes: list conversations, read one, subscribe to its
 // persistent event stream, enqueue turns, cancel in-flight work, answer gates,
-// and connect Gemini Live voice.
+// and connect live voice (AmphionLive by default, Gemini Live fallback).
 //
 // `:id` accepts the literal "latest", which is what a client with nowhere
 // particular to be asks for — the phone opening Chat cold. It starts one if
@@ -27,7 +27,7 @@ import {
 import { NotWaitingError, answerApproval, runChatTurn } from "../../chat/session";
 import { getDefaultCoordinator, type SessionCoordinator } from "../../chat/coordinator";
 import type { ChatEvent } from "../../chat/turn";
-import { GeminiLiveSession } from "../../chat/geminiLive";
+import { createLiveVoiceSession, type LiveVoiceSession } from "../../chat/amphionLive";
 import { TOOL_GROUP_CATALOG, buildToolGroups } from "../../tools/groups";
 
 /** Read or write, by wire name, for every tool in the catalog. Built once. */
@@ -367,7 +367,7 @@ export function createChatRoutes(
           return;
         }
 
-        const liveSession = new GeminiLiveSession({
+        const liveSession = createLiveVoiceSession({
           db,
           conversationId,
           ...(useCoordinator ? { coordinator: coordinatorFor() } : {}),
@@ -383,7 +383,7 @@ export function createChatRoutes(
           },
         });
 
-        (ws.data as unknown as { liveSession?: GeminiLiveSession }).liveSession = liveSession;
+        (ws.data as unknown as { liveSession?: LiveVoiceSession }).liveSession = liveSession;
 
         try {
           await liveSession.start();
@@ -395,7 +395,7 @@ export function createChatRoutes(
         }
       },
       async message(ws, msg: unknown) {
-        const liveSession = (ws.data as unknown as { liveSession?: GeminiLiveSession }).liveSession;
+        const liveSession = (ws.data as unknown as { liveSession?: LiveVoiceSession }).liveSession;
         if (!liveSession || liveSession.isClosed) return;
 
         try {
@@ -432,7 +432,7 @@ export function createChatRoutes(
         }
       },
       close(ws) {
-        const liveSession = (ws.data as unknown as { liveSession?: GeminiLiveSession }).liveSession;
+        const liveSession = (ws.data as unknown as { liveSession?: LiveVoiceSession }).liveSession;
         void liveSession?.close();
       },
     });

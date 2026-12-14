@@ -17,9 +17,17 @@ export interface ModelRouteConfig {
   model: string;
 }
 
-/** The default Live Duplex model: one Gemini 4 Live endpoint with configurable
- *  thinking. Keep this the single source of truth for the default model string. */
+/** The default Live Duplex model for Gemini Live fallback. */
 export const DEFAULT_LIVE_MODEL = "models/gemini-4-live";
+
+/** Default deployed AmphionLive-1.0 MLX instance on the Mac Studio tailnet. */
+export const DEFAULT_AMPHIONLIVE_WS_URL = "wss://elis-mac-studio.tailde1d78.ts.net:8443/ws/amphionlive";
+export const DEFAULT_AMPHIONLIVE_MODEL = "AmphionLive-1.0-4B-MLX-4bit";
+export const DEFAULT_AMPHIONLIVE_VOICE = "serena";
+export const DEFAULT_AMPHIONLIVE_OUTPUT_SAMPLE_RATE = 48_000;
+
+const VOICE_PROVIDERS = ["amphionlive", "gemini"] as const;
+export type VoiceProviderName = (typeof VOICE_PROVIDERS)[number];
 
 const runtimeConfigSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65_535).default(3000),
@@ -97,6 +105,18 @@ const runtimeConfigSchema = z.object({
    *  is the bridge, and its allowlist is GET /accounts. Unset means the
    *  finance sync is off and the finance tools read an empty snapshot. */
   SIMPLEFIN_BASE_URL: optionalEnvString,
+  VOICE_PROVIDER: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.enum(VOICE_PROVIDERS).default("amphionlive"),
+  ),
+  AMPHIONLIVE_WS_URL: optionalEnvString.default(DEFAULT_AMPHIONLIVE_WS_URL),
+  AMPHIONLIVE_MODEL: optionalEnvString.default(DEFAULT_AMPHIONLIVE_MODEL),
+  AMPHIONLIVE_VOICE: optionalEnvString.default(DEFAULT_AMPHIONLIVE_VOICE),
+  AMPHIONLIVE_LANG: optionalEnvString.default("en"),
+  AMPHIONLIVE_OUTPUT_SAMPLE_RATE: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.coerce.number().int().min(8_000).max(96_000).default(DEFAULT_AMPHIONLIVE_OUTPUT_SAMPLE_RATE),
+  ),
   GEMINI_API_KEY: optionalEnvString,
   /** Gemini API base URL, for a credential proxy; unset uses Google's. */
   GEMINI_BASE_URL: optionalEnvString,
@@ -179,6 +199,14 @@ export interface RuntimeConfig {
     /** Unset until configured: SimpleFin has no public default endpoint, so
      *  the route must be named rather than guessed. */
     baseUrl?: string;
+  };
+  voiceProvider: VoiceProviderName;
+  amphionlive: {
+    wsUrl: string;
+    model: string;
+    voice: string;
+    lang: string;
+    outputSampleRate: number;
   };
   gemini: {
     apiKey?: string;
@@ -302,6 +330,14 @@ export function loadRuntimeConfig(
     simplefin: {
       ...(parsed.SIMPLEFIN_TOKEN ? { token: parsed.SIMPLEFIN_TOKEN } : {}),
       ...(parsed.SIMPLEFIN_BASE_URL ? { baseUrl: parsed.SIMPLEFIN_BASE_URL.replace(/\/+$/, "") } : {}),
+    },
+    voiceProvider: parsed.VOICE_PROVIDER,
+    amphionlive: {
+      wsUrl: parsed.AMPHIONLIVE_WS_URL,
+      model: parsed.AMPHIONLIVE_MODEL,
+      voice: parsed.AMPHIONLIVE_VOICE,
+      lang: parsed.AMPHIONLIVE_LANG,
+      outputSampleRate: parsed.AMPHIONLIVE_OUTPUT_SAMPLE_RATE,
     },
     gemini: {
       ...(parsed.GEMINI_API_KEY || process.env.GEMINI_API_KEY

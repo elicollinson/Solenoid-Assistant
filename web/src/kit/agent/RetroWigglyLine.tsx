@@ -13,6 +13,7 @@ export interface RetroWigglyLineProps {
   thinkingDisabled?: boolean;
   thinkingLevel?: "low" | "medium" | "high";
   reconnecting?: boolean;
+  providerLabel?: string;
   onToggleThinking?: () => void;
   onSetThinkingLevel?: (level: "low" | "medium" | "high") => void;
   onToggleMute?: () => void;
@@ -23,7 +24,7 @@ export interface RetroWigglyLineProps {
 /**
  * Refined Analog Sinusoidal Audio Visualizer.
  *
- * Indicates that the Gemini Live real-time audio stream is active.
+ * Indicates that a live real-time audio stream is active.
  * Features a clean analog sinusoidal curve, subtle center axis, and
  * dynamic frequency reactivity, seamlessly styled for both Paper (light)
  * and Dusk (dark) themes using Solenoid's design tokens.
@@ -39,6 +40,7 @@ export function RetroWigglyLine({
   thinkingDisabled = false,
   thinkingLevel = "high",
   reconnecting = false,
+  providerLabel = "AmphionLive",
   onToggleThinking,
   onSetThinkingLevel,
   onToggleMute,
@@ -227,7 +229,7 @@ export function RetroWigglyLine({
           <span style={{ color: "var(--text-1)", fontWeight: 500 }}>
             {reconnecting ? "Reconnecting…" : isMuted ? "Stream Open · Muted" : isWorking ? "Working · Stream Open" : "Live Stream Open"}
           </span>
-          <span style={{ color: "var(--text-4)" }}>· Gemini Live</span>
+          <span style={{ color: "var(--text-4)" }}>· {providerLabel}</span>
         </span>
 
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--sp-2)" }}>

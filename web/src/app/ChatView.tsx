@@ -113,7 +113,11 @@ export function ChatView({ chat, voice }: { chat: ChatState; voice: VoiceModeSta
                       backgroundColor: chat.voiceInvoked || voice.active ? "var(--signal-green)" : "var(--text-4)",
                     }}
                   />
-                  {chat.voiceInvoked || voice.active ? "Gemini Live" : modelLabel(chat.model) ?? "Model"}
+                  {chat.voiceInvoked || voice.active
+                    ? (voice.model ?? chat.model)?.toLowerCase().includes("gemini")
+                      ? "Gemini Live"
+                      : "AmphionLive"
+                    : modelLabel(chat.model) ?? "Model"}
                 </span>
               ) : null}
 
@@ -172,12 +176,17 @@ export function ChatView({ chat, voice }: { chat: ChatState; voice: VoiceModeSta
                   analyserNode={voice.analyserNode}
                   isWorking={voice.isWorking} isSpeaking={voice.isSpeaking}
                   isMuted={voice.isMuted}
+                  providerLabel={voice.model?.toLowerCase().includes("gemini") ? "Gemini Live" : "AmphionLive"}
                   extendedThinking={voice.extendedThinking}
                   thinkingDisabled={voice.status !== "open" || voice.isWorking || voice.isSpeaking}
                   thinkingLevel={voice.thinkingLevel}
                   reconnecting={voice.status === "connecting"}
-                  onToggleThinking={voice.toggleExtendedThinking}
-                  onSetThinkingLevel={voice.setThinkingLevel}
+                  {...(voice.model?.toLowerCase().includes("gemini")
+                    ? {
+                        onToggleThinking: voice.toggleExtendedThinking,
+                        onSetThinkingLevel: voice.setThinkingLevel,
+                      }
+                    : {})}
                   onToggleMute={voice.toggleMute}
                   onEndVoice={voice.stopVoice}
                 />

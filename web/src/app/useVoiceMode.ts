@@ -13,6 +13,7 @@ export interface UseVoiceModeOptions {
 export interface VoiceModeState {
   active: boolean;
   status: "idle" | "connecting" | "open" | "error";
+  model?: string | null;
   isSpeaking: boolean;
   isWorking: boolean;
   extendedThinking: boolean;
@@ -30,6 +31,7 @@ export interface VoiceModeState {
 export function useVoiceMode({ conversationId, onTurnComplete, ensureConversation }: UseVoiceModeOptions): VoiceModeState {
   const [active, setActive] = useState(false);
   const [status, setStatus] = useState<"idle" | "connecting" | "open" | "error">("idle");
+  const [model, setModel] = useState<string | null>(null);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isWorking, setIsWorking] = useState(false);
   const [extendedThinking, setExtendedThinking] = useState(true);
@@ -106,6 +108,7 @@ export function useVoiceMode({ conversationId, onTurnComplete, ensureConversatio
     setIsWorking(false);
     setActive(false);
     setStatus("idle");
+    setModel(null);
     setIsSpeaking(false);
     setAnalyserNode(null);
   }, []);
@@ -230,6 +233,7 @@ export function useVoiceMode({ conversationId, onTurnComplete, ensureConversatio
         try {
           const msg = JSON.parse(String(event.data)) as {
             type: string;
+            model?: string;
             data?: string;
             mimeType?: string;
             text?: string;
@@ -242,6 +246,7 @@ export function useVoiceMode({ conversationId, onTurnComplete, ensureConversatio
 
           if (msg.type === "ready") {
             readyRef.current = true;
+            if (typeof msg.model === "string" && msg.model) setModel(msg.model);
             if (typeof msg.thinking === "boolean") setExtendedThinking(msg.thinking);
             if (msg.thinkingLevel) setThinkingLevelState(msg.thinkingLevel);
             setStatus("open");
@@ -256,8 +261,8 @@ export function useVoiceMode({ conversationId, onTurnComplete, ensureConversatio
             setStatus("open");
             setError(msg.message ?? "Wait for the current response to finish.");
           } else if (msg.type === "audio" && msg.data) {
-            // Play received audio
-            playPcmAudio(msg.data, audioCtx, analyser);
+            // Play received audio at the sample rate advertised in mimeType (e.g. 48000 for AmphionLive dots, 24000 for Gemini Live)
+            playPcmAudio(msg.data, msg.mimeType, audioCtx, analyser);
             setIsSpeaking(true);
           } else if (msg.type === "interrupted") {
             // User interrupted the model: cut off playback
@@ -321,6 +326,7 @@ export function useVoiceMode({ conversationId, onTurnComplete, ensureConversatio
 
   const playPcmAudio = (
     base64Data: string,
+    mimeType: string | undefined,
     audioCtx: AudioContext,
     analyser: AnalyserNode,
   ) => {
@@ -333,7 +339,9 @@ export function useVoiceMode({ conversationId, onTurnComplete, ensureConversatio
       }
 
       const int16 = new Int16Array(bytes.buffer);
-      const sampleRate = 24000;
+      const rateMatch = mimeType?.match(/rate=(\d+)/);
+      const parsedRate = rateMatch ? Number.parseInt(rateMatch[1]!, 10) : NaN;
+      const sampleRate = Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : 24000;
       const audioBuffer = audioCtx.createBuffer(1, int16.length, sampleRate);
       const channelData = audioBuffer.getChannelData(0);
 
@@ -401,6 +409,7 @@ export function useVoiceMode({ conversationId, onTurnComplete, ensureConversatio
   return {
     active,
     status,
+    model,
     isSpeaking,
     isWorking,
     extendedThinking,

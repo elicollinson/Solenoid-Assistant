@@ -338,7 +338,7 @@ export function Composer({
               background: voiceActive ? "var(--surface-selected)" : "var(--surface-raised)",
               color: voiceActive ? "var(--text-1)" : "var(--text-2)",
             }}
-            title={voiceActive ? "End voice session" : "Start voice mode with Gemini Live"}
+            title={voiceActive ? "End voice session" : "Start live voice mode"}
           >
             <span
               aria-hidden="true"

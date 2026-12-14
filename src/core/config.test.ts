@@ -22,6 +22,25 @@ describe("where it listens", () => {
 });
 
 describe("loadRuntimeConfig", () => {
+  test("defaults voice provider to AmphionLive on the Mac Studio tailnet", () => {
+    const config = loadRuntimeConfig({});
+    expect(config.voiceProvider).toBe("amphionlive");
+    expect(config.amphionlive).toEqual({
+      wsUrl: "wss://elis-mac-studio.tailde1d78.ts.net:8443/ws/amphionlive",
+      model: "AmphionLive-1.0-4B-MLX-4bit",
+      voice: "serena",
+      lang: "en",
+      outputSampleRate: 48_000,
+    });
+    expect(loadRuntimeConfig({ VOICE_PROVIDER: "gemini" }).voiceProvider).toBe("gemini");
+    expect(loadRuntimeConfig({ VOICE_PROVIDER: "" }).voiceProvider).toBe("amphionlive");
+    expect(() => loadRuntimeConfig({ VOICE_PROVIDER: "unknown" })).toThrow();
+    expect(loadRuntimeConfig({ AMPHIONLIVE_VOICE: "ryan", AMPHIONLIVE_OUTPUT_SAMPLE_RATE: "24000" }).amphionlive).toMatchObject({
+      voice: "ryan",
+      outputSampleRate: 24_000,
+    });
+  });
+
   test("defaults voice to Extended Thinking high and validates thinking levels", () => {
     expect(loadRuntimeConfig({}).gemini.liveModel).toBe("models/gemini-4-live");
     expect(loadRuntimeConfig({}).gemini.thinkingLevel).toBe("high");

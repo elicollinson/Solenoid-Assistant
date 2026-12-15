@@ -8,6 +8,7 @@
 //
 // Everything is injected — the database, agent, model, and coordinator — so
 // route tests stay 100% deterministic and offline without live LLM calls.
+import { timingSafeEqual } from "node:crypto";
 import { Elysia, t } from "elysia";
 import { and, eq } from "drizzle-orm";
 import { AlreadySettledError, ApprovalNotFoundError } from "@elicollinson/solenoid-security";
@@ -27,7 +28,8 @@ import {
 import { NotWaitingError, answerApproval, runChatTurn } from "../../chat/session";
 import { getDefaultCoordinator, type SessionCoordinator } from "../../chat/coordinator";
 import type { ChatEvent } from "../../chat/turn";
-import { createLiveVoiceSession, type LiveVoiceSession } from "../../chat/amphionLive";
+import { AmphionLiveSession, createLiveVoiceSession, type LiveVoiceSession } from "../../chat/amphionLive";
+import { buildHomeAssistantVoiceTools } from "../../chat/homeAssistantVoiceTools";
 import { TOOL_GROUP_CATALOG, buildToolGroups } from "../../tools/groups";
 
 /** Read or write, by wire name, for every tool in the catalog. Built once. */
@@ -433,6 +435,160 @@ export function createChatRoutes(
       },
       close(ws) {
         const liveSession = (ws.data as unknown as { liveSession?: LiveVoiceSession }).liveSession;
+        void liveSession?.close();
+      },
+    })
+    /**
+     * Home Assistant / EchoMuse voice satellite WebSocket endpoint.
+     * Exposes fast allowlisted Home Assistant controls directly on AmphionLive's
+     * 4B frontend alongside built-in `delegate` -> Inkling (oMLX).
+     *
+     * Query params:
+     *   - `room`: optional room name for context (e.g. `office`, `kitchen`)
+     *   - `conversationId`: optional existing conversation ID (defaults to a fresh conversation)
+     *   - `audio`: `binary` (default, raw 48 kHz mono PCM16 out) or `base64` (JSON audio events)
+     */
+    .ws("/api/voice/satellite", {
+      query: t.Object({
+        room: t.Optional(t.String()),
+        conversationId: t.Optional(t.String()),
+        audio: t.Optional(t.String()),
+        token: t.Optional(t.String()),
+      }),
+      async open(ws) {
+        const runtime = loadRuntimeConfig();
+        const expectedToken = runtime.voiceSatellite.token;
+        if (expectedToken) {
+          const authHeader = ws.data.headers?.authorization ?? "";
+          const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+          const provided = bearer || (ws.data.query.token ?? "");
+          const a = Buffer.from(provided);
+          const b = Buffer.from(expectedToken);
+          if (a.length !== b.length || !timingSafeEqual(a, b)) {
+            ws.send(JSON.stringify({ type: "error", message: "Unauthorized satellite token" }));
+            ws.close();
+            return;
+          }
+        }
+
+        const db = resolveDb();
+        const requestedId = ws.data.query.conversationId;
+        const conversationId =
+          requestedId && (await exists(db, requestedId))
+            ? requestedId
+            : await blankConversation(db);
+        const room = ws.data.query.room?.trim();
+        const binaryAudioOut = ws.data.query.audio !== "base64";
+        const haTools = buildHomeAssistantVoiceTools(runtime.homeAssistant);
+        let endingSession = false;
+        const endConversationTool = {
+          name: "end_conversation",
+          description:
+            "End the live voice conversation and return the smart speaker to passive wake-word listening when the user says goodbye, stop listening, or we are done.",
+          parameters: {
+            type: "object",
+            properties: {
+              reason: { type: "string", description: "Optional brief reason (e.g. user said goodbye)" },
+            },
+          },
+          execute: async () => {
+            endingSession = true;
+            return { ending: true };
+          },
+        };
+        const sessionTools = [...haTools, endConversationTool];
+        const roomPrefix = room ? `You are speaking through the ${room} smart speaker. ` : "";
+        const haNote = haTools.length
+          ? "Use your ha_* tools directly for instant smart-home device control, state checks, media playback, and timers. "
+          : "";
+        const voiceNote =
+          `${roomPrefix}You are the live voice frontend for Solenoid Assistant. ${haNote}` +
+          "When the user says goodbye, stop listening, or asks to end the conversation, say a brief goodbye and call `end_conversation`. " +
+          "For anything else—calendar, email, messages, reminders, workflows, notes, finances, or web search—" +
+          'ALWAYS call the `delegate` tool with `kind: "task"` and the user\'s request in `text`. ' +
+          "If a `progress` update says an approval is waiting on the user's screen, let them know to approve it on their phone or Solenoid UI. " +
+          "Keep spoken replies brief and natural.";
+
+        const liveSession = new AmphionLiveSession({
+          db,
+          conversationId,
+          config: runtime,
+          ...(useCoordinator ? { coordinator: coordinatorFor() } : {}),
+          sessionTools,
+          voiceNote,
+          onEvent: (event) => {
+            try {
+              if (binaryAudioOut && event.type === "audio") {
+                ws.send(Buffer.from(event.data, "base64"));
+                return;
+              }
+              ws.send(JSON.stringify(event));
+              if (endingSession && event.type === "audio_turn_complete") {
+                endingSession = false;
+                ws.send(JSON.stringify({ type: "session_ended" }));
+                void liveSession.close().finally(() => {
+                  try {
+                    ws.close();
+                  } catch {
+                    // Ignored
+                  }
+                });
+              }
+            } catch (err) {
+              log.warn("Failed to send event to voice satellite WS", {
+                conversationId,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          },
+        });
+
+        (ws.data as unknown as { liveSession?: AmphionLiveSession }).liveSession = liveSession;
+
+        try {
+          await liveSession.start();
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          log.error("Voice satellite session startup failed", { conversationId, room, error: message });
+          ws.send(JSON.stringify({ type: "error", message }));
+          ws.close();
+        }
+      },
+      async message(ws, msg: unknown) {
+        const liveSession = (ws.data as unknown as { liveSession?: AmphionLiveSession }).liveSession;
+        if (!liveSession || liveSession.isClosed) return;
+
+        // Raw binary 16 kHz mono PCM16 from EchoMuse / voice satellite
+        if (msg instanceof Uint8Array) {
+          liveSession.sendAudioBytes(msg);
+          return;
+        }
+        if (msg instanceof ArrayBuffer) {
+          liveSession.sendAudioBytes(new Uint8Array(msg));
+          return;
+        }
+
+        try {
+          const payload = typeof msg === "string" ? JSON.parse(msg) : msg;
+          if (payload && typeof payload === "object") {
+            const data = payload as { type?: string; data?: string; text?: string };
+            if (data.type === "audio" && typeof data.data === "string") {
+              liveSession.sendAudio(data.data);
+            } else if (data.type === "text" && typeof data.text === "string") {
+              liveSession.sendText(data.text);
+            } else if (data.type === "stop") {
+              await liveSession.close();
+              ws.close();
+            }
+          }
+        } catch (err) {
+          log.warn("Invalid message from voice satellite WS", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      },
+      close(ws) {
+        const liveSession = (ws.data as unknown as { liveSession?: AmphionLiveSession }).liveSession;
         void liveSession?.close();
       },
     });

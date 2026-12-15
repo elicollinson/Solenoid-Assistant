@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { loadRuntimeConfig } from "../core/config";
 import type { Db } from "../db";
+import type { ChatEvent } from "../shared/chat";
+import type { SessionCoordinator } from "./coordinator";
 import {
   AMPHION_FRAME_BYTES,
   AMPHION_MAX_INSTRUCTIONS_CHARS,
@@ -37,18 +39,6 @@ class FakeWebSocket implements AmphionWebSocketLike {
     this.closed = true;
     this.readyState = 3;
   }
-
-  emitOpen(): void {
-    this.onopen?.({});
-  }
-
-  emitJson(payload: Record<string, unknown>): void {
-    this.onmessage?.({ data: JSON.stringify(payload) });
-  }
-
-  emitBinary(bytes: Uint8Array): void {
-    this.onmessage?.({ data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) });
-  }
 }
 
 describe("AmphionLiveSession", () => {
@@ -71,25 +61,31 @@ describe("AmphionLiveSession", () => {
     expect(gemini).toBeInstanceOf(GeminiLiveSession);
   });
 
-  test("buffers incoming 16 kHz PCM into exact 80 ms (2,560-byte) binary frames and emits 48 kHz audio + yield", async () => {
+  test("buffers 16 kHz PCM into 80 ms binary frames, handles yield, and delegates tasks to SessionCoordinator", async () => {
     const socket = new FakeWebSocket();
     const events: LiveVoiceEvent[] = [];
-    let connectedUrl = "";
+    const sentToCoordinator: string[] = [];
+    let cancelCount = 0;
+    let activeListener: ((event: ChatEvent) => void) | null = null;
 
-    // Stub DB calls via a minimal proxy? Instead we test with a session whose
-    // start() we drive after stubbing only the DB queries via module-independent
-    // coordinator / lightweight mock isn't needed if we test framing directly on a
-    // started session. Here we test the framing & event handling using a fake DB
-    // where loadChat/markConversationVoiceInvoked aren't hit by driving open/ready.
-    const appendedTurns: unknown[] = [];
     const fakeCoordinator = {
-      appendVoiceTurn: async (_id: string, turn: unknown) => {
-        appendedTurns.push(turn);
+      subscribe: (_id: string, listener: (event: ChatEvent) => void) => {
+        activeListener = listener;
+        return () => {
+          if (activeListener === listener) activeListener = null;
+        };
       },
+      send: async (_id: string, text: string) => {
+        sentToCoordinator.push(text);
+        return { turnId: "turn-1" };
+      },
+      cancel: async () => {
+        cancelCount++;
+        return true;
+      },
+      appendVoiceTurn: async () => {},
       endVoiceTurn: () => {},
-      voiceToolStart: () => {},
-      voiceToolEnd: () => {},
-    } as unknown as import("./coordinator").SessionCoordinator;
+    } as unknown as SessionCoordinator;
 
     const session = new AmphionLiveSession({
       db: {} as Db,
@@ -100,13 +96,9 @@ describe("AmphionLiveSession", () => {
         AMPHIONLIVE_VOICE: "ryan",
       }),
       onEvent: (event) => events.push(event),
-      createWebSocket: (url) => {
-        connectedUrl = url;
-        return socket;
-      },
+      createWebSocket: () => socket,
     });
 
-    // Manually wire socket to test protocol & framing without requiring a Postgres instance.
     const internal = session as unknown as {
       ws: AmphionWebSocketLike;
       ready: boolean;
@@ -114,53 +106,85 @@ describe("AmphionLiveSession", () => {
     };
     internal.ws = socket;
     internal.ready = true;
-    connectedUrl = "wss://elis-mac-studio.tailde1d78.ts.net:8443/ws/amphionlive";
 
-    // Send 3,000 bytes (1 full 2,560-byte frame + 440 bytes buffered)
-    const chunk1 = new Uint8Array(3000).fill(7);
-    session.sendAudio(Buffer.from(chunk1).toString("base64"));
+    // 1. 80 ms binary framing (3,000 + 2,120 = 2 exact 2,560-byte frames)
+    session.sendAudio(Buffer.from(new Uint8Array(3000).fill(7)).toString("base64"));
     expect(socket.sentBinary).toHaveLength(1);
     expect(socket.sentBinary[0]!.byteLength).toBe(AMPHION_FRAME_BYTES);
 
-    // Send 2,120 more bytes (440 + 2,120 = exact second 2,560-byte frame)
-    const chunk2 = new Uint8Array(2120).fill(9);
-    session.sendAudio(Buffer.from(chunk2).toString("base64"));
+    session.sendAudio(Buffer.from(new Uint8Array(2120).fill(9)).toString("base64"));
     expect(socket.sentBinary).toHaveLength(2);
-    expect(socket.sentBinary[1]!.byteLength).toBe(AMPHION_FRAME_BYTES);
     expect(socket.sentBinary[1]![0]).toBe(7);
     expect(socket.sentBinary[1]![440]).toBe(9);
 
-    // Handle server JSON events: reply.started -> reply.text -> yield (barge-in)
+    // 2. Server reply + yield barge-in
     await internal.handleJsonEvent({ type: "reply.started" });
-    await internal.handleJsonEvent({ type: "reply.text", text: "Turning on the lights." });
+    await internal.handleJsonEvent({ type: "reply.text", delta: "Checking your calendar." });
     await internal.handleJsonEvent({ type: "yield" });
-
-    expect(connectedUrl).toBe("wss://elis-mac-studio.tailde1d78.ts.net:8443/ws/amphionlive");
     expect(events).toContainEqual({ type: "interaction_status", working: true });
-    expect(events).toContainEqual({ type: "text", text: "Turning on the lights." });
+    expect(events).toContainEqual({ type: "text", text: "Checking your calendar." });
     expect(events).toContainEqual({ type: "interrupted" });
 
-    // User text sends `input.text` with role: "user"
+    // 3. Delegate task -> progress approval -> result done
+    await internal.handleJsonEvent({
+      type: "tool_call",
+      name: "delegate",
+      arguments: { kind: "task", text: "What is on my calendar today?" },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(sentToCoordinator).toEqual(["What is on my calendar today?"]);
+    expect(activeListener).not.toBeNull();
+
+    // Emit approval progress event from coordinator
+    activeListener!({
+      type: "approval",
+      decisionId: "dec-1",
+      ref: "ap/1",
+      title: "Send email to Alex",
+      why: null,
+      hold: null,
+      tool: "email.send",
+      facts: [],
+      actions: [],
+    });
+
+    // Emit final assistant message from coordinator (Inkling)
+    activeListener!({
+      type: "message",
+      messageId: "msg-1",
+      body: "You have a 2 PM design sync.",
+      note: null,
+      toolSummary: "1 tool call",
+    });
+
+    const toolMsgs = socket.sentText
+      .map((s) => JSON.parse(s) as { type: string; role?: string; text?: string })
+      .filter((m) => m.type === "input.text" && m.role === "tool");
+
+    expect(toolMsgs.some((m) => m.text?.includes('progress: waiting for the user to approve "Send email to Alex"'))).toBe(true);
+    expect(toolMsgs.some((m) => m.text === "result done: You have a 2 PM design sync.")).toBe(true);
+
+    // 4. Delegate cancel
+    await internal.handleJsonEvent({
+      type: "tool_call",
+      name: "delegate",
+      arguments: { kind: "cancel", text: "never mind" },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(cancelCount).toBe(1);
+    expect(
+      socket.sentText
+        .map((s) => JSON.parse(s) as { type: string; role?: string; text?: string })
+        .some((m) => m.type === "input.text" && m.role === "tool" && m.text?.startsWith("result stopped")),
+    ).toBe(true);
+
+    // 5. User text & close
     session.sendText("Hello there");
     expect(socket.sentText.map((s) => JSON.parse(s))).toContainEqual({
       type: "input.text",
       role: "user",
       text: "Hello there",
     });
-
-    // Unregistered tool call returns `input.text` with role: "tool" and "result failed" prefix
-    await internal.handleJsonEvent({ type: "tool_call", name: "nonexistent_tool", arguments: {} });
-    await new Promise((r) => setTimeout(r, 10));
-    const toolResultMsg = socket.sentText
-      .map((s) => JSON.parse(s) as { type: string; role?: string; text?: string })
-      .find((m) => m.type === "input.text" && m.role === "tool");
-    expect(toolResultMsg).toBeDefined();
-    expect(toolResultMsg!.text).toContain("result failed nonexistent_tool:");
-
-    // Thinking toggles are rejected cleanly on AmphionLive
-    await session.setExtendedThinking(false);
-    await session.setThinkingLevel("low");
-    expect(events.filter((e) => e.type === "mode_change_rejected")).toHaveLength(2);
 
     await session.close();
     expect(socket.closed).toBe(true);

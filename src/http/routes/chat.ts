@@ -480,12 +480,30 @@ export function createChatRoutes(
         const room = ws.data.query.room?.trim();
         const binaryAudioOut = ws.data.query.audio !== "base64";
         const haTools = buildHomeAssistantVoiceTools(runtime.homeAssistant);
+        let endingSession = false;
+        const endConversationTool = {
+          name: "end_conversation",
+          description:
+            "End the live voice conversation and return the smart speaker to passive wake-word listening when the user says goodbye, stop listening, or we are done.",
+          parameters: {
+            type: "object",
+            properties: {
+              reason: { type: "string", description: "Optional brief reason (e.g. user said goodbye)" },
+            },
+          },
+          execute: async () => {
+            endingSession = true;
+            return { ending: true };
+          },
+        };
+        const sessionTools = [...haTools, endConversationTool];
         const roomPrefix = room ? `You are speaking through the ${room} smart speaker. ` : "";
         const haNote = haTools.length
           ? "Use your ha_* tools directly for instant smart-home device control, state checks, media playback, and timers. "
           : "";
         const voiceNote =
           `${roomPrefix}You are the live voice frontend for Solenoid Assistant. ${haNote}` +
+          "When the user says goodbye, stop listening, or asks to end the conversation, say a brief goodbye and call `end_conversation`. " +
           "For anything else—calendar, email, messages, reminders, workflows, notes, finances, or web search—" +
           'ALWAYS call the `delegate` tool with `kind: "task"` and the user\'s request in `text`. ' +
           "If a `progress` update says an approval is waiting on the user's screen, let them know to approve it on their phone or Solenoid UI. " +
@@ -496,7 +514,7 @@ export function createChatRoutes(
           conversationId,
           config: runtime,
           ...(useCoordinator ? { coordinator: coordinatorFor() } : {}),
-          sessionTools: haTools,
+          sessionTools,
           voiceNote,
           onEvent: (event) => {
             try {
@@ -505,6 +523,17 @@ export function createChatRoutes(
                 return;
               }
               ws.send(JSON.stringify(event));
+              if (endingSession && event.type === "audio_turn_complete") {
+                endingSession = false;
+                ws.send(JSON.stringify({ type: "session_ended" }));
+                void liveSession.close().finally(() => {
+                  try {
+                    ws.close();
+                  } catch {
+                    // Ignored
+                  }
+                });
+              }
             } catch (err) {
               log.warn("Failed to send event to voice satellite WS", {
                 conversationId,

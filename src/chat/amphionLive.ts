@@ -8,10 +8,15 @@ import {
 } from "../core/config";
 import type { Db } from "../db";
 import { loadChat } from "../db/queries/chat";
-import { chatSystemPrompt } from "../prompts";
 import { today } from "../agents/chat";
 import { appendAgentMessage, appendUserMessage, markConversationVoiceInvoked } from "../db/mutations/chat";
 import { log } from "../core/logger";
+import {
+  SemanticConventions,
+  safeJson,
+  withSpanKind,
+  withTraceSession,
+} from "../core/tracing";
 import type { ChatEvent } from "../shared/chat";
 import type { SessionCoordinator } from "./coordinator";
 import { GeminiLiveSession, type GeminiLiveEvent, type GeminiLiveSessionOptions } from "./geminiLive";
@@ -55,15 +60,13 @@ export interface AmphionLiveSessionOptions extends GeminiLiveSessionOptions {
 }
 
 const VOICE_DELEGATION_NOTE =
-  "This is a live spoken conversation. You are the voice frontend for Solenoid Assistant; " +
-  "a smarter backend assistant handles all tool lookups, personal data (calendar, email, messages, contacts, " +
-  "finances, notes, reminders, screenshots), web search, and actions via the `delegate` tool. " +
-  "Answer casual conversation directly and concisely. Whenever the user asks you to look something up, " +
-  "check their data, search the web, or perform any action, call `delegate` with `kind: \"task\"` and their " +
-  "request in `text`, briefly let them know you are checking, and speak a clear summary when `result done` arrives. " +
-  "If a `progress` update says an approval is waiting on their screen, tell them to review and approve or decline it there. " +
-  "Never claim a change was made until `result done` confirms it. Use `kind: \"interrupt\"` if the user corrects or " +
-  "replaces a running request, and `kind: \"cancel\"` if they ask to stop it.";
+  "You are the live voice frontend for Solenoid Assistant. Your background agent has full access to " +
+  "the user's workflows, calendar, email, iMessages, contacts, finances, reminders, notes, skills, and web search. " +
+  "Whenever the user asks to check, look up, list, run, or change anything in Solenoid or on the web, " +
+  "ALWAYS call the `delegate` tool with `kind: \"task\"` and the user's request in `text`—never say you lack tools or access. " +
+  "Briefly acknowledge while `delegate` runs, tell the user if a `progress` event says an approval is waiting on their screen, " +
+  "and speak a concise answer when `result done` arrives. Never claim a change was made until `result done` confirms it. " +
+  "Use `kind: \"interrupt\"` if the user corrects or replaces a running request, and `kind: \"cancel\"` if they ask to stop it.";
 
 const WS_OPEN = 1;
 
@@ -104,6 +107,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
   private pendingUserText = "";
   private currentTurnText = "";
   private delegatedInTurn = false;
+  private yieldedInTurn = false;
   private activeDelegationUnsubscribe?: () => void;
   private activeDelegationCount = 0;
   private pendingVoiceWrites: Promise<void> | null = null;
@@ -149,7 +153,11 @@ export class AmphionLiveSession implements LiveVoiceSession {
         return `${speaker}: ${text}`;
       });
 
-    const baseInstructions = `${chatSystemPrompt()}\n\n${VOICE_DELEGATION_NOTE}\n\n${today()}`;
+    // Do NOT prepend `chatSystemPrompt()` here: it references ToolBelt names
+    // (`open_tool_group`, `workflows_run`, etc.) that belong to the backend
+    // Inkling agent and confuse the 4B frontend. Keep `base_prompt: true` so
+    // AmphionLive retains its LoRA training prompt for emitting `delegate`.
+    const baseInstructions = `${VOICE_DELEGATION_NOTE}\n\n${today()}`;
     const instructions = buildAmphionInstructions(baseInstructions, historyLines);
 
     await markConversationVoiceInvoked(this.db, this.conversationId, model);
@@ -191,8 +199,8 @@ export class AmphionLiveSession implements LiveVoiceSession {
           instructionsChars: instructions.length,
         });
         try {
-          // Use AmphionLive's native `delegation` mode with its built-in `delegate`
-          // tool only (no 124-tool schema bloat in the 4B 40k context window).
+          // Use AmphionLive's native `delegation` mode with `base_prompt: true`
+          // and its built-in `delegate` tool only (~300 tokens vs ~37k for 124 tools).
           ws.send(
             JSON.stringify({
               type: "session.start",
@@ -200,7 +208,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
               prompt_language: lang,
               voice,
               instructions,
-              base_prompt: false,
+              base_prompt: true,
               show_prompt: true,
             }),
           );
@@ -229,13 +237,35 @@ export class AmphionLiveSession implements LiveVoiceSession {
             }
             const serverModel = typeof parsed.model === "string" && parsed.model ? parsed.model : model;
             const loadedTools = Array.isArray(parsed.tools) ? parsed.tools.length : undefined;
+            const serverMode = typeof parsed.mode === "string" ? parsed.mode : "delegation";
             log.info("AmphionLive session ready", {
               conversationId: this.conversationId,
-              mode: typeof parsed.mode === "string" ? parsed.mode : "delegation",
+              mode: serverMode,
               model: serverModel,
               outputSampleRate: this.outputSampleRate,
               loadedTools,
             });
+            // Emit a Phoenix span with the exact rendered system_prompt and tools
+            // echoed by `show_prompt: true` so the 4B context window is inspectable.
+            void withTraceSession(this.conversationId, () =>
+              withSpanKind(
+                "AGENT",
+                "amphionlive.session.start",
+                {
+                  [SemanticConventions.LLM_MODEL_NAME]: serverModel,
+                  [SemanticConventions.LLM_PROVIDER]: "amphionlive",
+                  "amphionlive.mode": serverMode,
+                  "amphionlive.voice": voice,
+                  "amphionlive.output_sample_rate": this.outputSampleRate,
+                  ...(loadedTools !== undefined ? { "amphionlive.loaded_tools": loadedTools } : {}),
+                  [SemanticConventions.INPUT_VALUE]:
+                    typeof parsed.system_prompt === "string" ? parsed.system_prompt : instructions,
+                  [SemanticConventions.OUTPUT_VALUE]: safeJson(parsed.tools ?? []),
+                  [SemanticConventions.OUTPUT_MIME_TYPE]: "application/json",
+                },
+                async () => {},
+              ),
+            );
             this.onEvent({
               type: "ready",
               model: serverModel,
@@ -348,6 +378,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
 
     if (type === "yield") {
       // User barged in: tell the client to immediately clear queued playback audio.
+      this.yieldedInTurn = true;
       this.onEvent({ type: "interrupted" });
       return;
     }
@@ -440,6 +471,18 @@ export class AmphionLiveSession implements LiveVoiceSession {
       settled = true;
       this.clearActiveDelegation();
       this.activeDelegationCount = Math.max(0, this.activeDelegationCount - 1);
+      void withTraceSession(this.conversationId, () =>
+        withSpanKind(
+          "TOOL",
+          "amphionlive.delegate",
+          {
+            [SemanticConventions.TOOL_NAME]: "delegate",
+            [SemanticConventions.INPUT_VALUE]: text,
+            [SemanticConventions.OUTPUT_VALUE]: toolText,
+          },
+          async () => {},
+        ),
+      );
       if (!this.closed) {
         this.sendToolMessage(toolText);
         this.onEvent({ type: "turn_complete", agentText: "", toolSummary: null });
@@ -518,10 +561,33 @@ export class AmphionLiveSession implements LiveVoiceSession {
     const userText = this.pendingUserText.trim();
     const body = this.currentTurnText.trim();
     const delegated = this.delegatedInTurn;
+    const yielded = this.yieldedInTurn;
 
     this.pendingUserText = "";
     this.currentTurnText = "";
     this.delegatedInTurn = false;
+    this.yieldedInTurn = false;
+
+    if (userText || body) {
+      const model = this.modelName;
+      void withTraceSession(this.conversationId, () =>
+        withSpanKind(
+          "LLM",
+          "amphionlive.turn",
+          {
+            [SemanticConventions.LLM_MODEL_NAME]: model,
+            [SemanticConventions.LLM_PROVIDER]: "amphionlive",
+            "amphionlive.delegated": delegated,
+            "amphionlive.yielded": yielded,
+            [SemanticConventions.INPUT_VALUE]: userText || "(spoken audio)",
+            [SemanticConventions.OUTPUT_VALUE]: body || "(audio only)",
+            [`${SemanticConventions.LLM_OUTPUT_MESSAGES}.0.${SemanticConventions.MESSAGE_ROLE}`]: "assistant",
+            [`${SemanticConventions.LLM_OUTPUT_MESSAGES}.0.${SemanticConventions.MESSAGE_CONTENT}`]: body || "(audio only)",
+          },
+          async () => {},
+        ),
+      );
+    }
 
     // When the turn delegated to `coordinator.send`, the backend agent already
     // persisted the user prompt, tool calls, approvals, and full reply into the

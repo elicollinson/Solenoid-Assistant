@@ -1,4 +1,3 @@
-import type { ExternalTurnToolCall } from "@elicollinson/solenoid-engine";
 import {
   DEFAULT_AMPHIONLIVE_MODEL,
   DEFAULT_AMPHIONLIVE_OUTPUT_SAMPLE_RATE,
@@ -9,13 +8,11 @@ import {
 } from "../core/config";
 import type { Db } from "../db";
 import { loadChat } from "../db/queries/chat";
-import { TOOL_GROUP_CATALOG, buildToolGroups, type ToolGroupContext } from "../tools/groups";
-import { ToolBelt, loaderName } from "../core/toolGroups";
 import { chatSystemPrompt } from "../prompts";
 import { today } from "../agents/chat";
 import { appendAgentMessage, appendUserMessage, markConversationVoiceInvoked } from "../db/mutations/chat";
-import { displayArg, displayDuration, displayName, summarize } from "./turn";
 import { log } from "../core/logger";
+import type { ChatEvent } from "../shared/chat";
 import type { SessionCoordinator } from "./coordinator";
 import { GeminiLiveSession, type GeminiLiveEvent, type GeminiLiveSessionOptions } from "./geminiLive";
 
@@ -28,8 +25,6 @@ export const AMPHION_FRAME_MS = 80;
 export const AMPHION_FRAME_BYTES = (AMPHION_INPUT_SAMPLE_RATE * AMPHION_FRAME_MS * 2) / 1000; // 2560
 /** AmphionLive's `layout.py` enforces `len(instructions) <= 12000`. */
 export const AMPHION_MAX_INSTRUCTIONS_CHARS = 12_000;
-/** Reserved contract tool names in AmphionLive's `frontend_contract.json`. */
-const AMPHION_RESERVED_TOOL_NAMES = new Set(["delegate", "memory"]);
 
 export type LiveVoiceEvent = GeminiLiveEvent;
 
@@ -59,32 +54,16 @@ export interface AmphionLiveSessionOptions extends GeminiLiveSessionOptions {
   createWebSocket?: (url: string) => AmphionWebSocketLike;
 }
 
-interface PendingCall {
-  cancelled: boolean;
-  abort: AbortController;
-}
-
-interface ExecutableTool {
-  name: string;
-  kind: "read" | "write";
-  group?: string;
-  isLoader?: boolean;
-  description: string;
-  execute: (args: unknown) => Promise<unknown>;
-}
-
-interface AmphionToolDeclaration {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
-}
-
-const VOICE_APPROVAL_NOTE =
-  "This is a spoken conversation. A tool that changes something does not run when you call it: " +
-  "the user is shown an approval on their screen and the call returns only once they answer there. " +
-  "When you call one, tell them you have asked and that it is waiting on their screen. " +
-  "Never say a change was made until the tool has returned without an error; if it was declined or " +
-  "nobody answered, say that nothing was changed. For anything on the public web use the tavily tools.";
+const VOICE_DELEGATION_NOTE =
+  "This is a live spoken conversation. You are the voice frontend for Solenoid Assistant; " +
+  "a smarter backend assistant handles all tool lookups, personal data (calendar, email, messages, contacts, " +
+  "finances, notes, reminders, screenshots), web search, and actions via the `delegate` tool. " +
+  "Answer casual conversation directly and concisely. Whenever the user asks you to look something up, " +
+  "check their data, search the web, or perform any action, call `delegate` with `kind: \"task\"` and their " +
+  "request in `text`, briefly let them know you are checking, and speak a clear summary when `result done` arrives. " +
+  "If a `progress` update says an approval is waiting on their screen, tell them to review and approve or decline it there. " +
+  "Never claim a change was made until `result done` confirms it. Use `kind: \"interrupt\"` if the user corrects or " +
+  "replaces a running request, and `kind: \"cancel\"` if they ask to stop it.";
 
 const WS_OPEN = 1;
 
@@ -99,11 +78,14 @@ function toUint8Array(data: unknown): Uint8Array | null {
 
 /**
  * Live voice session backed by the deployed AmphionLive-1.0 MLX full-duplex
- * server (`/ws/amphionlive`):
- *   - JSON `session.start` -> `session.ready`
+ * server (`/ws/amphionlive`) in native `delegation` mode:
+ *   - JSON `session.start` (`mode: "delegation"`, built-in `delegate` tool only) -> `session.ready`
  *   - Upstream: raw binary 16 kHz mono PCM16, 80 ms / 2,560-byte frames
  *   - Downstream: JSON events (`reply.started`, `reply.text`, `tool_call`,
  *     `yield`, `reply.done`) + raw binary 48 kHz mono PCM16 (`dots` talker)
+ *   - Delegation: `delegate` tool calls run through `SessionCoordinator` on the
+ *     standard Solenoid backend model (e.g. Inkling on oMLX), preserving lazy
+ *     ToolBelt loading, write approvals, safety screening, and Phoenix traces.
  */
 export class AmphionLiveSession implements LiveVoiceSession {
   private readonly db: Db;
@@ -118,17 +100,13 @@ export class AmphionLiveSession implements LiveVoiceSession {
   private working = false;
   private negotiatedOutputSampleRate?: number;
   private pendingInputBytes: Uint8Array = new Uint8Array(0);
-  private readonly toolsByName = new Map<string, ExecutableTool>();
-  private readonly declarations: AmphionToolDeclaration[] = [];
   private currentUserText = "";
   private pendingUserText = "";
   private currentTurnText = "";
-  private currentTurnCalls: Array<{ name: string }> = [];
-  private currentTurnToolCalls: ExternalTurnToolCall[] = [];
-  private openedGroups = new Set<string>();
-  private readonly pendingCalls = new Map<string, PendingCall>();
+  private delegatedInTurn = false;
+  private activeDelegationUnsubscribe?: () => void;
+  private activeDelegationCount = 0;
   private pendingVoiceWrites: Promise<void> | null = null;
-  private callCounter = 0;
 
   constructor(options: AmphionLiveSessionOptions) {
     this.db = options.db;
@@ -142,8 +120,6 @@ export class AmphionLiveSession implements LiveVoiceSession {
     this.coordinator = options.coordinator;
     this.onEvent = options.onEvent;
     this.createWebSocket = options.createWebSocket ?? ((url) => new WebSocket(url) as unknown as AmphionWebSocketLike);
-
-    this.initTools();
   }
 
   get isClosed(): boolean {
@@ -156,54 +132,6 @@ export class AmphionLiveSession implements LiveVoiceSession {
 
   private get outputSampleRate(): number {
     return this.negotiatedOutputSampleRate ?? (this.config.amphionlive.outputSampleRate || DEFAULT_AMPHIONLIVE_OUTPUT_SAMPLE_RATE);
-  }
-
-  private initTools(): void {
-    const context: ToolGroupContext = { db: this.db };
-    const groups = buildToolGroups(context, Object.keys(TOOL_GROUP_CATALOG), { trust: "full" });
-    const belt = new ToolBelt(groups);
-    const seen = new Set<string>();
-
-    const registerDeclaration = (name: string, description: string, parameters: Record<string, unknown>) => {
-      if (AMPHION_RESERVED_TOOL_NAMES.has(name) || seen.has(name)) return;
-      seen.add(name);
-      this.declarations.push({ name, description, parameters });
-    };
-
-    for (const group of groups) {
-      const loader = loaderName(group.name);
-      this.toolsByName.set(loader, {
-        name: loader,
-        kind: "read",
-        group: group.name,
-        isLoader: true,
-        description: group.summary,
-        execute: async () => belt.briefingFor(group.name),
-      });
-
-      registerDeclaration(
-        loader,
-        `Load schema, tools and instructions for the ${group.name} group: ${group.summary}`,
-        { type: "object", properties: {} },
-      );
-
-      for (const tool of group.tools) {
-        const func = tool.definition.function;
-        this.toolsByName.set(func.name, {
-          name: func.name,
-          kind: tool.kind,
-          group: group.name,
-          description: func.description ?? func.name,
-          execute: async (args: unknown) => tool.execute(args as never),
-        });
-
-        registerDeclaration(
-          func.name,
-          func.description ?? func.name,
-          (func.parameters as Record<string, unknown> | undefined) ?? { type: "object", properties: {} },
-        );
-      }
-    }
   }
 
   async start(): Promise<void> {
@@ -221,7 +149,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
         return `${speaker}: ${text}`;
       });
 
-    const baseInstructions = `${chatSystemPrompt()}\n\n${VOICE_APPROVAL_NOTE}\n\n${today()}`;
+    const baseInstructions = `${chatSystemPrompt()}\n\n${VOICE_DELEGATION_NOTE}\n\n${today()}`;
     const instructions = buildAmphionInstructions(baseInstructions, historyLines);
 
     await markConversationVoiceInvoked(this.db, this.conversationId, model);
@@ -260,13 +188,11 @@ export class AmphionLiveSession implements LiveVoiceSession {
           conversationId: this.conversationId,
           wsUrl,
           voice,
-          toolCount: this.declarations.length,
           instructionsChars: instructions.length,
         });
         try {
-          // `server.py` requires `mode: "delegation"` to render a tools block,
-          // `instructions` (<= 12,000 chars), `prompt_language`, and `session_tools`.
-          // `without_tools` removes AmphionLive's built-in `delegate`/`memory` tools.
+          // Use AmphionLive's native `delegation` mode with its built-in `delegate`
+          // tool only (no 124-tool schema bloat in the 4B 40k context window).
           ws.send(
             JSON.stringify({
               type: "session.start",
@@ -275,8 +201,6 @@ export class AmphionLiveSession implements LiveVoiceSession {
               voice,
               instructions,
               base_prompt: false,
-              session_tools: this.declarations,
-              without_tools: ["delegate", "memory"],
               show_prompt: true,
             }),
           );
@@ -415,19 +339,10 @@ export class AmphionLiveSession implements LiveVoiceSession {
     if (type === "tool_call") {
       const name = typeof msg.name === "string" ? msg.name : "";
       if (!name) return;
-      const id =
-        typeof msg.id === "string" && msg.id
-          ? msg.id
-          : typeof msg.call_id === "string" && msg.call_id
-            ? msg.call_id
-            : `amphion_call_${++this.callCounter}`;
-      if (this.pendingCalls.has(id)) return;
       const args = parseToolArgs(msg.args ?? msg.arguments);
-      const pending: PendingCall = { cancelled: false, abort: new AbortController() };
-      this.pendingCalls.set(id, pending);
       this.working = true;
       this.onEvent({ type: "interaction_status", working: true });
-      void this.executeCall(id, name, args, pending);
+      void this.handleToolCall(name, args);
       return;
     }
 
@@ -439,7 +354,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
 
     if (type === "reply.done") {
       this.onEvent({ type: "audio_turn_complete" });
-      if (this.pendingCalls.size === 0) {
+      if (this.activeDelegationCount === 0) {
         this.working = false;
         this.onEvent({ type: "interaction_status", working: false });
         this.finishInteraction();
@@ -455,172 +370,116 @@ export class AmphionLiveSession implements LiveVoiceSession {
     }
   }
 
-  private async executeCall(
-    id: string,
-    name: string,
-    args: unknown,
-    pending: PendingCall,
-  ): Promise<void> {
-    const tool = this.toolsByName.get(name);
-    const kind = tool?.kind ?? "read";
-    const shown = !tool?.isLoader;
-    let ranAt = performance.now();
-    let result: unknown;
-    let ok = true;
+  private sendToolMessage(text: string): void {
+    if (this.closed || !this.ws || this.ws.readyState !== WS_OPEN) return;
+    this.ws.send(
+      JSON.stringify({
+        type: "input.text",
+        role: "tool",
+        text,
+      }),
+    );
+  }
 
-    try {
-      if (tool?.isLoader && tool.group) {
-        this.openedGroups.add(tool.group);
-        this.onEvent({ type: "opened", group: tool.group });
-        this.coordinator?.voiceOpened(this.conversationId, tool.group);
-      }
-      if (shown) this.coordinator?.voiceToolStart(this.conversationId, { id, name, kind, args });
-
-      try {
-        if (!tool) {
-          result = { error: `Tool "${name}" is not registered` };
-          ok = false;
-        } else if (tool.kind === "write") {
-          const run = await this.runWrite(tool, id, args, pending);
-          ({ result, ok, ranAt } = run);
-        } else {
-          ranAt = performance.now();
-          result = await this.inChat(() => tool.execute(args));
-        }
-      } catch (err) {
-        ok = false;
-        result = { error: err instanceof Error ? err.message : String(err) };
-      }
-
-      const durationMs = Math.round(performance.now() - ranAt);
-      const record: ExternalTurnToolCall | null = shown
-        ? {
-            id,
-            name,
-            args,
-            output: typeof result === "string" ? result : JSON.stringify(result),
-            ok,
-            durationMs,
-            kind,
-          }
-        : null;
-
-      if (record) {
-        this.coordinator?.voiceToolEnd(this.conversationId, {
-          id,
-          name,
-          kind,
-          args,
-          duration: displayDuration(durationMs),
-          ok,
-        });
-      }
-
-      if (this.closed) {
-        if (record) this.appendLateCall(record);
-        return;
-      }
-
-      if (record) {
-        this.currentTurnCalls.push({ name });
-        if (this.coordinator) this.currentTurnToolCalls.push(record);
-        this.onEvent({
-          type: "tool",
-          name: displayName(name),
-          kind,
-          arg: displayArg(args),
-          duration: displayDuration(durationMs),
-          ok,
-        });
-      }
-
-      if (pending.cancelled) return;
-      if (this.ws && this.ws.readyState === WS_OPEN) {
-        // `server.py` ingests tool responses via `input.text` with `role: "tool"`.
-        // Prefixing with "result done" / "result failed" triggers `thinker.py`'s
-        // immediate spoken reply wake-up (`result_wait_frames = 0`).
-        const serialized = typeof result === "string" ? result : JSON.stringify(result);
-        const prefix = ok ? "result done" : "result failed";
-        this.ws.send(
-          JSON.stringify({
-            type: "input.text",
-            role: "tool",
-            text: `${prefix} ${name}: ${serialized}`,
-          }),
-        );
-      }
-    } catch (err) {
-      log.warn("Failed to send tool result to AmphionLive", {
-        tool: name,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      if (!this.closed) this.onEvent({ type: "error", message: `Failed to return tool result: ${name}` });
-    } finally {
-      if (this.pendingCalls.get(id) === pending) this.pendingCalls.delete(id);
+  private async handleToolCall(name: string, args: Record<string, unknown>): Promise<void> {
+    if (name !== "delegate") {
+      this.sendToolMessage(`result failed ${name}: unsupported tool — use delegate for all tasks and memory requests.`);
+      return;
     }
-  }
 
-  private inChat<T>(fn: () => Promise<T>): Promise<T> {
-    return this.coordinator ? this.coordinator.runInVoiceTurn(this.conversationId, fn) : fn();
-  }
-
-  private async runWrite(
-    tool: ExecutableTool,
-    id: string,
-    args: unknown,
-    pending: PendingCall,
-  ): Promise<{ result: unknown; ok: boolean; ranAt: number }> {
-    const refused = (error: string) => ({ result: { error }, ok: false, ranAt: performance.now() });
     if (!this.coordinator) {
-      return refused("This change needs an approval on screen, which this voice session cannot ask for. Nothing was written.");
+      this.sendToolMessage("result failed: backend assistant is not connected in this session.");
+      return;
     }
-    const asked = await this.coordinator.requestVoiceApproval(this.conversationId, {
-      toolCallId: id,
-      tool: tool.name,
-      args,
-      description: tool.description,
-      ...(tool.group ? { group: tool.group } : {}),
-      signal: pending.abort.signal,
-    });
-    if (asked.outcome === "declined") return refused("The user declined this on their screen. Nothing was written.");
-    if (asked.outcome !== "approved") return refused("Nobody approved this on screen. Nothing was written.");
 
-    const ranAt = performance.now();
-    const settle = async (ok: boolean, error?: string) => {
-      if (!asked.decisionId) return;
-      await this.coordinator!.recordVoiceExecution(asked.decisionId, tool.name, {
-        ok,
-        ...(error ? { error } : {}),
-        durationMs: Math.round(performance.now() - ranAt),
-      });
-    };
-    try {
-      const result = await this.inChat(() => tool.execute(args));
-      await settle(true);
-      return { result, ok: true, ranAt };
-    } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      await settle(false, error);
-      return { result: { error }, ok: false, ranAt };
+    const kind = args.kind === "interrupt" || args.kind === "cancel" ? args.kind : "task";
+    const text = typeof args.text === "string" ? args.text.trim() : "";
+
+    if (kind === "cancel") {
+      this.clearActiveDelegation();
+      await this.coordinator.cancel(this.conversationId);
+      this.sendToolMessage("result stopped: cancelled the running request.");
+      return;
+    }
+
+    if (!text) {
+      this.sendToolMessage("result failed: delegate requires a non-empty text request.");
+      return;
+    }
+
+    if (kind === "interrupt") {
+      this.clearActiveDelegation();
+      await this.coordinator.cancel(this.conversationId);
+    }
+
+    await this.runDelegatedTurn(text);
+  }
+
+  private clearActiveDelegation(): void {
+    if (this.activeDelegationUnsubscribe) {
+      this.activeDelegationUnsubscribe();
+      this.activeDelegationUnsubscribe = undefined;
     }
   }
 
-  private appendLateCall(record: ExternalTurnToolCall): void {
-    if (!this.coordinator) return;
-    void this.coordinator
-      .appendVoiceTurn(this.conversationId, {
-        toolCalls: [record],
-        source: "voice",
-        model: this.modelName,
-        screened: false,
-        timestamp: new Date().toISOString(),
-      })
-      .catch((err) => {
-        log.warn("Failed to persist an AmphionLive tool call that finished after the session closed", {
-          conversationId: this.conversationId,
-          error: err instanceof Error ? err.message : String(err),
-        });
+  /**
+   * Delegates a request to the standard Solenoid chat agent (e.g. Inkling on oMLX)
+   * via `SessionCoordinator.send`. Preserves full ToolBelt lazy loading, write
+   * approvals, Model Armor screening, and Phoenix OTel traces.
+   */
+  private async runDelegatedTurn(text: string): Promise<void> {
+    const coordinator = this.coordinator;
+    if (!coordinator || this.closed) return;
+
+    this.delegatedInTurn = true;
+    this.activeDelegationCount++;
+    let settled = false;
+
+    const finish = (toolText: string) => {
+      if (settled) return;
+      settled = true;
+      this.clearActiveDelegation();
+      this.activeDelegationCount = Math.max(0, this.activeDelegationCount - 1);
+      if (!this.closed) {
+        this.sendToolMessage(toolText);
+        this.onEvent({ type: "turn_complete", agentText: "", toolSummary: null });
+      }
+    };
+
+    try {
+      this.clearActiveDelegation();
+      const unsubscribe = coordinator.subscribe(this.conversationId, (event: ChatEvent) => {
+        if (settled || this.closed) return;
+        if (event.type === "approval" || event.type === "deferred_approval") {
+          this.sendToolMessage(
+            `progress: waiting for the user to approve "${event.title}" on their screen before proceeding.`,
+          );
+          return;
+        }
+        if (event.type === "message") {
+          const summary = event.body.trim() || "(Completed)";
+          finish(`result done: ${summary}`);
+          return;
+        }
+        if (event.type === "cancelled") {
+          finish(`result stopped: ${event.reason || "cancelled"}`);
+          return;
+        }
+        if (event.type === "error") {
+          finish(`result failed: ${event.message}`);
+        }
       });
+      this.activeDelegationUnsubscribe = unsubscribe;
+
+      await coordinator.send(this.conversationId, text);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log.warn("Failed to delegate AmphionLive turn to coordinator", {
+        conversationId: this.conversationId,
+        error: message,
+      });
+      finish(`result failed: ${message}`);
+    }
   }
 
   private persist(what: string, write: () => Promise<unknown>): void {
@@ -658,51 +517,52 @@ export class AmphionLiveSession implements LiveVoiceSession {
     this.flushUserTranscript();
     const userText = this.pendingUserText.trim();
     const body = this.currentTurnText.trim();
-    const toolSummary = summarize(this.currentTurnCalls);
-    const note = this.openedGroups.size ? `opened ${[...this.openedGroups].join(", ")}` : null;
-    const hasAssistantContent = Boolean(body || this.currentTurnCalls.length || this.openedGroups.size);
+    const delegated = this.delegatedInTurn;
+
+    this.pendingUserText = "";
+    this.currentTurnText = "";
+    this.delegatedInTurn = false;
+
+    // When the turn delegated to `coordinator.send`, the backend agent already
+    // persisted the user prompt, tool calls, approvals, and full reply into the
+    // conversation checkpoint — avoid writing a duplicate voice turn.
+    if (delegated) {
+      if (this.coordinator) {
+        this.coordinator.endVoiceTurn(this.conversationId);
+      }
+      return;
+    }
 
     if (this.coordinator) {
-      if (!userText && !hasAssistantContent) {
+      if (!userText && !body) {
         this.coordinator.endVoiceTurn(this.conversationId);
         return;
       }
-      const toolCalls = this.currentTurnToolCalls.length ? [...this.currentTurnToolCalls] : undefined;
       const model = this.modelName;
-      const assistantText = hasAssistantContent ? body || "(Voice response)" : undefined;
       const coordinator = this.coordinator;
       const timestamp = new Date().toISOString();
       this.persist("turn via coordinator", () =>
         coordinator.appendVoiceTurn(this.conversationId, {
           ...(userText ? { userText } : {}),
-          ...(assistantText ? { assistantText } : {}),
-          ...(toolCalls ? { toolCalls } : {}),
+          ...(body ? { assistantText: body } : {}),
           source: "voice",
           model,
           screened: false,
           timestamp,
         }),
       );
-      if (hasAssistantContent) {
-        this.persist("turn event", async () => this.onEvent({ type: "turn_complete", agentText: body, toolSummary }));
+      if (body) {
+        this.persist("turn event", async () => this.onEvent({ type: "turn_complete", agentText: body, toolSummary: null }));
       }
-      this.pendingUserText = "";
-      this.currentTurnText = "";
-      this.currentTurnCalls = [];
-      this.currentTurnToolCalls = [];
-      this.openedGroups.clear();
       return;
     }
 
-    if (!hasAssistantContent) return;
+    if (!body) return;
     const at = new Date();
     this.persist("turn", () =>
-      appendAgentMessage(this.db, this.conversationId, body || "(Voice response)", { toolSummary, note }, at),
+      appendAgentMessage(this.db, this.conversationId, body, { toolSummary: null, note: null }, at),
     );
-    this.onEvent({ type: "turn_complete", agentText: body, toolSummary });
-    this.currentTurnText = "";
-    this.currentTurnCalls = [];
-    this.openedGroups.clear();
+    this.onEvent({ type: "turn_complete", agentText: body, toolSummary: null });
   }
 
   /**
@@ -778,11 +638,8 @@ export class AmphionLiveSession implements LiveVoiceSession {
     this.ready = false;
     this.working = false;
     this.pendingInputBytes = new Uint8Array(0);
-    for (const pending of this.pendingCalls.values()) {
-      pending.cancelled = true;
-      pending.abort.abort();
-    }
-    this.pendingCalls.clear();
+    this.clearActiveDelegation();
+    this.activeDelegationCount = 0;
     this.finishInteraction();
     try {
       if (this.ws && this.ws.readyState === WS_OPEN) {

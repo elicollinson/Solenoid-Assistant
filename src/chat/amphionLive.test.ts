@@ -191,6 +191,53 @@ describe("AmphionLiveSession", () => {
     expect(socket.sentText.map((s) => JSON.parse(s))).toContainEqual({ type: "session.end" });
   });
 
+  test("executes local sessionTools directly alongside delegate", async () => {
+    const socket = new FakeWebSocket();
+    const haCalls: Array<Record<string, unknown>> = [];
+    const session = new AmphionLiveSession({
+      db: {} as Db,
+      conversationId: "conv-sat",
+      config: loadRuntimeConfig({}),
+      onEvent: () => {},
+      createWebSocket: () => socket,
+      sessionTools: [
+        {
+          name: "ha_control_device",
+          description: "Control a light",
+          parameters: { type: "object", properties: { entity_id: { type: "string" } } },
+          execute: async (args) => {
+            haCalls.push(args);
+            return { entity_id: args.entity_id, action: "turn_on" };
+          },
+        },
+      ],
+    });
+
+    const internal = session as unknown as {
+      ws: AmphionWebSocketLike;
+      ready: boolean;
+      handleJsonEvent: (msg: Record<string, unknown>) => Promise<void>;
+    };
+    internal.ws = socket;
+    internal.ready = true;
+
+    await internal.handleJsonEvent({
+      type: "tool_call",
+      name: "ha_control_device",
+      arguments: { entity_id: "light.office", action: "turn_on" },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(haCalls).toEqual([{ entity_id: "light.office", action: "turn_on" }]);
+    expect(
+      socket.sentText
+        .map((s) => JSON.parse(s) as { type: string; role?: string; text?: string })
+        .some((m) => m.type === "input.text" && m.role === "tool" && m.text?.includes("result done ha_control_device:")),
+    ).toBe(true);
+
+    await session.close();
+  });
+
   test("buildAmphionInstructions keeps newest turns within AmphionLive's 12,000-char limit", () => {
     const base = "System prompt";
     const lines = ["User: oldest", "Assistant: middle", "User: newest"];

@@ -25,6 +25,15 @@ export const DEFAULT_AMPHIONLIVE_WS_URL = "wss://elis-mac-studio.tailde1d78.ts.n
 export const DEFAULT_AMPHIONLIVE_MODEL = "AmphionLive-1.0-4B-MLX-4bit";
 export const DEFAULT_AMPHIONLIVE_VOICE = "serena";
 export const DEFAULT_AMPHIONLIVE_OUTPUT_SAMPLE_RATE = 48_000;
+export const DEFAULT_HA_ALLOWED_DOMAINS = [
+  "light",
+  "switch",
+  "scene",
+  "climate",
+  "media_player",
+  "timer",
+  "fan",
+] as const;
 
 const VOICE_PROVIDERS = ["amphionlive", "gemini"] as const;
 export type VoiceProviderName = (typeof VOICE_PROVIDERS)[number];
@@ -117,6 +126,10 @@ const runtimeConfigSchema = z.object({
     (value) => (value === "" ? undefined : value),
     z.coerce.number().int().min(8_000).max(96_000).default(DEFAULT_AMPHIONLIVE_OUTPUT_SAMPLE_RATE),
   ),
+  HOME_ASSISTANT_BASE_URL: optionalEnvString,
+  HOME_ASSISTANT_TOKEN: optionalEnvString,
+  HOME_ASSISTANT_ALLOWED_DOMAINS: optionalEnvString,
+  VOICE_SATELLITE_TOKEN: optionalEnvString,
   GEMINI_API_KEY: optionalEnvString,
   /** Gemini API base URL, for a credential proxy; unset uses Google's. */
   GEMINI_BASE_URL: optionalEnvString,
@@ -207,6 +220,14 @@ export interface RuntimeConfig {
     voice: string;
     lang: string;
     outputSampleRate: number;
+  };
+  homeAssistant: {
+    baseUrl?: string;
+    token?: string;
+    allowedDomains: string[];
+  };
+  voiceSatellite: {
+    token?: string;
   };
   gemini: {
     apiKey?: string;
@@ -338,6 +359,20 @@ export function loadRuntimeConfig(
       voice: parsed.AMPHIONLIVE_VOICE,
       lang: parsed.AMPHIONLIVE_LANG,
       outputSampleRate: parsed.AMPHIONLIVE_OUTPUT_SAMPLE_RATE,
+    },
+    homeAssistant: {
+      ...(parsed.HOME_ASSISTANT_BASE_URL
+        ? { baseUrl: parsed.HOME_ASSISTANT_BASE_URL.replace(/\/+$/, "") }
+        : {}),
+      ...(parsed.HOME_ASSISTANT_TOKEN ? { token: parsed.HOME_ASSISTANT_TOKEN } : {}),
+      allowedDomains: parsed.HOME_ASSISTANT_ALLOWED_DOMAINS
+        ? parsed.HOME_ASSISTANT_ALLOWED_DOMAINS.split(",")
+            .map((d) => d.trim().toLowerCase())
+            .filter(Boolean)
+        : [...DEFAULT_HA_ALLOWED_DOMAINS],
+    },
+    voiceSatellite: {
+      ...(parsed.VOICE_SATELLITE_TOKEN ? { token: parsed.VOICE_SATELLITE_TOKEN } : {}),
     },
     gemini: {
       ...(parsed.GEMINI_API_KEY || process.env.GEMINI_API_KEY

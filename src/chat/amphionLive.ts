@@ -55,8 +55,21 @@ export interface AmphionWebSocketLike {
   close(code?: number, reason?: string): void;
 }
 
+export interface AmphionSessionTool {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  execute: (args: Record<string, unknown>) => Promise<unknown>;
+}
+
+const AMPHION_RESERVED_TOOL_NAMES = new Set(["delegate", "memory"]);
+
 export interface AmphionLiveSessionOptions extends GeminiLiveSessionOptions {
   createWebSocket?: (url: string) => AmphionWebSocketLike;
+  /** Optional compact local tools (e.g. Home Assistant controls) exposed alongside `delegate`. */
+  sessionTools?: AmphionSessionTool[];
+  /** Optional override for the voice frontend instruction note. */
+  voiceNote?: string;
 }
 
 const VOICE_DELEGATION_NOTE =
@@ -97,6 +110,13 @@ export class AmphionLiveSession implements LiveVoiceSession {
   private readonly coordinator?: SessionCoordinator;
   private readonly onEvent: (event: LiveVoiceEvent) => void;
   private readonly createWebSocket: (url: string) => AmphionWebSocketLike;
+  private readonly sessionToolsByName = new Map<string, AmphionSessionTool>();
+  private readonly sessionToolDeclarations: Array<{
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  }> = [];
+  private readonly voiceNote: string;
   private ws?: AmphionWebSocketLike;
   private closed = false;
   private ready = false;
@@ -124,6 +144,16 @@ export class AmphionLiveSession implements LiveVoiceSession {
     this.coordinator = options.coordinator;
     this.onEvent = options.onEvent;
     this.createWebSocket = options.createWebSocket ?? ((url) => new WebSocket(url) as unknown as AmphionWebSocketLike);
+    this.voiceNote = options.voiceNote ?? VOICE_DELEGATION_NOTE;
+    for (const tool of options.sessionTools ?? []) {
+      if (AMPHION_RESERVED_TOOL_NAMES.has(tool.name) || this.sessionToolsByName.has(tool.name)) continue;
+      this.sessionToolsByName.set(tool.name, tool);
+      this.sessionToolDeclarations.push({
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+      });
+    }
   }
 
   get isClosed(): boolean {
@@ -157,7 +187,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
     // (`open_tool_group`, `workflows_run`, etc.) that belong to the backend
     // Inkling agent and confuse the 4B frontend. Keep `base_prompt: true` so
     // AmphionLive retains its LoRA training prompt for emitting `delegate`.
-    const baseInstructions = `${VOICE_DELEGATION_NOTE}\n\n${today()}`;
+    const baseInstructions = `${this.voiceNote}\n\n${today()}`;
     const instructions = buildAmphionInstructions(baseInstructions, historyLines);
 
     await markConversationVoiceInvoked(this.db, this.conversationId, model);
@@ -209,6 +239,9 @@ export class AmphionLiveSession implements LiveVoiceSession {
               voice,
               instructions,
               base_prompt: true,
+              ...(this.sessionToolDeclarations.length > 0
+                ? { session_tools: this.sessionToolDeclarations }
+                : {}),
               show_prompt: true,
             }),
           );
@@ -413,6 +446,12 @@ export class AmphionLiveSession implements LiveVoiceSession {
   }
 
   private async handleToolCall(name: string, args: Record<string, unknown>): Promise<void> {
+    const localTool = this.sessionToolsByName.get(name);
+    if (localTool) {
+      await this.runLocalSessionTool(localTool, args);
+      return;
+    }
+
     if (name !== "delegate") {
       this.sendToolMessage(`result failed ${name}: unsupported tool — use delegate for all tasks and memory requests.`);
       return;
@@ -444,6 +483,35 @@ export class AmphionLiveSession implements LiveVoiceSession {
     }
 
     await this.runDelegatedTurn(text);
+  }
+
+  private async runLocalSessionTool(
+    tool: AmphionSessionTool,
+    args: Record<string, unknown>,
+  ): Promise<void> {
+    let ok = true;
+    let result: unknown;
+    try {
+      result = await tool.execute(args);
+    } catch (err) {
+      ok = false;
+      result = { error: err instanceof Error ? err.message : String(err) };
+    }
+    const serialized = typeof result === "string" ? result : JSON.stringify(result);
+    const toolText = `${ok ? "result done" : "result failed"} ${tool.name}: ${serialized}`;
+    void withTraceSession(this.conversationId, () =>
+      withSpanKind(
+        "TOOL",
+        `amphionlive.tool.${tool.name}`,
+        {
+          [SemanticConventions.TOOL_NAME]: tool.name,
+          [SemanticConventions.INPUT_VALUE]: safeJson(args),
+          [SemanticConventions.OUTPUT_VALUE]: toolText,
+        },
+        async () => {},
+      ),
+    );
+    this.sendToolMessage(toolText);
   }
 
   private clearActiveDelegation(): void {
@@ -640,8 +708,23 @@ export class AmphionLiveSession implements LiveVoiceSession {
     if (this.closed || !this.ready || !this.ws || this.ws.readyState !== WS_OPEN) return;
     try {
       const incoming = Buffer.from(base64Pcm, "base64");
-      if (incoming.byteLength === 0) return;
+      this.sendAudioBytes(incoming);
+    } catch (err) {
+      log.warn("Failed to decode base64 audio frame for AmphionLive", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
 
+  /**
+   * Accepts raw 16 kHz mono PCM16 bytes (e.g. from `/api/voice/satellite`),
+   * buffers into exact 80 ms (2,560-byte) frames, and sends raw binary frames
+   * to AmphionLive.
+   */
+  sendAudioBytes(incoming: Uint8Array): void {
+    if (this.closed || !this.ready || !this.ws || this.ws.readyState !== WS_OPEN) return;
+    if (incoming.byteLength === 0) return;
+    try {
       const merged = new Uint8Array(this.pendingInputBytes.byteLength + incoming.byteLength);
       merged.set(this.pendingInputBytes, 0);
       merged.set(incoming, this.pendingInputBytes.byteLength);

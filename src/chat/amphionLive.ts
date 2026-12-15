@@ -26,6 +26,10 @@ import { GeminiLiveSession, type GeminiLiveEvent, type GeminiLiveSessionOptions 
 export const AMPHION_INPUT_SAMPLE_RATE = 16_000;
 export const AMPHION_FRAME_MS = 80;
 export const AMPHION_FRAME_BYTES = (AMPHION_INPUT_SAMPLE_RATE * AMPHION_FRAME_MS * 2) / 1000; // 2560
+/** AmphionLive's `layout.py` enforces `len(instructions) <= 12000`. */
+export const AMPHION_MAX_INSTRUCTIONS_CHARS = 12_000;
+/** Reserved contract tool names in AmphionLive's `frontend_contract.json`. */
+const AMPHION_RESERVED_TOOL_NAMES = new Set(["delegate", "memory"]);
 
 export type LiveVoiceEvent = GeminiLiveEvent;
 
@@ -112,6 +116,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
   private closed = false;
   private ready = false;
   private working = false;
+  private negotiatedOutputSampleRate?: number;
   private pendingInputBytes: Uint8Array = new Uint8Array(0);
   private readonly toolsByName = new Map<string, ExecutableTool>();
   private readonly declarations: AmphionToolDeclaration[] = [];
@@ -150,13 +155,20 @@ export class AmphionLiveSession implements LiveVoiceSession {
   }
 
   private get outputSampleRate(): number {
-    return this.config.amphionlive.outputSampleRate || DEFAULT_AMPHIONLIVE_OUTPUT_SAMPLE_RATE;
+    return this.negotiatedOutputSampleRate ?? (this.config.amphionlive.outputSampleRate || DEFAULT_AMPHIONLIVE_OUTPUT_SAMPLE_RATE);
   }
 
   private initTools(): void {
     const context: ToolGroupContext = { db: this.db };
     const groups = buildToolGroups(context, Object.keys(TOOL_GROUP_CATALOG), { trust: "full" });
     const belt = new ToolBelt(groups);
+    const seen = new Set<string>();
+
+    const registerDeclaration = (name: string, description: string, parameters: Record<string, unknown>) => {
+      if (AMPHION_RESERVED_TOOL_NAMES.has(name) || seen.has(name)) return;
+      seen.add(name);
+      this.declarations.push({ name, description, parameters });
+    };
 
     for (const group of groups) {
       const loader = loaderName(group.name);
@@ -169,11 +181,11 @@ export class AmphionLiveSession implements LiveVoiceSession {
         execute: async () => belt.briefingFor(group.name),
       });
 
-      this.declarations.push({
-        name: loader,
-        description: `Load schema, tools and instructions for the ${group.name} group: ${group.summary}`,
-        parameters: { type: "object", properties: {} },
-      });
+      registerDeclaration(
+        loader,
+        `Load schema, tools and instructions for the ${group.name} group: ${group.summary}`,
+        { type: "object", properties: {} },
+      );
 
       for (const tool of group.tools) {
         const func = tool.definition.function;
@@ -185,11 +197,11 @@ export class AmphionLiveSession implements LiveVoiceSession {
           execute: async (args: unknown) => tool.execute(args as never),
         });
 
-        this.declarations.push({
-          name: func.name,
-          description: func.description ?? func.name,
-          parameters: (func.parameters as Record<string, unknown> | undefined) ?? { type: "object", properties: {} },
-        });
+        registerDeclaration(
+          func.name,
+          func.description ?? func.name,
+          (func.parameters as Record<string, unknown> | undefined) ?? { type: "object", properties: {} },
+        );
       }
     }
   }
@@ -209,10 +221,8 @@ export class AmphionLiveSession implements LiveVoiceSession {
         return `${speaker}: ${text}`;
       });
 
-    const historyBlock = historyLines.length
-      ? `\n\nRecent conversation transcript:\n${historyLines.join("\n")}`
-      : "";
-    const systemPrompt = `${chatSystemPrompt()}\n\n${VOICE_APPROVAL_NOTE}\n\n${today()}${historyBlock}`;
+    const baseInstructions = `${chatSystemPrompt()}\n\n${VOICE_APPROVAL_NOTE}\n\n${today()}`;
+    const instructions = buildAmphionInstructions(baseInstructions, historyLines);
 
     await markConversationVoiceInvoked(this.db, this.conversationId, model);
 
@@ -246,15 +256,28 @@ export class AmphionLiveSession implements LiveVoiceSession {
           }
           return;
         }
-        log.info("AmphionLive WebSocket opened", { conversationId: this.conversationId, wsUrl, voice });
+        log.info("AmphionLive WebSocket opened", {
+          conversationId: this.conversationId,
+          wsUrl,
+          voice,
+          toolCount: this.declarations.length,
+          instructionsChars: instructions.length,
+        });
         try {
+          // `server.py` requires `mode: "delegation"` to render a tools block,
+          // `instructions` (<= 12,000 chars), `prompt_language`, and `session_tools`.
+          // `without_tools` removes AmphionLive's built-in `delegate`/`memory` tools.
           ws.send(
             JSON.stringify({
               type: "session.start",
+              mode: "delegation",
+              prompt_language: lang,
               voice,
-              lang,
-              system_prompt: systemPrompt,
-              tools: this.declarations,
+              instructions,
+              base_prompt: false,
+              session_tools: this.declarations,
+              without_tools: ["delegate", "memory"],
+              show_prompt: true,
             }),
           );
         } catch (err) {
@@ -277,7 +300,18 @@ export class AmphionLiveSession implements LiveVoiceSession {
 
           if (parsed.type === "session.ready") {
             this.ready = true;
+            if (typeof parsed.output_sample_rate === "number" && parsed.output_sample_rate > 0) {
+              this.negotiatedOutputSampleRate = parsed.output_sample_rate;
+            }
             const serverModel = typeof parsed.model === "string" && parsed.model ? parsed.model : model;
+            const loadedTools = Array.isArray(parsed.tools) ? parsed.tools.length : undefined;
+            log.info("AmphionLive session ready", {
+              conversationId: this.conversationId,
+              mode: typeof parsed.mode === "string" ? parsed.mode : "delegation",
+              model: serverModel,
+              outputSampleRate: this.outputSampleRate,
+              loadedTools,
+            });
             this.onEvent({
               type: "ready",
               model: serverModel,
@@ -502,13 +536,16 @@ export class AmphionLiveSession implements LiveVoiceSession {
 
       if (pending.cancelled) return;
       if (this.ws && this.ws.readyState === WS_OPEN) {
+        // `server.py` ingests tool responses via `input.text` with `role: "tool"`.
+        // Prefixing with "result done" / "result failed" triggers `thinker.py`'s
+        // immediate spoken reply wake-up (`result_wait_frames = 0`).
+        const serialized = typeof result === "string" ? result : JSON.stringify(result);
+        const prefix = ok ? "result done" : "result failed";
         this.ws.send(
           JSON.stringify({
-            type: "tool_result",
-            id,
-            name,
-            ok,
-            result: typeof result === "object" && result !== null ? result : { output: String(result) },
+            type: "input.text",
+            role: "tool",
+            text: `${prefix} ${name}: ${serialized}`,
           }),
         );
       }
@@ -707,7 +744,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
         this.persist("user turn", () => appendUserMessage(this.db, this.conversationId, text, at));
       }
       this.onEvent({ type: "user_text", text });
-      this.ws.send(JSON.stringify({ type: "user.text", text }));
+      this.ws.send(JSON.stringify({ type: "input.text", role: "user", text }));
     } catch (err) {
       log.warn("Failed to send text to AmphionLive", {
         error: err instanceof Error ? err.message : String(err),
@@ -749,7 +786,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
     this.finishInteraction();
     try {
       if (this.ws && this.ws.readyState === WS_OPEN) {
-        this.ws.send(JSON.stringify({ type: "session.stop" }));
+        this.ws.send(JSON.stringify({ type: "session.end" }));
       }
       this.ws?.close();
     } catch {
@@ -757,6 +794,36 @@ export class AmphionLiveSession implements LiveVoiceSession {
     }
     this.ws = undefined;
   }
+}
+
+/**
+ * Combines base instructions with the newest conversation turns while staying
+ * within AmphionLive's 12,000-character `instructions` limit.
+ */
+export function buildAmphionInstructions(
+  baseInstructions: string,
+  historyLines: string[],
+  maxChars: number = AMPHION_MAX_INSTRUCTIONS_CHARS,
+): string {
+  const base = baseInstructions.trim();
+  if (base.length >= maxChars) return base.slice(0, maxChars);
+  if (historyLines.length === 0) return base;
+
+  const header = "\n\nRecent conversation transcript:\n";
+  const remaining = maxChars - base.length - header.length;
+  if (remaining <= 0) return base;
+
+  const kept: string[] = [];
+  let used = 0;
+  for (let i = historyLines.length - 1; i >= 0; i--) {
+    const line = historyLines[i]!;
+    const cost = line.length + (kept.length > 0 ? 1 : 0);
+    if (used + cost > remaining) break;
+    kept.unshift(line);
+    used += cost;
+  }
+
+  return kept.length > 0 ? `${base}${header}${kept.join("\n")}` : base;
 }
 
 function parseToolArgs(raw: unknown): Record<string, unknown> {

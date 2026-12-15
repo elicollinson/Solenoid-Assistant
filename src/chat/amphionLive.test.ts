@@ -3,7 +3,9 @@ import { loadRuntimeConfig } from "../core/config";
 import type { Db } from "../db";
 import {
   AMPHION_FRAME_BYTES,
+  AMPHION_MAX_INSTRUCTIONS_CHARS,
   AmphionLiveSession,
+  buildAmphionInstructions,
   createLiveVoiceSession,
   type AmphionWebSocketLike,
   type LiveVoiceEvent,
@@ -85,6 +87,8 @@ describe("AmphionLiveSession", () => {
         appendedTurns.push(turn);
       },
       endVoiceTurn: () => {},
+      voiceToolStart: () => {},
+      voiceToolEnd: () => {},
     } as unknown as import("./coordinator").SessionCoordinator;
 
     const session = new AmphionLiveSession({
@@ -136,6 +140,23 @@ describe("AmphionLiveSession", () => {
     expect(events).toContainEqual({ type: "text", text: "Turning on the lights." });
     expect(events).toContainEqual({ type: "interrupted" });
 
+    // User text sends `input.text` with role: "user"
+    session.sendText("Hello there");
+    expect(socket.sentText.map((s) => JSON.parse(s))).toContainEqual({
+      type: "input.text",
+      role: "user",
+      text: "Hello there",
+    });
+
+    // Unregistered tool call returns `input.text` with role: "tool" and "result failed" prefix
+    await internal.handleJsonEvent({ type: "tool_call", name: "nonexistent_tool", arguments: {} });
+    await new Promise((r) => setTimeout(r, 10));
+    const toolResultMsg = socket.sentText
+      .map((s) => JSON.parse(s) as { type: string; role?: string; text?: string })
+      .find((m) => m.type === "input.text" && m.role === "tool");
+    expect(toolResultMsg).toBeDefined();
+    expect(toolResultMsg!.text).toContain("result failed nonexistent_tool:");
+
     // Thinking toggles are rejected cleanly on AmphionLive
     await session.setExtendedThinking(false);
     await session.setThinkingLevel("low");
@@ -143,6 +164,20 @@ describe("AmphionLiveSession", () => {
 
     await session.close();
     expect(socket.closed).toBe(true);
-    expect(socket.sentText.map((s) => JSON.parse(s))).toContainEqual({ type: "session.stop" });
+    expect(socket.sentText.map((s) => JSON.parse(s))).toContainEqual({ type: "session.end" });
+  });
+
+  test("buildAmphionInstructions keeps newest turns within AmphionLive's 12,000-char limit", () => {
+    const base = "System prompt";
+    const lines = ["User: oldest", "Assistant: middle", "User: newest"];
+    const full = buildAmphionInstructions(base, lines, AMPHION_MAX_INSTRUCTIONS_CHARS);
+    expect(full).toContain("User: oldest");
+    expect(full).toContain("User: newest");
+    expect(full.length).toBeLessThanOrEqual(AMPHION_MAX_INSTRUCTIONS_CHARS);
+
+    const tight = buildAmphionInstructions(base, lines, 70);
+    expect(tight.length).toBeLessThanOrEqual(70);
+    expect(tight).toContain("User: newest");
+    expect(tight).not.toContain("User: oldest");
   });
 });

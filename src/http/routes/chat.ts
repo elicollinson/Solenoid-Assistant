@@ -454,19 +454,37 @@ export function createChatRoutes(
         conversationId: t.Optional(t.String()),
         audio: t.Optional(t.String()),
       }),
+      beforeHandle({ headers, set }) {
+        const expectedToken = loadRuntimeConfig().voiceSatellite.token;
+        if (!expectedToken) {
+          set.status = 503;
+          return { error: "Voice satellite is disabled (VOICE_SATELLITE_TOKEN is not set)" };
+        }
+        const authHeader = headers.authorization ?? "";
+        const provided = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+        const a = Buffer.from(provided);
+        const b = Buffer.from(expectedToken);
+        if (a.length !== b.length || !timingSafeEqual(a, b)) {
+          set.status = 401;
+          return { error: "Unauthorized satellite token" };
+        }
+      },
       async open(ws) {
         const runtime = loadRuntimeConfig();
         const expectedToken = runtime.voiceSatellite.token;
-        if (expectedToken) {
-          const authHeader = ws.data.headers?.authorization ?? "";
-          const provided = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-          const a = Buffer.from(provided);
-          const b = Buffer.from(expectedToken);
-          if (a.length !== b.length || !timingSafeEqual(a, b)) {
-            ws.send(JSON.stringify({ type: "error", message: "Unauthorized satellite token" }));
-            ws.close();
-            return;
-          }
+        if (!expectedToken) {
+          ws.send(JSON.stringify({ type: "error", message: "Voice satellite is disabled (VOICE_SATELLITE_TOKEN is not set)" }));
+          ws.close();
+          return;
+        }
+        const authHeader = ws.data.headers?.authorization ?? "";
+        const provided = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+        const a = Buffer.from(provided);
+        const b = Buffer.from(expectedToken);
+        if (a.length !== b.length || !timingSafeEqual(a, b)) {
+          ws.send(JSON.stringify({ type: "error", message: "Unauthorized satellite token" }));
+          ws.close();
+          return;
         }
 
         const db = resolveDb();

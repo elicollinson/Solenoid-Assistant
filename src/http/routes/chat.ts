@@ -453,15 +453,13 @@ export function createChatRoutes(
         room: t.Optional(t.String()),
         conversationId: t.Optional(t.String()),
         audio: t.Optional(t.String()),
-        token: t.Optional(t.String()),
       }),
       async open(ws) {
         const runtime = loadRuntimeConfig();
         const expectedToken = runtime.voiceSatellite.token;
         if (expectedToken) {
           const authHeader = ws.data.headers?.authorization ?? "";
-          const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-          const provided = bearer || (ws.data.query.token ?? "");
+          const provided = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
           const a = Buffer.from(provided);
           const b = Buffer.from(expectedToken);
           if (a.length !== b.length || !timingSafeEqual(a, b)) {

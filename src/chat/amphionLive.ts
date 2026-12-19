@@ -1111,8 +1111,8 @@ function parseToolArgs(raw: unknown): Record<string, unknown> {
 }
 
 /**
- * Selects the configured live voice session backend (`amphionlive` by default,
- * or `gemini` when `VOICE_PROVIDER=gemini`).
+ * Selects the configured live voice session backend (`gemini` by default,
+ * or `amphionlive` when `VOICE_PROVIDER=amphionlive`).
  */
 export function createLiveVoiceSession(options: AmphionLiveSessionOptions): LiveVoiceSession {
   const config = options.config ?? loadRuntimeConfig();

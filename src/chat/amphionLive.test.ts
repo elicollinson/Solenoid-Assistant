@@ -46,23 +46,23 @@ class FakeWebSocket implements AmphionWebSocketLike {
 }
 
 describe("AmphionLiveSession", () => {
-  test("createLiveVoiceSession defaults to AmphionLive and falls back to Gemini when configured", () => {
+  test("createLiveVoiceSession defaults to Gemini Live and uses AmphionLive when configured", () => {
     const fakeDb = {} as Db;
-    const amphion = createLiveVoiceSession({
+    const gemini = createLiveVoiceSession({
       db: fakeDb,
       conversationId: "conv-1",
       config: loadRuntimeConfig({}),
       onEvent: () => {},
     });
-    expect(amphion).toBeInstanceOf(AmphionLiveSession);
+    expect(gemini).toBeInstanceOf(GeminiLiveSession);
 
-    const gemini = createLiveVoiceSession({
+    const amphion = createLiveVoiceSession({
       db: fakeDb,
       conversationId: "conv-1",
-      config: loadRuntimeConfig({ VOICE_PROVIDER: "gemini" }),
+      config: loadRuntimeConfig({ VOICE_PROVIDER: "amphionlive" }),
       onEvent: () => {},
     });
-    expect(gemini).toBeInstanceOf(GeminiLiveSession);
+    expect(amphion).toBeInstanceOf(AmphionLiveSession);
   });
 
   test("buffers 16 kHz PCM into 80 ms binary frames, handles yield, and delegates tasks to SessionCoordinator", async () => {

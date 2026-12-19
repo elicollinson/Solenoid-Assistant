@@ -114,9 +114,11 @@ const runtimeConfigSchema = z.object({
    *  is the bridge, and its allowlist is GET /accounts. Unset means the
    *  finance sync is off and the finance tools read an empty snapshot. */
   SIMPLEFIN_BASE_URL: optionalEnvString,
+  // Gemini Live unless a deployment asks for AmphionLive. The Echo satellite
+  // endpoint (`/api/voice/satellite`) is AmphionLive either way.
   VOICE_PROVIDER: z.preprocess(
     (value) => (value === "" ? undefined : value),
-    z.enum(VOICE_PROVIDERS).default("amphionlive"),
+    z.enum(VOICE_PROVIDERS).default("gemini"),
   ),
   AMPHIONLIVE_WS_URL: optionalEnvString.default(DEFAULT_AMPHIONLIVE_WS_URL),
   AMPHIONLIVE_MODEL: optionalEnvString.default(DEFAULT_AMPHIONLIVE_MODEL),

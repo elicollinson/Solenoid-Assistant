@@ -22,9 +22,9 @@ describe("where it listens", () => {
 });
 
 describe("loadRuntimeConfig", () => {
-  test("defaults voice provider to AmphionLive on the Mac Studio tailnet", () => {
+  test("defaults voice provider to Gemini Live; AmphionLive on the Mac Studio tailnet is opt-in", () => {
     const config = loadRuntimeConfig({});
-    expect(config.voiceProvider).toBe("amphionlive");
+    expect(config.voiceProvider).toBe("gemini");
     expect(config.amphionlive).toEqual({
       wsUrl: "wss://elis-mac-studio.tailde1d78.ts.net:8443/ws/amphionlive",
       model: "AmphionLive-1.0-4B-MLX-4bit",
@@ -32,8 +32,8 @@ describe("loadRuntimeConfig", () => {
       lang: "en",
       outputSampleRate: 48_000,
     });
-    expect(loadRuntimeConfig({ VOICE_PROVIDER: "gemini" }).voiceProvider).toBe("gemini");
-    expect(loadRuntimeConfig({ VOICE_PROVIDER: "" }).voiceProvider).toBe("amphionlive");
+    expect(loadRuntimeConfig({ VOICE_PROVIDER: "amphionlive" }).voiceProvider).toBe("amphionlive");
+    expect(loadRuntimeConfig({ VOICE_PROVIDER: "" }).voiceProvider).toBe("gemini");
     expect(() => loadRuntimeConfig({ VOICE_PROVIDER: "unknown" })).toThrow();
     expect(loadRuntimeConfig({ AMPHIONLIVE_VOICE: "ryan", AMPHIONLIVE_OUTPUT_SAMPLE_RATE: "24000" }).amphionlive).toMatchObject({
       voice: "ryan",

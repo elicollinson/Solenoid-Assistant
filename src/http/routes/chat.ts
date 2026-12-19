@@ -34,7 +34,7 @@ import {
   type LiveVoiceEvent,
   type LiveVoiceSession,
 } from "../../chat/amphionLive";
-import { GeminiLiveSession } from "../../chat/geminiLive";
+import { GeminiLiveSession, createWavHeader } from "../../chat/geminiLive";
 import { newPcmCarry, upsamplePcm16 } from "../../chat/pcm";
 import { buildHomeAssistantVoiceTools } from "../../chat/homeAssistantVoiceTools";
 import { TOOL_GROUP_CATALOG, buildToolGroups } from "../../tools/groups";
@@ -47,6 +47,40 @@ const SATELLITE_SPEAKER_RATE = 48_000;
  * later end of reply to close on.
  */
 const END_AFTER_GOODBYE_MS = 8_000;
+
+/** A satellite's mic stream: mono PCM16 at this rate (EchoMuse's 80 ms `em_wire.CHUNK_BYTES` frames). */
+const SATELLITE_MIC_RATE = 16_000;
+/** EchoMuse ends a session at ten minutes; a capture holds no more than that. */
+const CAPTURE_MAX_BYTES = SATELLITE_MIC_RATE * 2 * 600;
+
+/**
+ * Debug capture of a satellite's mic audio as it was handed to the voice
+ * model: the latest session's, and only while switched on. A request the model
+ * mis-heard can then be measured and replayed instead of spoken again.
+ */
+// ponytail: one session, in memory, off again after a restart. A file store if a capture has to outlive a deploy.
+export const satelliteCapture = {
+  on: false,
+  conversationId: "",
+  chunks: [] as Buffer[],
+  bytes: 0,
+  /** Start over for a new session; with nothing to name, just discard. */
+  begin(conversationId = ""): void {
+    this.conversationId = conversationId;
+    this.chunks = [];
+    this.bytes = 0;
+  },
+  add(pcm: Uint8Array): void {
+    if (!this.on || this.bytes + pcm.byteLength > CAPTURE_MAX_BYTES) return;
+    this.chunks.push(Buffer.from(pcm)); // a copy: the socket's buffer is not ours to keep
+    this.bytes += pcm.byteLength;
+  },
+  wav(): Buffer | null {
+    if (!this.bytes) return null;
+    const header = createWavHeader(this.bytes, { numChannels: 1, sampleRate: SATELLITE_MIC_RATE, bitsPerSample: 16 });
+    return Buffer.concat([header, ...this.chunks]);
+  },
+};
 
 // ponytail: a fixed English phrase list on short utterances. If it misfires or misses, classify the utterance instead.
 const END_REQUEST = /\b(good ?bye|bye bye|stop listening|end (the |this |our )?(conversation|session|chat|call))\b/i;
@@ -467,6 +501,32 @@ export function createChatRoutes(
         void liveSession?.close();
       },
     })
+    .post(
+      "/api/voice/satellite/capture",
+      ({ body }) => {
+        satelliteCapture.on = body.on;
+        if (!body.on) satelliteCapture.begin();
+        return { on: satelliteCapture.on };
+      },
+      {
+        body: t.Object({ on: t.Boolean() }),
+        detail: { summary: "Switch the debug capture of satellite mic audio on or off; off discards it" },
+      },
+    )
+    .get(
+      "/api/voice/satellite/capture",
+      ({ set }) => {
+        const wav = satelliteCapture.wav();
+        if (!wav) {
+          set.status = 404;
+          return { error: "No satellite audio has been captured", on: satelliteCapture.on };
+        }
+        return new Response(new Uint8Array(wav), {
+          headers: { "content-type": "audio/wav", "x-conversation-id": satelliteCapture.conversationId },
+        });
+      },
+      { detail: { summary: "The latest captured satellite session's mic audio, as a WAV file" } },
+    )
     /**
      * Home Assistant / EchoMuse voice satellite WebSocket endpoint, on the
      * configured voice provider. Gemini Live uses Solenoid's tools itself and
@@ -528,6 +588,7 @@ export function createChatRoutes(
             ? requestedId
             : await blankConversation(db);
         const room = ws.data.query.room?.trim();
+        if (satelliteCapture.on) satelliteCapture.begin(conversationId);
         const binaryAudioOut = ws.data.query.audio !== "base64";
         const haTools = buildHomeAssistantVoiceTools(runtime.homeAssistant);
         const gemini = runtime.voiceProvider === "gemini";
@@ -658,6 +719,7 @@ export function createChatRoutes(
         // Raw binary 16 kHz mono PCM16 from EchoMuse / voice satellite. Both
         // providers take that rate; AmphionLive wants it in exact 80 ms frames.
         const feed = (bytes: Uint8Array) => {
+          satelliteCapture.add(bytes);
           if (liveSession instanceof AmphionLiveSession) liveSession.sendAudioBytes(bytes);
           else liveSession.sendAudio(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64"));
         };
@@ -675,6 +737,7 @@ export function createChatRoutes(
           if (payload && typeof payload === "object") {
             const data = payload as { type?: string; data?: string; text?: string; id?: string };
             if (data.type === "audio" && typeof data.data === "string") {
+              satelliteCapture.add(Buffer.from(data.data, "base64"));
               liveSession.sendAudio(data.data);
             } else if (data.type === "text" && typeof data.text === "string") {
               liveSession.sendText(data.text);

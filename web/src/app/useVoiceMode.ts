@@ -268,6 +268,9 @@ export function useVoiceMode({ conversationId, onTurnComplete, ensureConversatio
             // User interrupted the model: cut off playback
             stopAudioPlayback();
             setIsSpeaking(false);
+          } else if (msg.type === "notice") {
+            // Something to see on screen; the session carries on.
+            setError(msg.message ?? null);
           } else if (msg.type === "interaction_status") {
             setIsWorking(Boolean(msg.working));
           } else if (msg.type === "audio_turn_complete") {

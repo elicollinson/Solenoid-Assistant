@@ -14,7 +14,7 @@ import {
   startConversation,
 } from "../../db/mutations/chat";
 import type { ChatAgent } from "../../agents/chat";
-import { SessionCoordinator, type AnswerDecisionResult } from "../../chat/coordinator";
+import { SessionCoordinator, type AnswerDecisionResult, type TurnOutcome } from "../../chat/coordinator";
 import { NotWaitingError } from "../../chat/session";
 import type { ChatEvent, LiveTurnSnapshot } from "../../shared/chat";
 import { createChatRoutes } from "./chat";
@@ -91,10 +91,10 @@ class FakeSessionCoordinator extends SessionCoordinator {
   override async send(
     conversationId: string,
     text: string,
-  ): Promise<{ turnId: string }> {
+  ): Promise<{ turnId: string; done: Promise<TurnOutcome> }> {
     this.sendCalls.push({ conversationId, text });
     const turnId = `turn-${++this.turnSeq}`;
-    return { turnId };
+    return { turnId, done: Promise.resolve({ type: "message", body: "" }) };
   }
 
   override async cancel(conversationId: string): Promise<boolean> {

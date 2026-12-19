@@ -18,7 +18,7 @@ import {
   withTraceSession,
 } from "../core/tracing";
 import type { ChatEvent } from "../shared/chat";
-import type { SessionCoordinator } from "./coordinator";
+import type { SessionCoordinator, TurnOutcome } from "./coordinator";
 import { GeminiLiveSession, type GeminiLiveEvent, type GeminiLiveSessionOptions } from "./geminiLive";
 
 /**
@@ -49,7 +49,9 @@ export type LiveVoiceEvent =
   | GeminiLiveEvent
   | (Extract<GeminiLiveEvent, { type: "ready" }> & { playbackFeedback: true })
   | { type: "reply_started" }
-  | { type: "audio_end"; id: string };
+  | { type: "audio_end"; id: string }
+  /** Something the person should see on screen; the session carries on. */
+  | { type: "notice"; message: string };
 
 export interface LiveVoiceSession {
   readonly isClosed: boolean;
@@ -106,6 +108,14 @@ const VOICE_DELEGATION_NOTE =
   "and speak a concise answer when `result done` arrives. Never claim a change was made until `result done` confirms it. " +
   "Use `kind: \"interrupt\"` if the user corrects or replaces a running request, and `kind: \"cancel\"` if they ask to stop it.";
 
+/** Shown on screen when AmphionLive drops a tool call the voice model was writing. */
+const DROPPED_CALL_SCREEN_NOTICE =
+  "The voice model tried to hand that off and the request was dropped. Say it again, a little shorter.";
+/** Told to the voice model after two drops in a row, in the notice format it was trained on. */
+const DROPPED_CALL_VOICE_NOTICE =
+  "result failed\nThe hand-off did not go through and nothing is running. " +
+  "Tell the user it did not go through, and ask them to say it again in one short sentence.";
+
 const WS_OPEN = 1;
 
 function toUint8Array(data: unknown): Uint8Array | null {
@@ -154,13 +164,20 @@ export class AmphionLiveSession implements LiveVoiceSession {
   private currentTurnText = "";
   private delegatedInTurn = false;
   private yieldedInTurn = false;
-  private activeDelegationUnsubscribe?: () => void;
-  private activeDelegationCount = 0;
+  /**
+   * What the voice model started and is still owed an answer for, oldest
+   * first: backend turns it delegated and session tools it called. `silent`
+   * ones were cancelled or replaced and settle without a word to the model.
+   */
+  private readonly inFlight = new Map<number, { delegate: boolean; silent: boolean }>();
+  private rejectedInARow = 0;
   private pendingVoiceWrites: Promise<void> | null = null;
+  /** A reply is being spoken: from its reply.started (or first text) to its reply.done. */
+  private replyOpen = false;
+  /** Numbers the entries of `inFlight`, and ties a delegation's journal lines together. */
+  private delegationSeq = 0;
   // Journal bookkeeping only: nothing below decides what the session does.
   private journalSeq = 0;
-  private delegationSeq = 0;
-  private replyOpen = false;
   private replyAudioChunks = 0;
   private replyAudioBytes = 0;
   private audioOutsideReply = 0;
@@ -227,9 +244,50 @@ export class AmphionLiveSession implements LiveVoiceSession {
     }
   }
 
-  /** Call before assigning `working`: a line only when the value really changes. */
-  private journalWorking(next: boolean, reason: string): void {
-    if (this.working !== next) this.journal("state", "working", { working: next, reason });
+  /**
+   * Working means a reply is being spoken or something the voice model
+   * started is still running. Derived from those two facts and nothing else,
+   * and said to the client only when it changes.
+   */
+  private updateWorking(reason: string): void {
+    const next = !this.closed && (this.replyOpen || this.inFlight.size > 0);
+    if (next === this.working) return;
+    this.journal("state", "working", { working: next, reason });
+    this.working = next;
+    this.onEvent({ type: "interaction_status", working: next });
+  }
+
+  /** The voice model started something it is owed an answer for. */
+  private begin(delegate: boolean): number {
+    const n = ++this.delegationSeq;
+    this.inFlight.set(n, { delegate, silent: false });
+    this.updateWorking(delegate ? "delegation" : "tool");
+    return n;
+  }
+
+  private end(n: number): void {
+    this.inFlight.delete(n);
+    this.updateWorking("settled");
+  }
+
+  /** Delegations still in flight settle without telling the voice model: cancelled or replaced. */
+  private silenceDelegations(): number {
+    let silenced = 0;
+    for (const work of this.inFlight.values()) {
+      if (work.delegate && !work.silent) {
+        work.silent = true;
+        silenced++;
+      }
+    }
+    return silenced;
+  }
+
+  /** The delegation whose backend turn is running now: turns run in the order they were sent. */
+  private runningDelegation(): number | undefined {
+    for (const [n, work] of this.inFlight) {
+      if (work.delegate && !work.silent) return n;
+    }
+    return undefined;
   }
 
   async start(): Promise<void> {
@@ -456,10 +514,8 @@ export class AmphionLiveSession implements LiveVoiceSession {
       this.replyAudioBytes = 0;
       this.audioOutsideReply = 0;
       this.flushUserTranscript();
-      this.journalWorking(true, "reply.started");
-      this.working = true;
       this.onEvent({ type: "reply_started" });
-      this.onEvent({ type: "interaction_status", working: true });
+      this.updateWorking("reply.started");
       return;
     }
 
@@ -471,10 +527,10 @@ export class AmphionLiveSession implements LiveVoiceSession {
             ? msg.delta
             : "";
       if (chunk) {
-        if (!this.working) {
-          this.journalWorking(true, "reply.text");
-          this.working = true;
-          this.onEvent({ type: "interaction_status", working: true });
+        if (!this.replyOpen) {
+          // Text with no reply.started before it still opens the reply.
+          this.replyOpen = true;
+          this.updateWorking("reply.text");
         }
         this.currentTurnText += chunk;
         this.onEvent({ type: "text", text: chunk });
@@ -502,9 +558,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
         typeof args.text === "string" ? args.text : safeJson(args),
       );
       if (!name) return;
-      this.journalWorking(true, "tool_call");
-      this.working = true;
-      this.onEvent({ type: "interaction_status", working: true });
+      this.rejectedInARow = 0;
       void this.handleToolCall(name, args);
       return;
     }
@@ -525,19 +579,32 @@ export class AmphionLiveSession implements LiveVoiceSession {
           reason: typeof msg.reason === "string" ? msg.reason : undefined,
           audioChunks: this.replyAudioChunks,
           audioBytes: this.replyAudioBytes,
-          activeDelegations: this.activeDelegationCount,
+          inFlight: this.inFlight.size,
         },
         typeof msg.text === "string" ? msg.text : undefined,
       );
       this.replyOpen = false;
       this.onEvent({ type: "audio_turn_complete" });
-      if (this.activeDelegationCount === 0) {
-        this.journalWorking(false, "reply.done");
-        this.working = false;
-        this.onEvent({ type: "interaction_status", working: false });
-        this.finishInteraction();
-      }
+      this.updateWorking("reply.done");
+      if (this.inFlight.size === 0) this.finishInteraction();
       if (this.pendingVoiceWrites) await this.pendingVoiceWrites;
+      return;
+    }
+
+    if (type === "tool_call.rejected") {
+      // AmphionLive dropped a tool call the model was still writing: nothing was
+      // handed to us, and the model tends to say it is on it anyway.
+      this.rejectedInARow++;
+      this.journal("from_voice", "tool_call.rejected", {
+        reason: typeof msg.reason === "string" ? msg.reason : undefined,
+        tokens: typeof msg.tokens === "number" ? msg.tokens : undefined,
+        inARow: this.rejectedInARow,
+      });
+      this.onEvent({ type: "notice", message: DROPPED_CALL_SCREEN_NOTICE });
+      if (this.rejectedInARow >= 2) {
+        this.rejectedInARow = 0;
+        this.sendToolMessage(DROPPED_CALL_VOICE_NOTICE);
+      }
       return;
     }
 
@@ -603,18 +670,14 @@ export class AmphionLiveSession implements LiveVoiceSession {
     const kind = args.kind === "interrupt" || args.kind === "cancel" ? args.kind : "task";
     const text = typeof args.text === "string" ? args.text.trim() : "";
 
-    if (kind === "cancel" || (kind === "interrupt" && text)) {
-      // `hadListener`: a running delegation stops being listened for here.
-      this.journal("backend", `delegation.${kind}`, {
-        hadListener: Boolean(this.activeDelegationUnsubscribe),
-        activeDelegations: this.activeDelegationCount,
-      });
-    }
-
     if (kind === "cancel") {
-      this.clearActiveDelegation();
-      await this.coordinator.cancel(this.conversationId);
-      this.sendToolMessage("result stopped: cancelled the running request.");
+      // The turns stopped here are answered by the one notice below, not one each.
+      const silenced = this.silenceDelegations();
+      this.journal("backend", "delegation.cancel", { silenced, inFlight: this.inFlight.size });
+      const stopped = await this.coordinator.cancel(this.conversationId);
+      this.sendToolMessage(
+        stopped ? "result stopped: cancelled the running request." : "result stopped: nothing was running.",
+      );
       return;
     }
 
@@ -625,17 +688,30 @@ export class AmphionLiveSession implements LiveVoiceSession {
     }
 
     if (kind === "interrupt") {
-      this.clearActiveDelegation();
-      await this.coordinator.cancel(this.conversationId);
+      // Replaced, not reported: the answer the voice model is owed is the new request's.
+      const silenced = this.silenceDelegations();
+      this.journal("backend", "delegation.interrupt", { silenced, inFlight: this.inFlight.size });
     }
-
-    await this.runDelegatedTurn(text, kind);
+    // In flight before the first await, so a reply.done that lands meanwhile sees it.
+    const n = this.begin(true);
+    if (kind === "interrupt") {
+      try {
+        await this.coordinator.cancel(this.conversationId);
+      } catch (err) {
+        log.warn("Failed to cancel the turn an AmphionLive interrupt replaces", {
+          conversationId: this.conversationId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    await this.runDelegatedTurn(n, text, kind);
   }
 
   private async runLocalSessionTool(
     tool: AmphionSessionTool,
     args: Record<string, unknown>,
   ): Promise<void> {
+    const n = this.begin(false);
     let ok = true;
     let result: unknown;
     try {
@@ -659,104 +735,90 @@ export class AmphionLiveSession implements LiveVoiceSession {
       ),
     );
     this.sendToolMessage(toolText);
-  }
-
-  private clearActiveDelegation(): void {
-    if (this.activeDelegationUnsubscribe) {
-      this.activeDelegationUnsubscribe();
-      this.activeDelegationUnsubscribe = undefined;
-    }
+    this.end(n);
   }
 
   /**
    * Delegates a request to the standard Solenoid chat agent (e.g. Inkling on oMLX)
-   * via `SessionCoordinator.send`. Preserves full ToolBelt lazy loading, write
-   * approvals, Model Armor screening, and Phoenix OTel traces.
+   * via `SessionCoordinator.send`, and answers the voice model with that turn's
+   * own outcome. Preserves full ToolBelt lazy loading, write approvals, Model
+   * Armor screening, and Phoenix OTel traces.
    */
-  private async runDelegatedTurn(text: string, kind: string): Promise<void> {
+  private async runDelegatedTurn(n: number, text: string, kind: string): Promise<void> {
     const coordinator = this.coordinator;
-    if (!coordinator || this.closed) return;
+    const work = this.inFlight.get(n);
+    if (!coordinator || !work || this.closed) {
+      this.end(n);
+      return;
+    }
 
     this.delegatedInTurn = true;
-    this.activeDelegationCount++;
-    let settled = false;
-    // `n` ties this delegation's journal lines together; `turnId` is the backend's.
-    const n = ++this.delegationSeq;
     const startedAt = Date.now();
     let turnId: string | undefined;
-    this.journal("backend", "delegation.started", { n, kind, activeDelegations: this.activeDelegationCount }, text);
+    this.journal("backend", "delegation.started", { n, kind, inFlight: this.inFlight.size }, text);
 
-    const finish = (toolText: string, settledBy: string) => {
-      if (settled) return;
-      settled = true;
-      this.clearActiveDelegation();
-      this.activeDelegationCount = Math.max(0, this.activeDelegationCount - 1);
-      this.journal("backend", "delegation.settled", {
-        n,
-        turnId,
-        settledBy,
-        outcome: toolText.startsWith("result done") ? "done" : toolText.startsWith("result stopped") ? "stopped" : "failed",
-        resultChars: toolText.length,
-        durationMs: Date.now() - startedAt,
-        activeDelegations: this.activeDelegationCount,
-      });
-      void withTraceSession(this.conversationId, () =>
-        withSpanKind(
-          "TOOL",
-          "amphionlive.delegate",
-          {
-            [SemanticConventions.TOOL_NAME]: "delegate",
-            [SemanticConventions.INPUT_VALUE]: text,
-            [SemanticConventions.OUTPUT_VALUE]: toolText,
-          },
-          async () => {},
-        ),
-      );
-      if (!this.closed) {
-        this.sendToolMessage(toolText);
-        this.onEvent({ type: "turn_complete", agentText: "", toolSummary: null });
+    // The stream is only watched for an approval the running turn is waiting
+    // on. How the turn ended comes from the turn itself (`done`), never from
+    // the stream: its `message` could be another turn's, or the screen's cue
+    // to re-read after a voice turn was saved.
+    const unsubscribe = coordinator.subscribe(this.conversationId, (event: ChatEvent) => {
+      if (this.closed || this.runningDelegation() !== n) return;
+      if (event.type === "approval" || event.type === "deferred_approval") {
+        this.sendToolMessage(
+          `progress: waiting for the user to approve "${event.title}" on their screen before proceeding.`,
+        );
       }
-    };
+    });
 
+    let outcome: TurnOutcome;
     try {
-      if (this.activeDelegationUnsubscribe) {
-        // An earlier delegation is still unsettled and is about to lose its listener.
-        this.journal("backend", "delegation.superseded", { n, activeDelegations: this.activeDelegationCount });
-      }
-      this.clearActiveDelegation();
-      const unsubscribe = coordinator.subscribe(this.conversationId, (event: ChatEvent) => {
-        if (settled || this.closed) return;
-        if (event.type === "approval" || event.type === "deferred_approval") {
-          this.sendToolMessage(
-            `progress: waiting for the user to approve "${event.title}" on their screen before proceeding.`,
-          );
-          return;
-        }
-        if (event.type === "message") {
-          const summary = event.body.trim() || "(Completed)";
-          finish(`result done: ${summary}`, "message");
-          return;
-        }
-        if (event.type === "cancelled") {
-          finish(`result stopped: ${event.reason || "cancelled"}`, "cancelled");
-          return;
-        }
-        if (event.type === "error") {
-          finish(`result failed: ${event.message}`, "error");
-        }
-      });
-      this.activeDelegationUnsubscribe = unsubscribe;
-
-      turnId = (await coordinator.send(this.conversationId, text))?.turnId;
+      const sent = await coordinator.send(this.conversationId, text);
+      turnId = sent.turnId;
       this.journal("backend", "delegation.sent", { n, turnId });
+      outcome = await sent.done;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       log.warn("Failed to delegate AmphionLive turn to coordinator", {
         conversationId: this.conversationId,
         error: message,
       });
-      finish(`result failed: ${message}`, "send_threw");
+      outcome = { type: "error", message };
+    } finally {
+      unsubscribe();
     }
+
+    const toolText =
+      outcome.type === "message"
+        ? `result done: ${outcome.body.trim() || "(Completed)"}`
+        : outcome.type === "cancelled"
+          ? "result stopped: cancelled"
+          : `result failed: ${outcome.message}`;
+    this.journal("backend", "delegation.settled", {
+      n,
+      turnId,
+      outcome: outcome.type === "message" ? "done" : outcome.type === "cancelled" ? "stopped" : "failed",
+      silent: work.silent,
+      resultChars: toolText.length,
+      durationMs: Date.now() - startedAt,
+      inFlight: this.inFlight.size - 1,
+    });
+    void withTraceSession(this.conversationId, () =>
+      withSpanKind(
+        "TOOL",
+        "amphionlive.delegate",
+        {
+          [SemanticConventions.TOOL_NAME]: "delegate",
+          [SemanticConventions.INPUT_VALUE]: text,
+          [SemanticConventions.OUTPUT_VALUE]: toolText,
+        },
+        async () => {},
+      ),
+    );
+    if (!this.closed) {
+      if (!work.silent) this.sendToolMessage(toolText);
+      this.onEvent({ type: "turn_complete", agentText: "", toolSummary: null });
+    }
+    this.end(n);
   }
 
   private persist(what: string, write: () => Promise<unknown>): void {
@@ -980,14 +1042,14 @@ export class AmphionLiveSession implements LiveVoiceSession {
       working: this.working,
       replyOpen: this.replyOpen,
       audioOutsideReply: this.audioOutsideReply,
-      activeDelegations: this.activeDelegationCount,
+      inFlight: this.inFlight.size,
     });
     this.closed = true;
     this.ready = false;
     this.working = false;
+    this.replyOpen = false;
     this.pendingInputBytes = new Uint8Array(0);
-    this.clearActiveDelegation();
-    this.activeDelegationCount = 0;
+    this.inFlight.clear();
     this.finishInteraction();
     try {
       if (this.ws && this.ws.readyState === WS_OPEN) {

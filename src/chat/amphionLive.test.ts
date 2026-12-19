@@ -5,7 +5,7 @@ import type { Db } from "../db";
 import * as chatMutations from "../db/mutations/chat";
 import * as chatQueries from "../db/queries/chat";
 import type { ChatEvent } from "../shared/chat";
-import type { SessionCoordinator } from "./coordinator";
+import type { SessionCoordinator, TurnOutcome } from "./coordinator";
 import {
   AMPHION_FRAME_BYTES,
   AMPHION_MAX_INSTRUCTIONS_CHARS,
@@ -71,6 +71,7 @@ describe("AmphionLiveSession", () => {
     const sentToCoordinator: string[] = [];
     let cancelCount = 0;
     let activeListener: ((event: ChatEvent) => void) | null = null;
+    let settleTurn: (outcome: TurnOutcome) => void = () => {};
 
     const fakeCoordinator = {
       subscribe: (_id: string, listener: (event: ChatEvent) => void) => {
@@ -81,7 +82,7 @@ describe("AmphionLiveSession", () => {
       },
       send: async (_id: string, text: string) => {
         sentToCoordinator.push(text);
-        return { turnId: "turn-1" };
+        return { turnId: "turn-1", done: new Promise<TurnOutcome>((resolve) => (settleTurn = resolve)) };
       },
       cancel: async () => {
         cancelCount++;
@@ -152,14 +153,9 @@ describe("AmphionLiveSession", () => {
       actions: [],
     });
 
-    // Emit final assistant message from coordinator (Inkling)
-    activeListener!({
-      type: "message",
-      messageId: "msg-1",
-      body: "You have a 2 PM design sync.",
-      note: null,
-      toolSummary: "1 tool call",
-    });
+    // The turn itself reports how it ended (Inkling's answer)
+    settleTurn({ type: "message", body: "You have a 2 PM design sync." });
+    await new Promise((r) => setTimeout(r, 10));
 
     const toolMsgs = socket.sentText
       .map((s) => JSON.parse(s) as { type: string; role?: string; text?: string })
@@ -249,13 +245,13 @@ describe("AmphionLiveSession", () => {
     const loadChat = spyOn(chatQueries, "loadChat").mockImplementation(async () => ({ turns: [] }) as never);
     const markVoice = spyOn(chatMutations, "markConversationVoiceInvoked").mockImplementation(async () => {});
     try {
-      let backend: ((event: ChatEvent) => void) | null = null;
+      let settleTurn: (outcome: TurnOutcome) => void = () => {};
       const coordinator = {
-        subscribe: (_id: string, listener: (event: ChatEvent) => void) => {
-          backend = listener;
-          return () => {};
-        },
-        send: async () => ({ turnId: "turn-9" }),
+        subscribe: () => () => {},
+        send: async () => ({
+          turnId: "turn-9",
+          done: new Promise<TurnOutcome>((resolve) => (settleTurn = resolve)),
+        }),
         cancel: async () => true,
         appendVoiceTurn: async () => {},
         endVoiceTurn: () => {},
@@ -290,8 +286,10 @@ describe("AmphionLiveSession", () => {
       // AmphionLive sends a reply's last audio patch after its reply.done.
       await fromVoice(new Uint8Array(320));
       await json({ type: "tool_call.rejected", reason: "control_boundary", tokens: 67 });
+      await json({ type: "input.read", role: "user", frame: 30 });
       await json({ type: "stats", frame: 25 });
-      backend!({ type: "message", messageId: "m1", body: "Done.", note: null, toolSummary: null });
+      settleTurn({ type: "message", body: "Done." });
+      await tick();
       await session.close();
 
       const lines = info.mock.calls
@@ -307,9 +305,11 @@ describe("AmphionLiveSession", () => {
         "delegation.started",
         "delegation.sent",
         "reply.done",
+        "tool_call.rejected",
         "unknown",
         "delegation.settled",
         "tool_message",
+        "working",
         "session.closed",
         "voice_turn.skip",
       ]);
@@ -321,13 +321,20 @@ describe("AmphionLiveSession", () => {
       // Words, cut to 300 characters, with the real length beside them.
       expect(at("tool_call")).toMatchObject({ name: "delegate", kind: "task", text: "x".repeat(300), textChars: 400 });
       expect(at("delegation.sent")).toMatchObject({ dir: "backend", n: 1, turnId: "turn-9" });
-      expect(at("reply.done")).toMatchObject({ reason: "eos", text: "On it.", audioChunks: 1, audioBytes: 320, activeDelegations: 1 });
-      expect(at("unknown")).toMatchObject({ type: "tool_call.rejected" });
-      expect(String(at("unknown").text)).toContain("control_boundary");
-      expect(at("delegation.settled")).toMatchObject({ n: 1, turnId: "turn-9", settledBy: "message", outcome: "done", activeDelegations: 0 });
+      expect(at("reply.done")).toMatchObject({ reason: "eos", text: "On it.", audioChunks: 1, audioBytes: 320, inFlight: 1 });
+      expect(at("tool_call.rejected")).toMatchObject({ reason: "control_boundary", tokens: 67, inARow: 1 });
+      // An event this session does not act on is still seen.
+      expect(at("unknown")).toMatchObject({ type: "input.read" });
+      expect(String(at("unknown").text)).toContain('"frame":30');
+      expect(at("delegation.settled")).toMatchObject({ n: 1, turnId: "turn-9", outcome: "done", silent: false, inFlight: 0 });
+      // Working follows the reply and the hand-off, and ends with the later of the two.
+      expect(lines.filter((line) => line.event === "working").map((line) => [line.working, line.reason])).toEqual([
+        [true, "reply.started"],
+        [false, "settled"],
+      ]);
       expect(at("tool_message")).toMatchObject({ dir: "to_voice", sent: true, text: "result done: Done." });
       // The patch after reply.done is counted as outside a reply, not as a line.
-      expect(at("session.closed")).toMatchObject({ audioOutsideReply: 1, working: true });
+      expect(at("session.closed")).toMatchObject({ audioOutsideReply: 1, working: false });
       expect(at("voice_turn.skip")).toMatchObject({ reason: "delegated", assistantChars: 6 });
     } finally {
       info.mockRestore();
@@ -398,6 +405,117 @@ describe("AmphionLiveSession", () => {
         { type: "interaction_status", working: false },
       ]);
       await off.session.close();
+    } finally {
+      loadChat.mockRestore();
+      markVoice.mockRestore();
+    }
+  });
+
+  test("each hand-off is answered by its own turn; cancel, interrupt and dropped calls leave nothing in flight", async () => {
+    const loadChat = spyOn(chatQueries, "loadChat").mockImplementation(async () => ({ turns: [] }) as never);
+    const markVoice = spyOn(chatMutations, "markConversationVoiceInvoked").mockImplementation(async () => {});
+    try {
+      const socket = new FakeWebSocket();
+      const events: LiveVoiceEvent[] = [];
+      const listeners = new Set<(event: ChatEvent) => void>();
+      const turns: Array<{ text: string; settle: (outcome: TurnOutcome) => void }> = [];
+      let cancels = 0;
+      const coordinator = {
+        subscribe: (_id: string, listener: (event: ChatEvent) => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        send: async (_id: string, text: string) => {
+          let settle: (outcome: TurnOutcome) => void = () => {};
+          const done = new Promise<TurnOutcome>((resolve) => (settle = resolve));
+          turns.push({ text, settle });
+          return { turnId: `turn-${turns.length}`, done };
+        },
+        // Like the real one: every turn in flight ends cancelled.
+        cancel: async () => {
+          cancels++;
+          for (const turn of turns) turn.settle({ type: "cancelled" });
+          return true;
+        },
+        appendVoiceTurn: async () => {},
+        endVoiceTurn: () => {},
+      } as unknown as SessionCoordinator;
+      const session = new AmphionLiveSession({
+        db: {} as Db,
+        conversationId: "conv-handoff",
+        coordinator,
+        config: loadRuntimeConfig({}),
+        onEvent: (event) => events.push(event),
+        createWebSocket: () => socket,
+      });
+      const tick = () => new Promise((r) => setTimeout(r, 0));
+      const json = async (msg: object) => {
+        await socket.onmessage!({ data: JSON.stringify(msg) });
+        await tick();
+      };
+      const delegate = (kind: string, text: string) =>
+        json({ type: "tool_call", name: "delegate", arguments: { kind, text } });
+      const toVoice = () =>
+        socket.sentText
+          .map((s) => JSON.parse(s) as { type: string; role?: string; text?: string })
+          .filter((m) => m.type === "input.text" && m.role === "tool")
+          .map((m) => m.text);
+      const working = () => events.filter((e) => e.type === "interaction_status").at(-1);
+
+      const started = session.start();
+      await tick();
+      socket.onopen!({});
+      await json({ type: "session.ready", mode: "delegation", model: "m", tools: [] });
+      await started;
+
+      // 1. Another turn's message, and the screen's cue to re-read, are not this hand-off's answer.
+      await delegate("task", "what is on my calendar");
+      for (const listener of listeners) {
+        listener({ type: "message", messageId: "cue", body: "", note: null, toolSummary: null });
+        listener({ type: "message", messageId: "other", body: "Someone else's answer.", note: null, toolSummary: null });
+      }
+      await tick();
+      expect(toVoice()).toEqual([]);
+      expect(working()).toEqual({ type: "interaction_status", working: true });
+      turns[0]!.settle({ type: "message", body: "A design sync at 2." });
+      await tick();
+      expect(toVoice()).toEqual(["result done: A design sync at 2."]);
+      // No reply was being spoken, so with the answer in, nothing is working.
+      expect(working()).toEqual({ type: "interaction_status", working: false });
+      expect(listeners.size).toBe(0);
+
+      // 2. Cancel: the stopped turn settles itself, and the model hears of it once.
+      await delegate("task", "draft the email");
+      await delegate("cancel", "never mind");
+      expect(cancels).toBe(1);
+      expect(toVoice().slice(1)).toEqual(["result stopped: cancelled the running request."]);
+      expect(working()).toEqual({ type: "interaction_status", working: false });
+
+      // 3. Interrupt: the replaced turn says nothing; the new request's answer is the one delivered.
+      await delegate("task", "book a table for two");
+      await delegate("interrupt", "book a table for four");
+      expect(cancels).toBe(2);
+      expect(turns.map((turn) => turn.text)).toEqual([
+        "what is on my calendar",
+        "draft the email",
+        "book a table for two",
+        "book a table for four",
+      ]);
+      expect(working()).toEqual({ type: "interaction_status", working: true });
+      turns[3]!.settle({ type: "message", body: "Booked for four." });
+      await tick();
+      expect(toVoice().slice(2)).toEqual(["result done: Booked for four."]);
+      expect(working()).toEqual({ type: "interaction_status", working: false });
+
+      // 4. Two dropped tool calls in a row: shown on screen each time, said to the model once.
+      await json({ type: "tool_call.rejected", reason: "control_boundary", tokens: 67 });
+      expect(toVoice()).toHaveLength(3);
+      await json({ type: "tool_call.rejected", reason: "control_boundary", tokens: 67 });
+      expect(events.filter((e) => e.type === "notice")).toHaveLength(2);
+      expect(toVoice()).toHaveLength(4);
+      expect(toVoice().at(-1)).toStartWith("result failed\nThe hand-off did not go through");
+
+      await session.close();
     } finally {
       loadChat.mockRestore();
       markVoice.mockRestore();

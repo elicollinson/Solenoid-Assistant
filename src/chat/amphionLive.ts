@@ -21,6 +21,8 @@ import type { ChatEvent } from "../shared/chat";
 import type { SessionCoordinator, TurnOutcome } from "./coordinator";
 import {
   GeminiLiveSession,
+  JOURNAL_TEXT_CHARS,
+  VOICE_JOURNAL_MESSAGE,
   type GeminiLiveEvent,
   type GeminiLiveSessionOptions,
   type VoiceSessionTool,
@@ -35,14 +37,7 @@ export const AMPHION_FRAME_MS = 80;
 export const AMPHION_FRAME_BYTES = (AMPHION_INPUT_SAMPLE_RATE * AMPHION_FRAME_MS * 2) / 1000; // 2560
 /** AmphionLive's `layout.py` enforces `len(instructions) <= 12000`. */
 export const AMPHION_MAX_INSTRUCTIONS_CHARS = 12_000;
-/**
- * The message on every line of a voice session's journal. Fixed, because the
- * log monitor groups lines by message text: what happened goes in the fields.
- * One session, in order: `voice.journal` with `conversationId`, sorted by `seq`.
- */
-export const VOICE_JOURNAL_MESSAGE = "voice.journal";
-/** How much of any spoken or sent text a journal line keeps; `textChars` is the full length. */
-const JOURNAL_TEXT_CHARS = 300;
+export { VOICE_JOURNAL_MESSAGE };
 
 /**
  * What a voice client is sent. Beyond Gemini's events, AmphionLive adds the

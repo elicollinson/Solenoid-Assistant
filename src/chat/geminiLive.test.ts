@@ -8,8 +8,10 @@ import {
   createWavHeader,
   parseMimeType,
   sanitizeGeminiSchema,
+  VOICE_JOURNAL_MESSAGE,
   type GeminiLiveEvent,
 } from "./geminiLive";
+import { log } from "../core/logger";
 import type { Db } from "../db";
 import { loadChat } from "../db/queries/chat";
 import { markConversationVoiceInvoked, startConversation } from "../db/mutations/chat";
@@ -369,6 +371,52 @@ test("a session's own tools and note: declared beside the catalog, said in the p
   } finally {
     await session.close();
     connect.mockRestore();
+  }
+});
+
+test("journals what the user was heard to say and each tool call from its start, in order", async () => {
+  let connection!: LiveConnectParameters;
+  const info = spyOn(log, "info");
+  const connect = spyOn(Live.prototype, "connect").mockImplementation(async (params) => {
+    connection = params;
+    return { close() {}, sendToolResponse() {}, sendClientContent() {} } as unknown as Session;
+  });
+  const session = new GeminiLiveSession({
+    db,
+    conversationId,
+    config: loadRuntimeConfig({ GEMINI_API_KEY: "test-only" }),
+    onEvent: () => {},
+    sessionTools: [{ name: "end_conversation", description: "End.", parameters: { type: "object", properties: {} },
+      execute: async () => ({ ending: true }) }],
+  });
+  try {
+    await session.start();
+    const receive = (message: Partial<LiveServerMessage>) =>
+      connection.callbacks.onmessage(Object.assign(new LiveServerMessage(), message));
+    await receive({ serverContent: {
+      modelTurn: { parts: [{ inlineData: { data: "AAAA", mimeType: "audio/pcm;rate=24000" } }] },
+      inputTranscription: { text: "Goodbye for now.", finished: true },
+    } });
+    await receive({ toolCall: { functionCalls: [{ id: "end-1", name: "end_conversation", args: {} }] } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const lines = info.mock.calls
+      .filter(([message]) => message === VOICE_JOURNAL_MESSAGE)
+      .map(([, fields]) => fields as Record<string, unknown>);
+    expect(lines.every((line) => line.conversationId === conversationId)).toBe(true);
+    expect(lines.map((line) => line.seq)).toEqual(lines.map((_, i) => i + 1));
+    const events = lines.map((line) => line.event);
+    expect(lines[events.indexOf("user_text")]).toMatchObject({ text: "Goodbye for now.", textChars: 16 });
+    // A call is on record from the moment it starts: one that never returns still shows.
+    expect(lines[events.indexOf("tool_start")]).toMatchObject({ name: "end_conversation" });
+    expect(events.indexOf("tool_start")).toBeGreaterThan(events.indexOf("user_text"));
+    expect(events.indexOf("tool")).toBeGreaterThan(events.indexOf("tool_start"));
+    expect(lines[events.indexOf("tool")]).toMatchObject({ ok: true });
+    expect(events).not.toContain("audio");
+  } finally {
+    await session.close();
+    connect.mockRestore();
+    info.mockRestore();
   }
 });
 

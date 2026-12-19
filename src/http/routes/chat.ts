@@ -48,6 +48,19 @@ const SATELLITE_SPEAKER_RATE = 48_000;
  */
 const END_AFTER_GOODBYE_MS = 8_000;
 
+// ponytail: a fixed English phrase list on short utterances. If it misfires or misses, classify the utterance instead.
+const END_REQUEST = /\b(good ?bye|bye bye|stop listening|end (the |this |our )?(conversation|session|chat|call))\b/i;
+
+/**
+ * Whether what the user was heard to say asks to end a satellite session.
+ * Recognised here as well as by the model: a model that is in the middle of a
+ * turn, or that does not call `end_conversation`, cannot keep a smart
+ * speaker's session open against the person talking to it.
+ */
+export function isEndRequest(heard: string): boolean {
+  return heard.trim().split(/\s+/).length <= 8 && END_REQUEST.test(heard);
+}
+
 /** Read or write, by wire name, for every tool in the catalog. Built once. */
 let kindByTool: Map<string, "read" | "write"> | undefined;
 function toolKinds(db: Db): (toolName: string) => "read" | "write" {
@@ -537,6 +550,13 @@ export function createChatRoutes(
             }
           });
         };
+        /** The session ends once the reply in progress has been spoken, or after END_AFTER_GOODBYE_MS without one. */
+        const beginEnding = (reason: string) => {
+          if (!endingSession) log.info("Voice satellite session ending", { conversationId, reason });
+          endingSession = true;
+          if (endTimer) clearTimeout(endTimer);
+          endTimer = setTimeout(endSession, END_AFTER_GOODBYE_MS);
+        };
         const endConversationTool = {
           name: "end_conversation",
           description:
@@ -548,9 +568,7 @@ export function createChatRoutes(
             },
           },
           execute: async () => {
-            endingSession = true;
-            if (endTimer) clearTimeout(endTimer);
-            endTimer = setTimeout(endSession, END_AFTER_GOODBYE_MS);
+            beginEnding("end_conversation");
             return { ending: true };
           },
         };
@@ -594,6 +612,7 @@ export function createChatRoutes(
               carry.last = null;
               carry.odd = null;
             }
+            if (event.type === "user_text" && isEndRequest(event.text)) beginEnding("user asked");
             ws.send(JSON.stringify(event));
             if (event.type === "audio_turn_complete") endSession();
           } catch (err) {

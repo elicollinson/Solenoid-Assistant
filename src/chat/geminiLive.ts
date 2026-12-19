@@ -21,7 +21,7 @@ import { chatSystemPrompt } from "../prompts";
 import { today } from "../agents/chat";
 import { appendAgentMessage, appendUserMessage, markConversationVoiceInvoked } from "../db/mutations/chat";
 import { displayArg, displayDuration, displayName, summarize } from "./turn";
-import { log } from "../core/logger";
+import { log, type LogAttributes } from "../core/logger";
 import type { SessionCoordinator } from "./coordinator";
 
 export interface WavConversionOptions {
@@ -90,6 +90,15 @@ export function convertToWav(rawData: string[], mimeType: string): Buffer {
   const header = createWavHeader(totalLength, options);
   return Buffer.concat([header, ...buffers]);
 }
+
+/**
+ * The message on every line of a voice session's journal. Fixed, because the
+ * log monitor groups lines by message text: what happened goes in the fields.
+ * One session, in order: `voice.journal` with `conversationId`, sorted by `seq`.
+ */
+export const VOICE_JOURNAL_MESSAGE = "voice.journal";
+/** How much of any spoken or sent text a journal line keeps; `textChars` is the full length. */
+export const JOURNAL_TEXT_CHARS = 300;
 
 export type GeminiLiveEvent =
   | { type: "ready"; model: string; conversationId: string; thinking: boolean; thinkingLevel: "low" | "medium" | "high" }
@@ -324,6 +333,7 @@ export class GeminiLiveSession {
   private currentTurnToolCalls: ExternalTurnToolCall[] = [];
   private openedGroups = new Set<string>();
   private readonly pendingCalls = new Map<string, PendingCall>();
+  private journalSeq = 0;
   private serverStatus = InteractionStatus.IDLE;
   private pendingVoiceWrites: Promise<void> | null = null;
   /** Thinking mode: gemini-4-live is a single endpoint, so thinking is session
@@ -336,7 +346,10 @@ export class GeminiLiveSession {
     const config = options.config ?? loadRuntimeConfig();
     this.config = { ...config, gemini: { ...config.gemini } };
     this.coordinator = options.coordinator;
-    this.onEvent = options.onEvent;
+    this.onEvent = (event) => {
+      this.journalEvent(event);
+      options.onEvent(event);
+    };
     this.sessionTools = options.sessionTools ?? [];
     this.voiceNote = options.voiceNote;
     // A legacy standard-3.8 override predates thinking on a single model: that
@@ -692,6 +705,39 @@ export class GeminiLiveSession {
     if (this.pendingVoiceWrites) await this.pendingVoiceWrites;
   }
 
+  /**
+   * One line for one thing this session did or was told, `seq` in order. Never
+   * throws into the session. `text` is cut to 300 characters.
+   */
+  private journal(event: string, fields: LogAttributes = {}, text?: string): void {
+    try {
+      log.info(VOICE_JOURNAL_MESSAGE, {
+        conversationId: this.conversationId,
+        seq: ++this.journalSeq,
+        event,
+        ...fields,
+        ...(text === undefined ? {} : { text: text.slice(0, JOURNAL_TEXT_CHARS), textChars: text.length }),
+      });
+    } catch {
+      // A journal line is never worth a voice session.
+    }
+  }
+
+  /**
+   * Every event the session reports is journaled, sound and partial reply text
+   * aside: what the user was heard to say, each finished tool call and reply,
+   * each change of state. What a session did can then be read back in order.
+   */
+  private journalEvent(event: GeminiLiveEvent): void {
+    if (event.type === "audio" || event.type === "text") return;
+    if (event.type === "user_text") return this.journal("user_text", {}, event.text);
+    if (event.type === "turn_complete") {
+      return this.journal("turn_complete", { toolSummary: event.toolSummary }, event.agentText);
+    }
+    const { type, ...fields } = event;
+    this.journal(type, fields as LogAttributes);
+  }
+
   private async executeCall(call: FunctionCall, pending: PendingCall): Promise<void> {
     const id = call.id!;
     const name = call.name!;
@@ -708,6 +754,8 @@ export class GeminiLiveSession {
         this.onEvent({ type: "opened", group: tool.group });
         this.coordinator?.voiceOpened(this.conversationId, tool.group);
       }
+      // A call that never returns reports no `tool` event: its start is the only trace of it.
+      this.journal("tool_start", { name, kind, arg: displayArg(args) });
       if (shown) this.coordinator?.voiceToolStart(this.conversationId, { id, name, kind, args });
       try {
         if (!tool) {

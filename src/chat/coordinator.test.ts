@@ -866,3 +866,60 @@ describe("double-click and forgery safety", () => {
     unsubscribe();
   });
 });
+
+// ---------------------------------------------------------------------------
+// A turn's own outcome
+// ---------------------------------------------------------------------------
+
+describe("a turn's own outcome", () => {
+  test("send() reports how its own turn ended: across an approval, apart from other turns and the screen's re-read cue, and when cancelled", async () => {
+    const conversationId = await startConversation(db);
+    const counter = { calls: 0, titles: [] as string[] };
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const provider = new ScriptedProvider([
+      // Turn 1 stops for an approval, then answers.
+      call("reminders_create", { title: "Water plants" }, "tc-plants", "I'll add that."),
+      say("Added: water plants."),
+      // Turn 2, queued behind it.
+      say("Second answer."),
+      // Turn 3 is still thinking when it is cancelled.
+      async () => {
+        await held;
+        return say("never said");
+      },
+    ]);
+    const { coordinator } = await buildCoordinator({ provider, tools: [makeRemindersCreateTool(counter)] });
+    const collector = new EventCollector();
+    const unsubscribe = coordinator.subscribe(conversationId, collector.listener);
+
+    const first = await coordinator.send(conversationId, "remind me to water plants");
+    const second = await coordinator.send(conversationId, "and a second thing");
+    let firstSettled = false;
+    void first.done.then(() => (firstSettled = true));
+
+    const approval = await collector.waitFor(
+      (e): e is Extract<ChatEvent, { type: "approval" }> => e.type === "approval",
+    );
+    // The screen's cue to re-read is a `message` on the stream. It is nobody's outcome.
+    coordinator.endVoiceTurn(conversationId, { announce: true });
+    await collector.waitFor((e) => e.type === "message");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(firstSettled).toBe(false);
+
+    await coordinator.answerDecision(approval.actions.find((a) => a.stance === "affirm")!.id);
+    expect(await first.done).toEqual({ type: "message", body: "Added: water plants." });
+    expect(await second.done).toEqual({ type: "message", body: "Second answer." });
+    expect(counter.calls).toBe(1);
+
+    const third = await coordinator.send(conversationId, "a long one");
+    await collector.waitFor(
+      (e) => e.type === "turn_start" && e.asked === "a long one",
+    );
+    expect(await coordinator.cancel(conversationId)).toBe(true);
+    release();
+    expect(await third.done).toEqual({ type: "cancelled" });
+
+    unsubscribe();
+  });
+});

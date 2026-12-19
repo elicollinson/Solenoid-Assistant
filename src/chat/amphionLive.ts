@@ -10,7 +10,7 @@ import type { Db } from "../db";
 import { loadChat } from "../db/queries/chat";
 import { today } from "../agents/chat";
 import { appendAgentMessage, appendUserMessage, markConversationVoiceInvoked } from "../db/mutations/chat";
-import { log } from "../core/logger";
+import { log, type LogAttributes } from "../core/logger";
 import {
   SemanticConventions,
   safeJson,
@@ -18,7 +18,7 @@ import {
   withTraceSession,
 } from "../core/tracing";
 import type { ChatEvent } from "../shared/chat";
-import type { SessionCoordinator } from "./coordinator";
+import type { SessionCoordinator, TurnOutcome } from "./coordinator";
 import { GeminiLiveSession, type GeminiLiveEvent, type GeminiLiveSessionOptions } from "./geminiLive";
 
 /**
@@ -30,8 +30,28 @@ export const AMPHION_FRAME_MS = 80;
 export const AMPHION_FRAME_BYTES = (AMPHION_INPUT_SAMPLE_RATE * AMPHION_FRAME_MS * 2) / 1000; // 2560
 /** AmphionLive's `layout.py` enforces `len(instructions) <= 12000`. */
 export const AMPHION_MAX_INSTRUCTIONS_CHARS = 12_000;
+/**
+ * The message on every line of a voice session's journal. Fixed, because the
+ * log monitor groups lines by message text: what happened goes in the fields.
+ * One session, in order: `voice.journal` with `conversationId`, sorted by `seq`.
+ */
+export const VOICE_JOURNAL_MESSAGE = "voice.journal";
+/** How much of any spoken or sent text a journal line keeps; `textChars` is the full length. */
+const JOURNAL_TEXT_CHARS = 300;
 
-export type LiveVoiceEvent = GeminiLiveEvent;
+/**
+ * What a voice client is sent. Beyond Gemini's events, AmphionLive adds the
+ * start of a reply and, when the client asked for playback feedback, the true
+ * end of a reply's audio: `audio_end` follows the last audio patch, which
+ * `audio_turn_complete` (AmphionLive's `reply.done`) does not.
+ */
+export type LiveVoiceEvent =
+  | GeminiLiveEvent
+  | (Extract<GeminiLiveEvent, { type: "ready" }> & { playbackFeedback: true })
+  | { type: "reply_started" }
+  | { type: "audio_end"; id: string }
+  /** Something the person should see on screen; the session carries on. */
+  | { type: "notice"; message: string };
 
 export interface LiveVoiceSession {
   readonly isClosed: boolean;
@@ -70,6 +90,13 @@ export interface AmphionLiveSessionOptions extends GeminiLiveSessionOptions {
   sessionTools?: AmphionSessionTool[];
   /** Optional override for the voice frontend instruction note. */
   voiceNote?: string;
+  onEvent: (event: LiveVoiceEvent) => void;
+  /**
+   * The client reports when its speaker has played a reply out (see
+   * `playbackDrained`). Only for a client that will: AmphionLive holds each
+   * `reply.done` for that report, up to 30 seconds.
+   */
+  playbackFeedback?: boolean;
 }
 
 const VOICE_DELEGATION_NOTE =
@@ -80,6 +107,14 @@ const VOICE_DELEGATION_NOTE =
   "Briefly acknowledge while `delegate` runs, tell the user if a `progress` event says an approval is waiting on their screen, " +
   "and speak a concise answer when `result done` arrives. Never claim a change was made until `result done` confirms it. " +
   "Use `kind: \"interrupt\"` if the user corrects or replaces a running request, and `kind: \"cancel\"` if they ask to stop it.";
+
+/** Shown on screen when AmphionLive drops a tool call the voice model was writing. */
+const DROPPED_CALL_SCREEN_NOTICE =
+  "The voice model tried to hand that off and the request was dropped. Say it again, a little shorter.";
+/** Told to the voice model after two drops in a row, in the notice format it was trained on. */
+const DROPPED_CALL_VOICE_NOTICE =
+  "result failed\nThe hand-off did not go through and nothing is running. " +
+  "Tell the user it did not go through, and ask them to say it again in one short sentence.";
 
 const WS_OPEN = 1;
 
@@ -117,6 +152,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
     parameters: Record<string, unknown>;
   }> = [];
   private readonly voiceNote: string;
+  private readonly playbackFeedback: boolean;
   private ws?: AmphionWebSocketLike;
   private closed = false;
   private ready = false;
@@ -128,9 +164,23 @@ export class AmphionLiveSession implements LiveVoiceSession {
   private currentTurnText = "";
   private delegatedInTurn = false;
   private yieldedInTurn = false;
-  private activeDelegationUnsubscribe?: () => void;
-  private activeDelegationCount = 0;
+  /**
+   * What the voice model started and is still owed an answer for, oldest
+   * first: backend turns it delegated and session tools it called. `silent`
+   * ones were cancelled or replaced and settle without a word to the model.
+   */
+  private readonly inFlight = new Map<number, { delegate: boolean; silent: boolean }>();
+  private rejectedInARow = 0;
   private pendingVoiceWrites: Promise<void> | null = null;
+  /** A reply is being spoken: from its reply.started (or first text) to its reply.done. */
+  private replyOpen = false;
+  /** Numbers the entries of `inFlight`, and ties a delegation's journal lines together. */
+  private delegationSeq = 0;
+  // Journal bookkeeping only: nothing below decides what the session does.
+  private journalSeq = 0;
+  private replyAudioChunks = 0;
+  private replyAudioBytes = 0;
+  private audioOutsideReply = 0;
 
   constructor(options: AmphionLiveSessionOptions) {
     this.db = options.db;
@@ -145,6 +195,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
     this.onEvent = options.onEvent;
     this.createWebSocket = options.createWebSocket ?? ((url) => new WebSocket(url) as unknown as AmphionWebSocketLike);
     this.voiceNote = options.voiceNote ?? VOICE_DELEGATION_NOTE;
+    this.playbackFeedback = options.playbackFeedback === true;
     for (const tool of options.sessionTools ?? []) {
       if (AMPHION_RESERVED_TOOL_NAMES.has(tool.name) || this.sessionToolsByName.has(tool.name)) continue;
       this.sessionToolsByName.set(tool.name, tool);
@@ -166,6 +217,77 @@ export class AmphionLiveSession implements LiveVoiceSession {
 
   private get outputSampleRate(): number {
     return this.negotiatedOutputSampleRate ?? (this.config.amphionlive.outputSampleRate || DEFAULT_AMPHIONLIVE_OUTPUT_SAMPLE_RATE);
+  }
+
+  /**
+   * One line for one thing crossing a boundary of this session: from or to the
+   * voice model, to or from the backend agent, or a change of the session's own
+   * state. `text` is cut to 300 characters. Never throws into the session.
+   */
+  private journal(
+    dir: "from_voice" | "to_voice" | "backend" | "state",
+    event: string,
+    fields: LogAttributes = {},
+    text?: string,
+  ): void {
+    try {
+      log.info(VOICE_JOURNAL_MESSAGE, {
+        conversationId: this.conversationId,
+        seq: ++this.journalSeq,
+        dir,
+        event,
+        ...fields,
+        ...(text === undefined ? {} : { text: text.slice(0, JOURNAL_TEXT_CHARS), textChars: text.length }),
+      });
+    } catch {
+      // A journal line is never worth a voice session.
+    }
+  }
+
+  /**
+   * Working means a reply is being spoken or something the voice model
+   * started is still running. Derived from those two facts and nothing else,
+   * and said to the client only when it changes.
+   */
+  private updateWorking(reason: string): void {
+    const next = !this.closed && (this.replyOpen || this.inFlight.size > 0);
+    if (next === this.working) return;
+    this.journal("state", "working", { working: next, reason });
+    this.working = next;
+    this.onEvent({ type: "interaction_status", working: next });
+  }
+
+  /** The voice model started something it is owed an answer for. */
+  private begin(delegate: boolean): number {
+    const n = ++this.delegationSeq;
+    this.inFlight.set(n, { delegate, silent: false });
+    this.updateWorking(delegate ? "delegation" : "tool");
+    return n;
+  }
+
+  private end(n: number): void {
+    this.inFlight.delete(n);
+    this.updateWorking("settled");
+  }
+
+  /** Delegations still in flight settle without telling the voice model: cancelled or replaced. */
+  private silenceDelegations(): number {
+    let silenced = 0;
+    for (const work of this.inFlight.values()) {
+      if (work.delegate && !work.silent) {
+        work.silent = true;
+        silenced++;
+      }
+    }
+    return silenced;
+  }
+
+  /** The delegation whose backend turn is running now: turns run in the order they were sent. */
+  private runningDelegation(): number | undefined {
+    for (const [n, work] of this.inFlight) {
+      if (work.delegate && !work.silent) return n;
+    }
+    return undefined;
   }
 
   async start(): Promise<void> {
@@ -243,8 +365,17 @@ export class AmphionLiveSession implements LiveVoiceSession {
                 ? { session_tools: this.sessionToolDeclarations }
                 : {}),
               show_prompt: true,
+              ...(this.playbackFeedback ? { playback_feedback: true } : {}),
             }),
           );
+          this.journal("to_voice", "session.start", {
+            mode: "delegation",
+            voice,
+            lang,
+            instructionsChars: instructions.length,
+            playbackFeedback: this.playbackFeedback,
+            sessionTools: this.sessionToolDeclarations.map((tool) => tool.name).join(","),
+          });
         } catch (err) {
           fail(err instanceof Error ? err.message : String(err), err);
         }
@@ -278,6 +409,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
               outputSampleRate: this.outputSampleRate,
               loadedTools,
             });
+            this.journal("from_voice", "session.ready", { model: serverModel, mode: serverMode, loadedTools });
             // Emit a Phoenix span with the exact rendered system_prompt and tools
             // echoed by `show_prompt: true` so the 4B context window is inspectable.
             void withTraceSession(this.conversationId, () =>
@@ -305,6 +437,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
               conversationId: this.conversationId,
               thinking: false,
               thinkingLevel: this.config.gemini.thinkingLevel,
+              ...(this.playbackFeedback ? { playbackFeedback: true as const } : {}),
             });
             if (!settled) {
               settled = true;
@@ -320,10 +453,15 @@ export class AmphionLiveSession implements LiveVoiceSession {
         // Raw binary audio from AmphionLive's native dots talker (48 kHz mono PCM16)
         const bytes = toUint8Array(raw);
         if (bytes && bytes.byteLength > 0) {
-          if (!this.working) {
-            this.working = true;
-            this.onEvent({ type: "interaction_status", working: true });
+          // Counted, never a line each: the totals ride on reply.started / reply.done.
+          if (this.replyOpen) {
+            this.replyAudioChunks++;
+            this.replyAudioBytes += bytes.byteLength;
+          } else {
+            this.audioOutsideReply++;
           }
+          // Audio never sets `working`: a reply's last patch arrives after its
+          // reply.done, and would leave the session working with nothing to end it.
           const base64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
           this.onEvent({
             type: "audio",
@@ -366,9 +504,18 @@ export class AmphionLiveSession implements LiveVoiceSession {
     const type = typeof msg.type === "string" ? msg.type : "";
 
     if (type === "reply.started") {
+      // Audio counted here arrived after the last reply.done and before this reply.
+      this.journal("from_voice", "reply.started", {
+        forced: msg.forced === true,
+        audioOutsideReply: this.audioOutsideReply,
+      });
+      this.replyOpen = true;
+      this.replyAudioChunks = 0;
+      this.replyAudioBytes = 0;
+      this.audioOutsideReply = 0;
       this.flushUserTranscript();
-      this.working = true;
-      this.onEvent({ type: "interaction_status", working: true });
+      this.onEvent({ type: "reply_started" });
+      this.updateWorking("reply.started");
       return;
     }
 
@@ -380,9 +527,10 @@ export class AmphionLiveSession implements LiveVoiceSession {
             ? msg.delta
             : "";
       if (chunk) {
-        if (!this.working) {
-          this.working = true;
-          this.onEvent({ type: "interaction_status", working: true });
+        if (!this.replyOpen) {
+          // Text with no reply.started before it still opens the reply.
+          this.replyOpen = true;
+          this.updateWorking("reply.text");
         }
         this.currentTurnText += chunk;
         this.onEvent({ type: "text", text: chunk });
@@ -393,6 +541,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
     if (type === "user.text" || type === "user_text" || type === "input.text") {
       const text = typeof msg.text === "string" ? msg.text : "";
       if (text) {
+        this.journal("from_voice", "user.text", { final: msg.final !== false }, text);
         this.currentUserText += text;
         if (msg.final !== false) this.flushUserTranscript();
       }
@@ -401,15 +550,21 @@ export class AmphionLiveSession implements LiveVoiceSession {
 
     if (type === "tool_call") {
       const name = typeof msg.name === "string" ? msg.name : "";
-      if (!name) return;
       const args = parseToolArgs(msg.args ?? msg.arguments);
-      this.working = true;
-      this.onEvent({ type: "interaction_status", working: true });
+      this.journal(
+        "from_voice",
+        "tool_call",
+        { name, kind: typeof args.kind === "string" ? args.kind : undefined },
+        typeof args.text === "string" ? args.text : safeJson(args),
+      );
+      if (!name) return;
+      this.rejectedInARow = 0;
       void this.handleToolCall(name, args);
       return;
     }
 
     if (type === "yield") {
+      this.journal("from_voice", "yield", { prob: typeof msg.prob === "number" ? msg.prob : undefined });
       // User barged in: tell the client to immediately clear queued playback audio.
       this.yieldedInTurn = true;
       this.onEvent({ type: "interrupted" });
@@ -417,25 +572,73 @@ export class AmphionLiveSession implements LiveVoiceSession {
     }
 
     if (type === "reply.done") {
+      this.journal(
+        "from_voice",
+        "reply.done",
+        {
+          reason: typeof msg.reason === "string" ? msg.reason : undefined,
+          audioChunks: this.replyAudioChunks,
+          audioBytes: this.replyAudioBytes,
+          inFlight: this.inFlight.size,
+        },
+        typeof msg.text === "string" ? msg.text : undefined,
+      );
+      this.replyOpen = false;
       this.onEvent({ type: "audio_turn_complete" });
-      if (this.activeDelegationCount === 0) {
-        this.working = false;
-        this.onEvent({ type: "interaction_status", working: false });
-        this.finishInteraction();
-      }
+      this.updateWorking("reply.done");
+      if (this.inFlight.size === 0) this.finishInteraction();
       if (this.pendingVoiceWrites) await this.pendingVoiceWrites;
+      return;
+    }
+
+    if (type === "tool_call.rejected") {
+      // AmphionLive dropped a tool call the model was still writing: nothing was
+      // handed to us, and the model tends to say it is on it anyway.
+      this.rejectedInARow++;
+      this.journal("from_voice", "tool_call.rejected", {
+        reason: typeof msg.reason === "string" ? msg.reason : undefined,
+        tokens: typeof msg.tokens === "number" ? msg.tokens : undefined,
+        inARow: this.rejectedInARow,
+      });
+      this.onEvent({ type: "notice", message: DROPPED_CALL_SCREEN_NOTICE });
+      if (this.rejectedInARow >= 2) {
+        this.rejectedInARow = 0;
+        this.sendToolMessage(DROPPED_CALL_VOICE_NOTICE);
+      }
+      return;
+    }
+
+    if (type === "audio.end") {
+      // After the reply's last audio patch. Its reply.done waits for `playbackDrained`.
+      const id = typeof msg.id === "string" || typeof msg.id === "number" ? String(msg.id) : "";
+      this.journal("from_voice", "audio.end", {
+        id,
+        audioChunks: this.replyAudioChunks,
+        audioBytes: this.replyAudioBytes,
+      });
+      if (id) this.onEvent({ type: "audio_end", id });
       return;
     }
 
     if (type === "error") {
       const message = typeof msg.message === "string" ? msg.message : "AmphionLive error";
+      this.journal("from_voice", "error", {}, message);
       log.warn("AmphionLive server error event", { conversationId: this.conversationId, message });
       this.onEvent({ type: "error", message });
+      return;
     }
+
+    // Anything this session does not act on, so a new server event is seen
+    // here rather than dropped. `stats` arrives every two seconds.
+    if (type !== "stats") this.journal("from_voice", "unknown", { type }, safeJson(msg));
   }
 
   private sendToolMessage(text: string): void {
-    if (this.closed || !this.ws || this.ws.readyState !== WS_OPEN) return;
+    if (this.closed || !this.ws || this.ws.readyState !== WS_OPEN) {
+      this.journal("to_voice", "tool_message", { sent: false }, text);
+      return;
+    }
+    this.journal("to_voice", "tool_message", { sent: true }, text);
     this.ws.send(
       JSON.stringify({
         type: "input.text",
@@ -453,11 +656,13 @@ export class AmphionLiveSession implements LiveVoiceSession {
     }
 
     if (name !== "delegate") {
+      this.journal("backend", "delegation.rejected", { reason: "unsupported_tool", name });
       this.sendToolMessage(`result failed ${name}: unsupported tool — use delegate for all tasks and memory requests.`);
       return;
     }
 
     if (!this.coordinator) {
+      this.journal("backend", "delegation.rejected", { reason: "no_coordinator" });
       this.sendToolMessage("result failed: backend assistant is not connected in this session.");
       return;
     }
@@ -466,29 +671,47 @@ export class AmphionLiveSession implements LiveVoiceSession {
     const text = typeof args.text === "string" ? args.text.trim() : "";
 
     if (kind === "cancel") {
-      this.clearActiveDelegation();
-      await this.coordinator.cancel(this.conversationId);
-      this.sendToolMessage("result stopped: cancelled the running request.");
+      // The turns stopped here are answered by the one notice below, not one each.
+      const silenced = this.silenceDelegations();
+      this.journal("backend", "delegation.cancel", { silenced, inFlight: this.inFlight.size });
+      const stopped = await this.coordinator.cancel(this.conversationId);
+      this.sendToolMessage(
+        stopped ? "result stopped: cancelled the running request." : "result stopped: nothing was running.",
+      );
       return;
     }
 
     if (!text) {
+      this.journal("backend", "delegation.rejected", { reason: "empty_text", kind });
       this.sendToolMessage("result failed: delegate requires a non-empty text request.");
       return;
     }
 
     if (kind === "interrupt") {
-      this.clearActiveDelegation();
-      await this.coordinator.cancel(this.conversationId);
+      // Replaced, not reported: the answer the voice model is owed is the new request's.
+      const silenced = this.silenceDelegations();
+      this.journal("backend", "delegation.interrupt", { silenced, inFlight: this.inFlight.size });
     }
-
-    await this.runDelegatedTurn(text);
+    // In flight before the first await, so a reply.done that lands meanwhile sees it.
+    const n = this.begin(true);
+    if (kind === "interrupt") {
+      try {
+        await this.coordinator.cancel(this.conversationId);
+      } catch (err) {
+        log.warn("Failed to cancel the turn an AmphionLive interrupt replaces", {
+          conversationId: this.conversationId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    await this.runDelegatedTurn(n, text, kind);
   }
 
   private async runLocalSessionTool(
     tool: AmphionSessionTool,
     args: Record<string, unknown>,
   ): Promise<void> {
+    const n = this.begin(false);
     let ok = true;
     let result: unknown;
     try {
@@ -512,85 +735,90 @@ export class AmphionLiveSession implements LiveVoiceSession {
       ),
     );
     this.sendToolMessage(toolText);
-  }
-
-  private clearActiveDelegation(): void {
-    if (this.activeDelegationUnsubscribe) {
-      this.activeDelegationUnsubscribe();
-      this.activeDelegationUnsubscribe = undefined;
-    }
+    this.end(n);
   }
 
   /**
    * Delegates a request to the standard Solenoid chat agent (e.g. Inkling on oMLX)
-   * via `SessionCoordinator.send`. Preserves full ToolBelt lazy loading, write
-   * approvals, Model Armor screening, and Phoenix OTel traces.
+   * via `SessionCoordinator.send`, and answers the voice model with that turn's
+   * own outcome. Preserves full ToolBelt lazy loading, write approvals, Model
+   * Armor screening, and Phoenix OTel traces.
    */
-  private async runDelegatedTurn(text: string): Promise<void> {
+  private async runDelegatedTurn(n: number, text: string, kind: string): Promise<void> {
     const coordinator = this.coordinator;
-    if (!coordinator || this.closed) return;
+    const work = this.inFlight.get(n);
+    if (!coordinator || !work || this.closed) {
+      this.end(n);
+      return;
+    }
 
     this.delegatedInTurn = true;
-    this.activeDelegationCount++;
-    let settled = false;
+    const startedAt = Date.now();
+    let turnId: string | undefined;
+    this.journal("backend", "delegation.started", { n, kind, inFlight: this.inFlight.size }, text);
 
-    const finish = (toolText: string) => {
-      if (settled) return;
-      settled = true;
-      this.clearActiveDelegation();
-      this.activeDelegationCount = Math.max(0, this.activeDelegationCount - 1);
-      void withTraceSession(this.conversationId, () =>
-        withSpanKind(
-          "TOOL",
-          "amphionlive.delegate",
-          {
-            [SemanticConventions.TOOL_NAME]: "delegate",
-            [SemanticConventions.INPUT_VALUE]: text,
-            [SemanticConventions.OUTPUT_VALUE]: toolText,
-          },
-          async () => {},
-        ),
-      );
-      if (!this.closed) {
-        this.sendToolMessage(toolText);
-        this.onEvent({ type: "turn_complete", agentText: "", toolSummary: null });
+    // The stream is only watched for an approval the running turn is waiting
+    // on. How the turn ended comes from the turn itself (`done`), never from
+    // the stream: its `message` could be another turn's, or the screen's cue
+    // to re-read after a voice turn was saved.
+    const unsubscribe = coordinator.subscribe(this.conversationId, (event: ChatEvent) => {
+      if (this.closed || this.runningDelegation() !== n) return;
+      if (event.type === "approval" || event.type === "deferred_approval") {
+        this.sendToolMessage(
+          `progress: waiting for the user to approve "${event.title}" on their screen before proceeding.`,
+        );
       }
-    };
+    });
 
+    let outcome: TurnOutcome;
     try {
-      this.clearActiveDelegation();
-      const unsubscribe = coordinator.subscribe(this.conversationId, (event: ChatEvent) => {
-        if (settled || this.closed) return;
-        if (event.type === "approval" || event.type === "deferred_approval") {
-          this.sendToolMessage(
-            `progress: waiting for the user to approve "${event.title}" on their screen before proceeding.`,
-          );
-          return;
-        }
-        if (event.type === "message") {
-          const summary = event.body.trim() || "(Completed)";
-          finish(`result done: ${summary}`);
-          return;
-        }
-        if (event.type === "cancelled") {
-          finish(`result stopped: ${event.reason || "cancelled"}`);
-          return;
-        }
-        if (event.type === "error") {
-          finish(`result failed: ${event.message}`);
-        }
-      });
-      this.activeDelegationUnsubscribe = unsubscribe;
-
-      await coordinator.send(this.conversationId, text);
+      const sent = await coordinator.send(this.conversationId, text);
+      turnId = sent.turnId;
+      this.journal("backend", "delegation.sent", { n, turnId });
+      outcome = await sent.done;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       log.warn("Failed to delegate AmphionLive turn to coordinator", {
         conversationId: this.conversationId,
         error: message,
       });
-      finish(`result failed: ${message}`);
+      outcome = { type: "error", message };
+    } finally {
+      unsubscribe();
     }
+
+    const toolText =
+      outcome.type === "message"
+        ? `result done: ${outcome.body.trim() || "(Completed)"}`
+        : outcome.type === "cancelled"
+          ? "result stopped: cancelled"
+          : `result failed: ${outcome.message}`;
+    this.journal("backend", "delegation.settled", {
+      n,
+      turnId,
+      outcome: outcome.type === "message" ? "done" : outcome.type === "cancelled" ? "stopped" : "failed",
+      silent: work.silent,
+      resultChars: toolText.length,
+      durationMs: Date.now() - startedAt,
+      inFlight: this.inFlight.size - 1,
+    });
+    void withTraceSession(this.conversationId, () =>
+      withSpanKind(
+        "TOOL",
+        "amphionlive.delegate",
+        {
+          [SemanticConventions.TOOL_NAME]: "delegate",
+          [SemanticConventions.INPUT_VALUE]: text,
+          [SemanticConventions.OUTPUT_VALUE]: toolText,
+        },
+        async () => {},
+      ),
+    );
+    if (!this.closed) {
+      if (!work.silent) this.sendToolMessage(toolText);
+      this.onEvent({ type: "turn_complete", agentText: "", toolSummary: null });
+    }
+    this.end(n);
   }
 
   private persist(what: string, write: () => Promise<unknown>): void {
@@ -661,6 +889,12 @@ export class AmphionLiveSession implements LiveVoiceSession {
     // persisted the user prompt, tool calls, approvals, and full reply into the
     // conversation checkpoint — avoid writing a duplicate voice turn.
     if (delegated) {
+      // What was said in this turn is dropped here, not stored.
+      this.journal("state", "voice_turn.skip", {
+        reason: "delegated",
+        userChars: userText.length,
+        assistantChars: body.length,
+      });
       if (this.coordinator) {
         this.coordinator.endVoiceTurn(this.conversationId);
       }
@@ -672,6 +906,11 @@ export class AmphionLiveSession implements LiveVoiceSession {
         this.coordinator.endVoiceTurn(this.conversationId);
         return;
       }
+      this.journal("state", "voice_turn.save", {
+        via: "coordinator",
+        userChars: userText.length,
+        assistantChars: body.length,
+      });
       const model = this.modelName;
       const coordinator = this.coordinator;
       const timestamp = new Date().toISOString();
@@ -692,6 +931,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
     }
 
     if (!body) return;
+    this.journal("state", "voice_turn.save", { via: "db", assistantChars: body.length });
     const at = new Date();
     this.persist("turn", () =>
       appendAgentMessage(this.db, this.conversationId, body, { toolSummary: null, note: null }, at),
@@ -754,8 +994,22 @@ export class AmphionLiveSession implements LiveVoiceSession {
       }
       this.onEvent({ type: "user_text", text });
       this.ws.send(JSON.stringify({ type: "input.text", role: "user", text }));
+      this.journal("to_voice", "input.text", { role: "user" }, text);
     } catch (err) {
       log.warn("Failed to send text to AmphionLive", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /** The client's speaker has played out the reply whose `audio_end` carried `id`. */
+  playbackDrained(id: string): void {
+    if (this.closed || !this.ready || !this.ws || this.ws.readyState !== WS_OPEN) return;
+    try {
+      this.ws.send(JSON.stringify({ type: "playback.drained", id }));
+      this.journal("to_voice", "playback.drained", { id });
+    } catch (err) {
+      log.warn("Failed to send playback.drained to AmphionLive", {
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -783,12 +1037,19 @@ export class AmphionLiveSession implements LiveVoiceSession {
   }
 
   private shutDown(): void {
+    // Before the reset below, so the line says what was still open at the end.
+    this.journal("state", "session.closed", {
+      working: this.working,
+      replyOpen: this.replyOpen,
+      audioOutsideReply: this.audioOutsideReply,
+      inFlight: this.inFlight.size,
+    });
     this.closed = true;
     this.ready = false;
     this.working = false;
+    this.replyOpen = false;
     this.pendingInputBytes = new Uint8Array(0);
-    this.clearActiveDelegation();
-    this.activeDelegationCount = 0;
+    this.inFlight.clear();
     this.finishInteraction();
     try {
       if (this.ws && this.ws.readyState === WS_OPEN) {

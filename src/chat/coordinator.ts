@@ -268,6 +268,16 @@ function extractPendingInterrupts(pending: unknown): PendingInterrupt[] {
 }
 
 /**
+ * How one turn ended, for whoever sent it. The conversation's event stream
+ * cannot say this: its `message` carries no turn, and one is also broadcast
+ * as the screen's cue to re-read after a voice turn is saved.
+ */
+export type TurnOutcome =
+  | { type: "message"; body: string }
+  | { type: "cancelled" }
+  | { type: "error"; message: string };
+
+/**
  * Per-conversation runtime coordinator owning active `solenoid-engine` `Session`
  * instances, persistent SSE subscriber fan-out, durable Phase 2 restart resume,
  * subagent `defer` settlement, and serialized Gemini Live voice turn appends.
@@ -346,18 +356,25 @@ export class SessionCoordinator {
     return voice ? { ...voice, calls: voice.calls.map((c) => ({ ...c })), opened: [...voice.opened] } : null;
   }
 
-  /** Enqueue a user turn into the conversation's serialized session queue. */
+  /**
+   * Enqueue a user turn into the conversation's serialized session queue.
+   * `done` settles when this turn does, across any approval it waits on, and
+   * never rejects.
+   */
   async send(
     conversationId: string,
     text: string,
     _options?: { now?: Date },
-  ): Promise<{ turnId: string }> {
+  ): Promise<{ turnId: string; done: Promise<TurnOutcome> }> {
     const entry = await this.ensureEntry(conversationId);
     const turnId = ulid();
-    void this.runSessionTurn(entry, (onEvent, signal) =>
+    const done = this.runSessionTurn(entry, (onEvent, signal) =>
       entry.session.send(text, { onEvent, signal }),
-    );
-    return { turnId };
+    ).catch((error): TurnOutcome => ({
+      type: "error",
+      message: error instanceof Error ? error.message : String(error),
+    }));
+    return { turnId, done };
   }
 
   /** Cancel the active in-flight turn for `conversationId`, if any. */
@@ -1149,7 +1166,7 @@ export class SessionCoordinator {
   private async runSessionTurn(
     entry: ConversationEntry,
     execute: (onEvent: (event: AGUIEvent) => void, signal: AbortSignal) => Promise<string>,
-  ): Promise<void> {
+  ): Promise<TurnOutcome> {
     this.cancelIdleEvict(entry);
     const abort = new AbortController();
     entry.activeAborts.add(abort);
@@ -1231,12 +1248,17 @@ export class SessionCoordinator {
       turnPromise = Promise.reject(error);
     }
 
+    // Aborted unless the turn says otherwise below.
+    let outcome: TurnOutcome = { type: "cancelled" };
     return turnPromise
       .then(
-        () => {},
+        (body) => {
+          outcome = { type: "message", body };
+        },
         (error) => {
           if (!(error instanceof AgentAbortedError)) {
             const message = error instanceof Error ? error.message : String(error);
+            outcome = { type: "error", message };
             log.warn("chat turn failed", {
               conversationId: entry.conversationId,
               error: message,
@@ -1257,7 +1279,8 @@ export class SessionCoordinator {
           this.broadcast(entry.conversationId, bufferedTerminal);
         }
         this.scheduleIdleEvictIfReady(entry);
-      });
+      })
+      .then(() => outcome);
   }
 
   private async chatHold(conversationId: string, hold: boolean): Promise<void> {

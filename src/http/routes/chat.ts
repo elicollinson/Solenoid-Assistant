@@ -447,12 +447,15 @@ export function createChatRoutes(
      *   - `room`: optional room name for context (e.g. `office`, `kitchen`)
      *   - `conversationId`: optional existing conversation ID (defaults to a fresh conversation)
      *   - `audio`: `binary` (default, raw 48 kHz mono PCM16 out) or `base64` (JSON audio events)
+     *   - `playback_feedback`: `1` when the client answers each `audio_end` with
+     *     `{"type":"playback_drained","id"}` once its speaker has played the reply out
      */
     .ws("/api/voice/satellite", {
       query: t.Object({
         room: t.Optional(t.String()),
         conversationId: t.Optional(t.String()),
         audio: t.Optional(t.String()),
+        playback_feedback: t.Optional(t.String()),
       }),
       beforeHandle({ headers, set }) {
         const expectedToken = loadRuntimeConfig().voiceSatellite.token;
@@ -532,6 +535,7 @@ export function createChatRoutes(
           ...(useCoordinator ? { coordinator: coordinatorFor() } : {}),
           sessionTools,
           voiceNote,
+          playbackFeedback: ws.data.query.playback_feedback === "1",
           onEvent: (event) => {
             try {
               if (binaryAudioOut && event.type === "audio") {
@@ -587,11 +591,13 @@ export function createChatRoutes(
         try {
           const payload = typeof msg === "string" ? JSON.parse(msg) : msg;
           if (payload && typeof payload === "object") {
-            const data = payload as { type?: string; data?: string; text?: string };
+            const data = payload as { type?: string; data?: string; text?: string; id?: string };
             if (data.type === "audio" && typeof data.data === "string") {
               liveSession.sendAudio(data.data);
             } else if (data.type === "text" && typeof data.text === "string") {
               liveSession.sendText(data.text);
+            } else if (data.type === "playback_drained" && typeof data.id === "string") {
+              liveSession.playbackDrained(data.id);
             } else if (data.type === "stop") {
               await liveSession.close();
               ws.close();

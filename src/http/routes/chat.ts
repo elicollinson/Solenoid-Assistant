@@ -572,8 +572,15 @@ export function createChatRoutes(
             "Keep spoken replies brief and natural.";
 
         const carry = newPcmCarry();
+        // Gemini Live does not say when a reply starts. The satellite needs to
+        // know: after a barge-in it discards audio until the next reply begins.
+        let replyOpen = false;
         const onEvent = (event: LiveVoiceEvent) => {
           try {
+            if (gemini && event.type === "audio" && !replyOpen) {
+              replyOpen = true;
+              ws.send(JSON.stringify({ type: "reply_started" }));
+            }
             if (binaryAudioOut && event.type === "audio") {
               const pcm = Buffer.from(event.data, "base64");
               const rate = Number(/rate=(\d+)/.exec(event.mimeType)?.[1]) || SATELLITE_SPEAKER_RATE;
@@ -583,6 +590,7 @@ export function createChatRoutes(
             }
             if (event.type === "interrupted" || event.type === "audio_turn_complete") {
               // The next reply does not continue this one's waveform.
+              replyOpen = false;
               carry.last = null;
               carry.odd = null;
             }

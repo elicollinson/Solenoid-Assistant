@@ -19,7 +19,12 @@ import {
 } from "../core/tracing";
 import type { ChatEvent } from "../shared/chat";
 import type { SessionCoordinator, TurnOutcome } from "./coordinator";
-import { GeminiLiveSession, type GeminiLiveEvent, type GeminiLiveSessionOptions } from "./geminiLive";
+import {
+  GeminiLiveSession,
+  type GeminiLiveEvent,
+  type GeminiLiveSessionOptions,
+  type VoiceSessionTool,
+} from "./geminiLive";
 
 /**
  * AmphionLive's native full-duplex clock processes 16 kHz mono PCM16 in 80 ms
@@ -75,12 +80,7 @@ export interface AmphionWebSocketLike {
   close(code?: number, reason?: string): void;
 }
 
-export interface AmphionSessionTool {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
-  execute: (args: Record<string, unknown>) => Promise<unknown>;
-}
+export type AmphionSessionTool = VoiceSessionTool;
 
 const AMPHION_RESERVED_TOOL_NAMES = new Set(["delegate", "memory"]);
 

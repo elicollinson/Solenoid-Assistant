@@ -28,9 +28,25 @@ import {
 import { NotWaitingError, answerApproval, runChatTurn } from "../../chat/session";
 import { getDefaultCoordinator, type SessionCoordinator } from "../../chat/coordinator";
 import type { ChatEvent } from "../../chat/turn";
-import { AmphionLiveSession, createLiveVoiceSession, type LiveVoiceSession } from "../../chat/amphionLive";
+import {
+  AmphionLiveSession,
+  createLiveVoiceSession,
+  type LiveVoiceEvent,
+  type LiveVoiceSession,
+} from "../../chat/amphionLive";
+import { GeminiLiveSession } from "../../chat/geminiLive";
+import { newPcmCarry, upsamplePcm16 } from "../../chat/pcm";
 import { buildHomeAssistantVoiceTools } from "../../chat/homeAssistantVoiceTools";
 import { TOOL_GROUP_CATALOG, buildToolGroups } from "../../tools/groups";
+
+/** What a satellite's speaker stream runs at (EchoMuse's `em_wire.SPEAKER_RATE`). */
+const SATELLITE_SPEAKER_RATE = 48_000;
+/**
+ * How long after `end_conversation` a satellite session ends if no reply
+ * finishes first: a model that says goodbye and then calls the tool has no
+ * later end of reply to close on.
+ */
+const END_AFTER_GOODBYE_MS = 8_000;
 
 /** Read or write, by wire name, for every tool in the catalog. Built once. */
 let kindByTool: Map<string, "read" | "write"> | undefined;
@@ -439,9 +455,11 @@ export function createChatRoutes(
       },
     })
     /**
-     * Home Assistant / EchoMuse voice satellite WebSocket endpoint.
-     * Exposes fast allowlisted Home Assistant controls directly on AmphionLive's
-     * 4B frontend alongside built-in `delegate` -> Inkling (oMLX).
+     * Home Assistant / EchoMuse voice satellite WebSocket endpoint, on the
+     * configured voice provider. Gemini Live uses Solenoid's tools itself and
+     * its 24 kHz speech is raised to the speaker's 48 kHz here; AmphionLive
+     * hands work to the backend agent through its `delegate` tool. Either way
+     * the session also gets `end_conversation` and any Home Assistant controls.
      *
      * Query params:
      *   - `room`: optional room name for context (e.g. `office`, `kitchen`)
@@ -499,7 +517,26 @@ export function createChatRoutes(
         const room = ws.data.query.room?.trim();
         const binaryAudioOut = ws.data.query.audio !== "base64";
         const haTools = buildHomeAssistantVoiceTools(runtime.homeAssistant);
+        const gemini = runtime.voiceProvider === "gemini";
         let endingSession = false;
+        let endTimer: ReturnType<typeof setTimeout> | undefined;
+        const endSession = () => {
+          if (!endingSession) return;
+          endingSession = false;
+          if (endTimer) clearTimeout(endTimer);
+          try {
+            ws.send(JSON.stringify({ type: "session_ended" }));
+          } catch {
+            // The satellite has already gone.
+          }
+          void liveSession.close().finally(() => {
+            try {
+              ws.close();
+            } catch {
+              // Ignored
+            }
+          });
+        };
         const endConversationTool = {
           name: "end_conversation",
           description:
@@ -512,6 +549,8 @@ export function createChatRoutes(
           },
           execute: async () => {
             endingSession = true;
+            if (endTimer) clearTimeout(endTimer);
+            endTimer = setTimeout(endSession, END_AFTER_GOODBYE_MS);
             return { ending: true };
           },
         };
@@ -520,50 +559,69 @@ export function createChatRoutes(
         const haNote = haTools.length
           ? "Use your ha_* tools directly for instant smart-home device control, state checks, media playback, and timers. "
           : "";
-        const voiceNote =
-          `${roomPrefix}You are the live voice frontend for Solenoid Assistant. ${haNote}` +
-          "When the user says goodbye, stop listening, or asks to end the conversation, say a brief goodbye and call `end_conversation`. " +
-          "For anything else—calendar, email, messages, reminders, workflows, notes, finances, or web search—" +
-          'ALWAYS call the `delegate` tool with `kind: "task"` and the user\'s request in `text`. ' +
-          "If a `progress` update says an approval is waiting on the user's screen, let them know to approve it on their phone or Solenoid UI. " +
-          "Keep spoken replies brief and natural.";
+        const voiceNote = gemini
+          ? `${roomPrefix}You are speaking aloud through a smart speaker that has no screen. ` +
+            `Keep replies short and natural, with no lists or formatting. ${haNote}` +
+            "A change that needs approval is shown in the Solenoid app on the user's phone: tell them to approve it there. " +
+            "When the user says goodbye, stop listening, or that you are done, say a brief goodbye and call `end_conversation`."
+          : `${roomPrefix}You are the live voice frontend for Solenoid Assistant. ${haNote}` +
+            "When the user says goodbye, stop listening, or asks to end the conversation, say a brief goodbye and call `end_conversation`. " +
+            "For anything else—calendar, email, messages, reminders, workflows, notes, finances, or web search—" +
+            'ALWAYS call the `delegate` tool with `kind: "task"` and the user\'s request in `text`. ' +
+            "If a `progress` update says an approval is waiting on the user's screen, let them know to approve it on their phone or Solenoid UI. " +
+            "Keep spoken replies brief and natural.";
 
-        const liveSession = new AmphionLiveSession({
+        const carry = newPcmCarry();
+        // Gemini Live does not say when a reply starts. The satellite needs to
+        // know: after a barge-in it discards audio until the next reply begins.
+        let replyOpen = false;
+        const onEvent = (event: LiveVoiceEvent) => {
+          try {
+            if (gemini && event.type === "audio" && !replyOpen) {
+              replyOpen = true;
+              ws.send(JSON.stringify({ type: "reply_started" }));
+            }
+            if (binaryAudioOut && event.type === "audio") {
+              const pcm = Buffer.from(event.data, "base64");
+              const rate = Number(/rate=(\d+)/.exec(event.mimeType)?.[1]) || SATELLITE_SPEAKER_RATE;
+              const factor = SATELLITE_SPEAKER_RATE / rate;
+              ws.send(Number.isInteger(factor) && factor > 1 ? upsamplePcm16(pcm, factor, carry) : pcm);
+              return;
+            }
+            if (event.type === "interrupted" || event.type === "audio_turn_complete") {
+              // The next reply does not continue this one's waveform.
+              replyOpen = false;
+              carry.last = null;
+              carry.odd = null;
+            }
+            ws.send(JSON.stringify(event));
+            if (event.type === "audio_turn_complete") endSession();
+          } catch (err) {
+            log.warn("Failed to send event to voice satellite WS", {
+              conversationId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        };
+        const options = {
           db,
           conversationId,
           config: runtime,
           ...(useCoordinator ? { coordinator: coordinatorFor() } : {}),
           sessionTools,
           voiceNote,
-          playbackFeedback: ws.data.query.playback_feedback === "1",
-          onEvent: (event) => {
-            try {
-              if (binaryAudioOut && event.type === "audio") {
-                ws.send(Buffer.from(event.data, "base64"));
-                return;
-              }
-              ws.send(JSON.stringify(event));
-              if (endingSession && event.type === "audio_turn_complete") {
-                endingSession = false;
-                ws.send(JSON.stringify({ type: "session_ended" }));
-                void liveSession.close().finally(() => {
-                  try {
-                    ws.close();
-                  } catch {
-                    // Ignored
-                  }
-                });
-              }
-            } catch (err) {
-              log.warn("Failed to send event to voice satellite WS", {
-                conversationId,
-                error: err instanceof Error ? err.message : String(err),
-              });
-            }
-          },
-        });
+          onEvent,
+        };
+        const liveSession: LiveVoiceSession = gemini
+          ? new GeminiLiveSession(options)
+          : new AmphionLiveSession({ ...options, playbackFeedback: ws.data.query.playback_feedback === "1" });
+        log.info("Voice satellite session starting", { conversationId, room, provider: runtime.voiceProvider });
 
-        (ws.data as unknown as { liveSession?: AmphionLiveSession }).liveSession = liveSession;
+        const held = ws.data as unknown as SatelliteSocketData;
+        held.liveSession = liveSession;
+        held.stopEndTimer = () => {
+          if (endTimer) clearTimeout(endTimer);
+        };
 
         try {
           await liveSession.start();
@@ -575,16 +633,21 @@ export function createChatRoutes(
         }
       },
       async message(ws, msg: unknown) {
-        const liveSession = (ws.data as unknown as { liveSession?: AmphionLiveSession }).liveSession;
+        const liveSession = (ws.data as unknown as SatelliteSocketData).liveSession;
         if (!liveSession || liveSession.isClosed) return;
 
-        // Raw binary 16 kHz mono PCM16 from EchoMuse / voice satellite
+        // Raw binary 16 kHz mono PCM16 from EchoMuse / voice satellite. Both
+        // providers take that rate; AmphionLive wants it in exact 80 ms frames.
+        const feed = (bytes: Uint8Array) => {
+          if (liveSession instanceof AmphionLiveSession) liveSession.sendAudioBytes(bytes);
+          else liveSession.sendAudio(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64"));
+        };
         if (msg instanceof Uint8Array) {
-          liveSession.sendAudioBytes(msg);
+          feed(msg);
           return;
         }
         if (msg instanceof ArrayBuffer) {
-          liveSession.sendAudioBytes(new Uint8Array(msg));
+          feed(new Uint8Array(msg));
           return;
         }
 
@@ -597,7 +660,7 @@ export function createChatRoutes(
             } else if (data.type === "text" && typeof data.text === "string") {
               liveSession.sendText(data.text);
             } else if (data.type === "playback_drained" && typeof data.id === "string") {
-              liveSession.playbackDrained(data.id);
+              if (liveSession instanceof AmphionLiveSession) liveSession.playbackDrained(data.id);
             } else if (data.type === "stop") {
               await liveSession.close();
               ws.close();
@@ -610,8 +673,15 @@ export function createChatRoutes(
         }
       },
       close(ws) {
-        const liveSession = (ws.data as unknown as { liveSession?: AmphionLiveSession }).liveSession;
-        void liveSession?.close();
+        const held = ws.data as unknown as SatelliteSocketData;
+        held.stopEndTimer?.();
+        void held.liveSession?.close();
       },
     });
+}
+
+/** What a satellite socket keeps between its handlers. */
+interface SatelliteSocketData {
+  liveSession?: LiveVoiceSession;
+  stopEndTimer?: () => void;
 }

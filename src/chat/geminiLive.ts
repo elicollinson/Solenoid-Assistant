@@ -114,12 +114,27 @@ export type GeminiLiveEvent =
   | { type: "error"; message: string }
   | { type: "close"; reason?: string };
 
+/**
+ * A tool one voice session offers on top of the catalog: a smart speaker's
+ * `end_conversation`, Home Assistant controls. It runs without an approval.
+ */
+export interface VoiceSessionTool {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  execute: (args: Record<string, unknown>) => Promise<unknown>;
+}
+
 export interface GeminiLiveSessionOptions {
   db: Db;
   conversationId: string;
   config?: RuntimeConfig;
   coordinator?: SessionCoordinator;
   onEvent: (event: GeminiLiveEvent) => void;
+  /** Tools for this session only, beside the catalog's. */
+  sessionTools?: VoiceSessionTool[];
+  /** Said to the voice model only, after the standard prompt: where it is speaking, how a session ends. */
+  voiceNote?: string;
 }
 
 /** A call Gemini is waiting on. `abort` releases an approval it is held at. */
@@ -294,6 +309,8 @@ export class GeminiLiveSession {
   private readonly config: RuntimeConfig;
   private readonly coordinator?: SessionCoordinator;
   private readonly onEvent: (event: GeminiLiveEvent) => void;
+  private readonly sessionTools: VoiceSessionTool[];
+  private readonly voiceNote?: string;
   private session?: Session;
   private closed = false;
   private connectionGeneration = 0;
@@ -320,6 +337,8 @@ export class GeminiLiveSession {
     this.config = { ...config, gemini: { ...config.gemini } };
     this.coordinator = options.coordinator;
     this.onEvent = options.onEvent;
+    this.sessionTools = options.sessionTools ?? [];
+    this.voiceNote = options.voiceNote;
     // A legacy standard-3.8 override predates thinking on a single model: that
     // endpoint rejects thinkingConfig, so keep the old thinking-off + BLOCKING
     // semantics for it instead of failing every connect.
@@ -374,6 +393,24 @@ export class GeminiLiveSession {
         });
       }
     }
+
+    // 3. This session's own tools. A catalog tool keeps its name.
+    for (const tool of this.sessionTools) {
+      if (this.toolsByName.has(tool.name)) continue;
+      this.toolsByName.set(tool.name, {
+        name: tool.name,
+        kind: "read",
+        description: tool.description,
+        execute: async (args: unknown) =>
+          tool.execute(args && typeof args === "object" ? (args as Record<string, unknown>) : {}),
+      });
+      this.declarations.push({
+        name: tool.name,
+        behavior: this.extendedThinking ? Behavior.NON_BLOCKING : Behavior.BLOCKING,
+        description: tool.description,
+        parameters: sanitizeGeminiSchema(tool.parameters) as unknown as FunctionDeclaration["parameters"],
+      });
+    }
   }
 
   async start(): Promise<void> {
@@ -390,7 +427,9 @@ export class GeminiLiveSession {
     const ai = new GoogleGenAI({ apiKey, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
     const model = this.config.gemini.liveModel || DEFAULT_LIVE_MODEL;
 
-    const datedPrompt = `${chatSystemPrompt()}\n\n${VOICE_APPROVAL_NOTE}\n\n${today()}`;
+    const datedPrompt = [chatSystemPrompt(), VOICE_APPROVAL_NOTE, this.voiceNote, today()]
+      .filter(Boolean)
+      .join("\n\n");
 
     // Mark conversation as voice-invoked in the DB
     await markConversationVoiceInvoked(this.db, this.conversationId, model);

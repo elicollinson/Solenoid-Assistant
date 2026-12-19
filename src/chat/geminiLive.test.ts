@@ -312,6 +312,66 @@ test("a write is refused, not run, when there is no screen to approve it on", as
   });
 });
 
+test("a session's own tools and note: declared beside the catalog, said in the prompt, run without an approval", async () => {
+  let connection!: LiveConnectParameters;
+  const responses: unknown[] = [];
+  const connect = spyOn(Live.prototype, "connect").mockImplementation(async (params) => {
+    connection = params;
+    return { close() {}, sendToolResponse: (response: unknown) => responses.push(response),
+      sendClientContent() {} } as unknown as Session;
+  });
+  const ended: Array<Record<string, unknown>> = [];
+  const session = new GeminiLiveSession({
+    db,
+    conversationId,
+    config: loadRuntimeConfig({ GEMINI_API_KEY: "test-only" }),
+    onEvent: () => {},
+    voiceNote: "You are speaking through the kitchen smart speaker.",
+    sessionTools: [
+      {
+        name: "end_conversation",
+        description: "End the live voice conversation.",
+        parameters: { type: "object", properties: { reason: { type: "string" } } },
+        execute: async (args) => {
+          ended.push(args);
+          return { ending: true };
+        },
+      },
+      // A catalog tool keeps its name: this one must not replace it.
+      { name: "reminders_list", description: "Shadow.", parameters: { type: "object", properties: {} },
+        execute: async () => { throw new Error("shadowed a catalog tool"); } },
+    ],
+  });
+  try {
+    await session.start();
+    await connection.callbacks.onmessage(Object.assign(new LiveServerMessage(), { setupComplete: {} }));
+    const config = connection.config!;
+    const prompt = (config.systemInstruction as { parts: Array<{ text: string }> }).parts[0]!.text;
+    expect(prompt).toContain("You are speaking through the kitchen smart speaker.");
+    // The note follows the standard prompt and the approval note; the date stays last.
+    expect(prompt.indexOf("This is a spoken conversation.")).toBeLessThan(prompt.indexOf("kitchen smart speaker"));
+
+    const declarations = (config.tools as Array<{ functionDeclarations?: Array<{ name?: string; description?: string }> }>)
+      .flatMap((tool) => tool.functionDeclarations ?? []);
+    expect(declarations.filter((d) => d.name === "end_conversation")).toHaveLength(1);
+    const reminders = declarations.filter((d) => d.name === "reminders_list");
+    expect(reminders).toHaveLength(1);
+    expect(reminders[0]!.description).not.toBe("Shadow.");
+
+    await connection.callbacks.onmessage(Object.assign(new LiveServerMessage(), {
+      toolCall: { functionCalls: [{ id: "end-1", name: "end_conversation", args: { reason: "goodbye" } }] },
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(ended).toEqual([{ reason: "goodbye" }]);
+    expect(responses).toEqual([
+      { functionResponses: [{ id: "end-1", name: "end_conversation", response: { ending: true } }] },
+    ]);
+  } finally {
+    await session.close();
+    connect.mockRestore();
+  }
+});
+
 test("offers no built-in Google search: web search must be a visible tool call", async () => {
   await withLiveHarness(async ({ connection }) => {
     const tools = (connection.config?.tools ?? []) as Array<Record<string, unknown>>;

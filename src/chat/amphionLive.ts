@@ -39,7 +39,17 @@ export const VOICE_JOURNAL_MESSAGE = "voice.journal";
 /** How much of any spoken or sent text a journal line keeps; `textChars` is the full length. */
 const JOURNAL_TEXT_CHARS = 300;
 
-export type LiveVoiceEvent = GeminiLiveEvent;
+/**
+ * What a voice client is sent. Beyond Gemini's events, AmphionLive adds the
+ * start of a reply and, when the client asked for playback feedback, the true
+ * end of a reply's audio: `audio_end` follows the last audio patch, which
+ * `audio_turn_complete` (AmphionLive's `reply.done`) does not.
+ */
+export type LiveVoiceEvent =
+  | GeminiLiveEvent
+  | (Extract<GeminiLiveEvent, { type: "ready" }> & { playbackFeedback: true })
+  | { type: "reply_started" }
+  | { type: "audio_end"; id: string };
 
 export interface LiveVoiceSession {
   readonly isClosed: boolean;
@@ -78,6 +88,13 @@ export interface AmphionLiveSessionOptions extends GeminiLiveSessionOptions {
   sessionTools?: AmphionSessionTool[];
   /** Optional override for the voice frontend instruction note. */
   voiceNote?: string;
+  onEvent: (event: LiveVoiceEvent) => void;
+  /**
+   * The client reports when its speaker has played a reply out (see
+   * `playbackDrained`). Only for a client that will: AmphionLive holds each
+   * `reply.done` for that report, up to 30 seconds.
+   */
+  playbackFeedback?: boolean;
 }
 
 const VOICE_DELEGATION_NOTE =
@@ -125,6 +142,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
     parameters: Record<string, unknown>;
   }> = [];
   private readonly voiceNote: string;
+  private readonly playbackFeedback: boolean;
   private ws?: AmphionWebSocketLike;
   private closed = false;
   private ready = false;
@@ -160,6 +178,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
     this.onEvent = options.onEvent;
     this.createWebSocket = options.createWebSocket ?? ((url) => new WebSocket(url) as unknown as AmphionWebSocketLike);
     this.voiceNote = options.voiceNote ?? VOICE_DELEGATION_NOTE;
+    this.playbackFeedback = options.playbackFeedback === true;
     for (const tool of options.sessionTools ?? []) {
       if (AMPHION_RESERVED_TOOL_NAMES.has(tool.name) || this.sessionToolsByName.has(tool.name)) continue;
       this.sessionToolsByName.set(tool.name, tool);
@@ -288,6 +307,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
                 ? { session_tools: this.sessionToolDeclarations }
                 : {}),
               show_prompt: true,
+              ...(this.playbackFeedback ? { playback_feedback: true } : {}),
             }),
           );
           this.journal("to_voice", "session.start", {
@@ -295,6 +315,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
             voice,
             lang,
             instructionsChars: instructions.length,
+            playbackFeedback: this.playbackFeedback,
             sessionTools: this.sessionToolDeclarations.map((tool) => tool.name).join(","),
           });
         } catch (err) {
@@ -358,6 +379,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
               conversationId: this.conversationId,
               thinking: false,
               thinkingLevel: this.config.gemini.thinkingLevel,
+              ...(this.playbackFeedback ? { playbackFeedback: true as const } : {}),
             });
             if (!settled) {
               settled = true;
@@ -380,11 +402,8 @@ export class AmphionLiveSession implements LiveVoiceSession {
           } else {
             this.audioOutsideReply++;
           }
-          if (!this.working) {
-            this.journalWorking(true, "audio");
-            this.working = true;
-            this.onEvent({ type: "interaction_status", working: true });
-          }
+          // Audio never sets `working`: a reply's last patch arrives after its
+          // reply.done, and would leave the session working with nothing to end it.
           const base64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
           this.onEvent({
             type: "audio",
@@ -439,6 +458,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
       this.flushUserTranscript();
       this.journalWorking(true, "reply.started");
       this.working = true;
+      this.onEvent({ type: "reply_started" });
       this.onEvent({ type: "interaction_status", working: true });
       return;
     }
@@ -518,6 +538,18 @@ export class AmphionLiveSession implements LiveVoiceSession {
         this.finishInteraction();
       }
       if (this.pendingVoiceWrites) await this.pendingVoiceWrites;
+      return;
+    }
+
+    if (type === "audio.end") {
+      // After the reply's last audio patch. Its reply.done waits for `playbackDrained`.
+      const id = typeof msg.id === "string" || typeof msg.id === "number" ? String(msg.id) : "";
+      this.journal("from_voice", "audio.end", {
+        id,
+        audioChunks: this.replyAudioChunks,
+        audioBytes: this.replyAudioBytes,
+      });
+      if (id) this.onEvent({ type: "audio_end", id });
       return;
     }
 
@@ -903,6 +935,19 @@ export class AmphionLiveSession implements LiveVoiceSession {
       this.journal("to_voice", "input.text", { role: "user" }, text);
     } catch (err) {
       log.warn("Failed to send text to AmphionLive", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /** The client's speaker has played out the reply whose `audio_end` carried `id`. */
+  playbackDrained(id: string): void {
+    if (this.closed || !this.ready || !this.ws || this.ws.readyState !== WS_OPEN) return;
+    try {
+      this.ws.send(JSON.stringify({ type: "playback.drained", id }));
+      this.journal("to_voice", "playback.drained", { id });
+    } catch (err) {
+      log.warn("Failed to send playback.drained to AmphionLive", {
         error: err instanceof Error ? err.message : String(err),
       });
     }

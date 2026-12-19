@@ -336,6 +336,74 @@ describe("AmphionLiveSession", () => {
     }
   });
 
+  test("playback feedback: relays the end of a reply's audio and the client's drained report; audio alone never means working", async () => {
+    const loadChat = spyOn(chatQueries, "loadChat").mockImplementation(async () => ({ turns: [] }) as never);
+    const markVoice = spyOn(chatMutations, "markConversationVoiceInvoked").mockImplementation(async () => {});
+    try {
+      const run = async (playbackFeedback: boolean) => {
+        const socket = new FakeWebSocket();
+        const events: LiveVoiceEvent[] = [];
+        const session = new AmphionLiveSession({
+          db: {} as Db,
+          conversationId: "conv-playback",
+          config: loadRuntimeConfig({}),
+          onEvent: (event) => events.push(event),
+          createWebSocket: () => socket,
+          playbackFeedback,
+        });
+        const tick = () => new Promise((r) => setTimeout(r, 0));
+        const fromVoice = async (data: unknown) => {
+          await socket.onmessage!({ data });
+          await tick();
+        };
+        const json = (msg: object) => fromVoice(JSON.stringify(msg));
+        const started = session.start();
+        await tick();
+        socket.onopen!({});
+        await json({ type: "session.ready", mode: "delegation", model: "m", tools: [] });
+        await started;
+        return { socket, events, session, json, fromVoice };
+      };
+
+      // Asked for: session.start says so, `ready` confirms it, both ends of the reply are relayed.
+      const on = await run(true);
+      expect(JSON.parse(on.socket.sentText[0]!)).toMatchObject({ type: "session.start", playback_feedback: true });
+      expect(on.events.find((e) => e.type === "ready")).toMatchObject({ playbackFeedback: true });
+      await on.json({ type: "reply.started" });
+      await on.fromVoice(new Uint8Array(320));
+      await on.json({ type: "audio.end", id: "7", samples: 160 });
+      expect(on.events.map((e) => e.type).filter((t) => t !== "ready")).toEqual([
+        "reply_started",
+        "interaction_status",
+        "audio",
+        "audio_end",
+      ]);
+      expect(on.events.at(-1)).toEqual({ type: "audio_end", id: "7" });
+      on.session.playbackDrained("7");
+      expect(JSON.parse(on.socket.sentText.at(-1)!)).toEqual({ type: "playback.drained", id: "7" });
+      await on.session.close();
+
+      // Not asked for: nothing new is sent to AmphionLive, and the patch that
+      // follows reply.done does not put the session back to working.
+      const off = await run(false);
+      expect(JSON.parse(off.socket.sentText[0]!)).not.toHaveProperty("playback_feedback");
+      expect(off.events.find((e) => e.type === "ready")).not.toHaveProperty("playbackFeedback");
+      await off.json({ type: "reply.started" });
+      await off.fromVoice(new Uint8Array(320));
+      await off.json({ type: "reply.done", reason: "eos", text: "Hi." });
+      await off.fromVoice(new Uint8Array(320));
+      const status = off.events.filter((e) => e.type === "interaction_status");
+      expect(status).toEqual([
+        { type: "interaction_status", working: true },
+        { type: "interaction_status", working: false },
+      ]);
+      await off.session.close();
+    } finally {
+      loadChat.mockRestore();
+      markVoice.mockRestore();
+    }
+  });
+
   test("buildAmphionInstructions keeps newest turns within AmphionLive's 12,000-char limit", () => {
     const base = "System prompt";
     const lines = ["User: oldest", "Assistant: middle", "User: newest"];

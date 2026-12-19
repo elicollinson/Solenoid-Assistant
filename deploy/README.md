@@ -73,7 +73,7 @@ Four services, one image:
 
 ## 3. The image (`deploy/Dockerfile`)
 
-- **`oven/bun:1.3.6-slim`, not Alpine.** `onnxruntime-node` ships glibc `.so`
+- **`oven/bun:1.4.5-slim`, not Alpine.** `onnxruntime-node` ships glibc `.so`
   files and has no musl build — Prompt Guard would not load at all on Alpine.
 - **Four stages**: `deps` (dev deps, for Vite) → `web` (`bun run build:web`) →
   `prod-deps` (`--production`) → `runtime`. The runtime image gets prod

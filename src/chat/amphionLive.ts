@@ -10,7 +10,7 @@ import type { Db } from "../db";
 import { loadChat } from "../db/queries/chat";
 import { today } from "../agents/chat";
 import { appendAgentMessage, appendUserMessage, markConversationVoiceInvoked } from "../db/mutations/chat";
-import { log } from "../core/logger";
+import { log, type LogAttributes } from "../core/logger";
 import {
   SemanticConventions,
   safeJson,
@@ -30,6 +30,14 @@ export const AMPHION_FRAME_MS = 80;
 export const AMPHION_FRAME_BYTES = (AMPHION_INPUT_SAMPLE_RATE * AMPHION_FRAME_MS * 2) / 1000; // 2560
 /** AmphionLive's `layout.py` enforces `len(instructions) <= 12000`. */
 export const AMPHION_MAX_INSTRUCTIONS_CHARS = 12_000;
+/**
+ * The message on every line of a voice session's journal. Fixed, because the
+ * log monitor groups lines by message text: what happened goes in the fields.
+ * One session, in order: `voice.journal` with `conversationId`, sorted by `seq`.
+ */
+export const VOICE_JOURNAL_MESSAGE = "voice.journal";
+/** How much of any spoken or sent text a journal line keeps; `textChars` is the full length. */
+const JOURNAL_TEXT_CHARS = 300;
 
 export type LiveVoiceEvent = GeminiLiveEvent;
 
@@ -131,6 +139,13 @@ export class AmphionLiveSession implements LiveVoiceSession {
   private activeDelegationUnsubscribe?: () => void;
   private activeDelegationCount = 0;
   private pendingVoiceWrites: Promise<void> | null = null;
+  // Journal bookkeeping only: nothing below decides what the session does.
+  private journalSeq = 0;
+  private delegationSeq = 0;
+  private replyOpen = false;
+  private replyAudioChunks = 0;
+  private replyAudioBytes = 0;
+  private audioOutsideReply = 0;
 
   constructor(options: AmphionLiveSessionOptions) {
     this.db = options.db;
@@ -166,6 +181,36 @@ export class AmphionLiveSession implements LiveVoiceSession {
 
   private get outputSampleRate(): number {
     return this.negotiatedOutputSampleRate ?? (this.config.amphionlive.outputSampleRate || DEFAULT_AMPHIONLIVE_OUTPUT_SAMPLE_RATE);
+  }
+
+  /**
+   * One line for one thing crossing a boundary of this session: from or to the
+   * voice model, to or from the backend agent, or a change of the session's own
+   * state. `text` is cut to 300 characters. Never throws into the session.
+   */
+  private journal(
+    dir: "from_voice" | "to_voice" | "backend" | "state",
+    event: string,
+    fields: LogAttributes = {},
+    text?: string,
+  ): void {
+    try {
+      log.info(VOICE_JOURNAL_MESSAGE, {
+        conversationId: this.conversationId,
+        seq: ++this.journalSeq,
+        dir,
+        event,
+        ...fields,
+        ...(text === undefined ? {} : { text: text.slice(0, JOURNAL_TEXT_CHARS), textChars: text.length }),
+      });
+    } catch {
+      // A journal line is never worth a voice session.
+    }
+  }
+
+  /** Call before assigning `working`: a line only when the value really changes. */
+  private journalWorking(next: boolean, reason: string): void {
+    if (this.working !== next) this.journal("state", "working", { working: next, reason });
   }
 
   async start(): Promise<void> {
@@ -245,6 +290,13 @@ export class AmphionLiveSession implements LiveVoiceSession {
               show_prompt: true,
             }),
           );
+          this.journal("to_voice", "session.start", {
+            mode: "delegation",
+            voice,
+            lang,
+            instructionsChars: instructions.length,
+            sessionTools: this.sessionToolDeclarations.map((tool) => tool.name).join(","),
+          });
         } catch (err) {
           fail(err instanceof Error ? err.message : String(err), err);
         }
@@ -278,6 +330,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
               outputSampleRate: this.outputSampleRate,
               loadedTools,
             });
+            this.journal("from_voice", "session.ready", { model: serverModel, mode: serverMode, loadedTools });
             // Emit a Phoenix span with the exact rendered system_prompt and tools
             // echoed by `show_prompt: true` so the 4B context window is inspectable.
             void withTraceSession(this.conversationId, () =>
@@ -320,7 +373,15 @@ export class AmphionLiveSession implements LiveVoiceSession {
         // Raw binary audio from AmphionLive's native dots talker (48 kHz mono PCM16)
         const bytes = toUint8Array(raw);
         if (bytes && bytes.byteLength > 0) {
+          // Counted, never a line each: the totals ride on reply.started / reply.done.
+          if (this.replyOpen) {
+            this.replyAudioChunks++;
+            this.replyAudioBytes += bytes.byteLength;
+          } else {
+            this.audioOutsideReply++;
+          }
           if (!this.working) {
+            this.journalWorking(true, "audio");
             this.working = true;
             this.onEvent({ type: "interaction_status", working: true });
           }
@@ -366,7 +427,17 @@ export class AmphionLiveSession implements LiveVoiceSession {
     const type = typeof msg.type === "string" ? msg.type : "";
 
     if (type === "reply.started") {
+      // Audio counted here arrived after the last reply.done and before this reply.
+      this.journal("from_voice", "reply.started", {
+        forced: msg.forced === true,
+        audioOutsideReply: this.audioOutsideReply,
+      });
+      this.replyOpen = true;
+      this.replyAudioChunks = 0;
+      this.replyAudioBytes = 0;
+      this.audioOutsideReply = 0;
       this.flushUserTranscript();
+      this.journalWorking(true, "reply.started");
       this.working = true;
       this.onEvent({ type: "interaction_status", working: true });
       return;
@@ -381,6 +452,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
             : "";
       if (chunk) {
         if (!this.working) {
+          this.journalWorking(true, "reply.text");
           this.working = true;
           this.onEvent({ type: "interaction_status", working: true });
         }
@@ -393,6 +465,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
     if (type === "user.text" || type === "user_text" || type === "input.text") {
       const text = typeof msg.text === "string" ? msg.text : "";
       if (text) {
+        this.journal("from_voice", "user.text", { final: msg.final !== false }, text);
         this.currentUserText += text;
         if (msg.final !== false) this.flushUserTranscript();
       }
@@ -401,8 +474,15 @@ export class AmphionLiveSession implements LiveVoiceSession {
 
     if (type === "tool_call") {
       const name = typeof msg.name === "string" ? msg.name : "";
-      if (!name) return;
       const args = parseToolArgs(msg.args ?? msg.arguments);
+      this.journal(
+        "from_voice",
+        "tool_call",
+        { name, kind: typeof args.kind === "string" ? args.kind : undefined },
+        typeof args.text === "string" ? args.text : safeJson(args),
+      );
+      if (!name) return;
+      this.journalWorking(true, "tool_call");
       this.working = true;
       this.onEvent({ type: "interaction_status", working: true });
       void this.handleToolCall(name, args);
@@ -410,6 +490,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
     }
 
     if (type === "yield") {
+      this.journal("from_voice", "yield", { prob: typeof msg.prob === "number" ? msg.prob : undefined });
       // User barged in: tell the client to immediately clear queued playback audio.
       this.yieldedInTurn = true;
       this.onEvent({ type: "interrupted" });
@@ -417,8 +498,21 @@ export class AmphionLiveSession implements LiveVoiceSession {
     }
 
     if (type === "reply.done") {
+      this.journal(
+        "from_voice",
+        "reply.done",
+        {
+          reason: typeof msg.reason === "string" ? msg.reason : undefined,
+          audioChunks: this.replyAudioChunks,
+          audioBytes: this.replyAudioBytes,
+          activeDelegations: this.activeDelegationCount,
+        },
+        typeof msg.text === "string" ? msg.text : undefined,
+      );
+      this.replyOpen = false;
       this.onEvent({ type: "audio_turn_complete" });
       if (this.activeDelegationCount === 0) {
+        this.journalWorking(false, "reply.done");
         this.working = false;
         this.onEvent({ type: "interaction_status", working: false });
         this.finishInteraction();
@@ -429,13 +523,23 @@ export class AmphionLiveSession implements LiveVoiceSession {
 
     if (type === "error") {
       const message = typeof msg.message === "string" ? msg.message : "AmphionLive error";
+      this.journal("from_voice", "error", {}, message);
       log.warn("AmphionLive server error event", { conversationId: this.conversationId, message });
       this.onEvent({ type: "error", message });
+      return;
     }
+
+    // Anything this session does not act on, so a new server event is seen
+    // here rather than dropped. `stats` arrives every two seconds.
+    if (type !== "stats") this.journal("from_voice", "unknown", { type }, safeJson(msg));
   }
 
   private sendToolMessage(text: string): void {
-    if (this.closed || !this.ws || this.ws.readyState !== WS_OPEN) return;
+    if (this.closed || !this.ws || this.ws.readyState !== WS_OPEN) {
+      this.journal("to_voice", "tool_message", { sent: false }, text);
+      return;
+    }
+    this.journal("to_voice", "tool_message", { sent: true }, text);
     this.ws.send(
       JSON.stringify({
         type: "input.text",
@@ -453,17 +557,27 @@ export class AmphionLiveSession implements LiveVoiceSession {
     }
 
     if (name !== "delegate") {
+      this.journal("backend", "delegation.rejected", { reason: "unsupported_tool", name });
       this.sendToolMessage(`result failed ${name}: unsupported tool — use delegate for all tasks and memory requests.`);
       return;
     }
 
     if (!this.coordinator) {
+      this.journal("backend", "delegation.rejected", { reason: "no_coordinator" });
       this.sendToolMessage("result failed: backend assistant is not connected in this session.");
       return;
     }
 
     const kind = args.kind === "interrupt" || args.kind === "cancel" ? args.kind : "task";
     const text = typeof args.text === "string" ? args.text.trim() : "";
+
+    if (kind === "cancel" || (kind === "interrupt" && text)) {
+      // `hadListener`: a running delegation stops being listened for here.
+      this.journal("backend", `delegation.${kind}`, {
+        hadListener: Boolean(this.activeDelegationUnsubscribe),
+        activeDelegations: this.activeDelegationCount,
+      });
+    }
 
     if (kind === "cancel") {
       this.clearActiveDelegation();
@@ -473,6 +587,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
     }
 
     if (!text) {
+      this.journal("backend", "delegation.rejected", { reason: "empty_text", kind });
       this.sendToolMessage("result failed: delegate requires a non-empty text request.");
       return;
     }
@@ -482,7 +597,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
       await this.coordinator.cancel(this.conversationId);
     }
 
-    await this.runDelegatedTurn(text);
+    await this.runDelegatedTurn(text, kind);
   }
 
   private async runLocalSessionTool(
@@ -526,19 +641,33 @@ export class AmphionLiveSession implements LiveVoiceSession {
    * via `SessionCoordinator.send`. Preserves full ToolBelt lazy loading, write
    * approvals, Model Armor screening, and Phoenix OTel traces.
    */
-  private async runDelegatedTurn(text: string): Promise<void> {
+  private async runDelegatedTurn(text: string, kind: string): Promise<void> {
     const coordinator = this.coordinator;
     if (!coordinator || this.closed) return;
 
     this.delegatedInTurn = true;
     this.activeDelegationCount++;
     let settled = false;
+    // `n` ties this delegation's journal lines together; `turnId` is the backend's.
+    const n = ++this.delegationSeq;
+    const startedAt = Date.now();
+    let turnId: string | undefined;
+    this.journal("backend", "delegation.started", { n, kind, activeDelegations: this.activeDelegationCount }, text);
 
-    const finish = (toolText: string) => {
+    const finish = (toolText: string, settledBy: string) => {
       if (settled) return;
       settled = true;
       this.clearActiveDelegation();
       this.activeDelegationCount = Math.max(0, this.activeDelegationCount - 1);
+      this.journal("backend", "delegation.settled", {
+        n,
+        turnId,
+        settledBy,
+        outcome: toolText.startsWith("result done") ? "done" : toolText.startsWith("result stopped") ? "stopped" : "failed",
+        resultChars: toolText.length,
+        durationMs: Date.now() - startedAt,
+        activeDelegations: this.activeDelegationCount,
+      });
       void withTraceSession(this.conversationId, () =>
         withSpanKind(
           "TOOL",
@@ -558,6 +687,10 @@ export class AmphionLiveSession implements LiveVoiceSession {
     };
 
     try {
+      if (this.activeDelegationUnsubscribe) {
+        // An earlier delegation is still unsettled and is about to lose its listener.
+        this.journal("backend", "delegation.superseded", { n, activeDelegations: this.activeDelegationCount });
+      }
       this.clearActiveDelegation();
       const unsubscribe = coordinator.subscribe(this.conversationId, (event: ChatEvent) => {
         if (settled || this.closed) return;
@@ -569,27 +702,28 @@ export class AmphionLiveSession implements LiveVoiceSession {
         }
         if (event.type === "message") {
           const summary = event.body.trim() || "(Completed)";
-          finish(`result done: ${summary}`);
+          finish(`result done: ${summary}`, "message");
           return;
         }
         if (event.type === "cancelled") {
-          finish(`result stopped: ${event.reason || "cancelled"}`);
+          finish(`result stopped: ${event.reason || "cancelled"}`, "cancelled");
           return;
         }
         if (event.type === "error") {
-          finish(`result failed: ${event.message}`);
+          finish(`result failed: ${event.message}`, "error");
         }
       });
       this.activeDelegationUnsubscribe = unsubscribe;
 
-      await coordinator.send(this.conversationId, text);
+      turnId = (await coordinator.send(this.conversationId, text))?.turnId;
+      this.journal("backend", "delegation.sent", { n, turnId });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       log.warn("Failed to delegate AmphionLive turn to coordinator", {
         conversationId: this.conversationId,
         error: message,
       });
-      finish(`result failed: ${message}`);
+      finish(`result failed: ${message}`, "send_threw");
     }
   }
 
@@ -661,6 +795,12 @@ export class AmphionLiveSession implements LiveVoiceSession {
     // persisted the user prompt, tool calls, approvals, and full reply into the
     // conversation checkpoint — avoid writing a duplicate voice turn.
     if (delegated) {
+      // What was said in this turn is dropped here, not stored.
+      this.journal("state", "voice_turn.skip", {
+        reason: "delegated",
+        userChars: userText.length,
+        assistantChars: body.length,
+      });
       if (this.coordinator) {
         this.coordinator.endVoiceTurn(this.conversationId);
       }
@@ -672,6 +812,11 @@ export class AmphionLiveSession implements LiveVoiceSession {
         this.coordinator.endVoiceTurn(this.conversationId);
         return;
       }
+      this.journal("state", "voice_turn.save", {
+        via: "coordinator",
+        userChars: userText.length,
+        assistantChars: body.length,
+      });
       const model = this.modelName;
       const coordinator = this.coordinator;
       const timestamp = new Date().toISOString();
@@ -692,6 +837,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
     }
 
     if (!body) return;
+    this.journal("state", "voice_turn.save", { via: "db", assistantChars: body.length });
     const at = new Date();
     this.persist("turn", () =>
       appendAgentMessage(this.db, this.conversationId, body, { toolSummary: null, note: null }, at),
@@ -754,6 +900,7 @@ export class AmphionLiveSession implements LiveVoiceSession {
       }
       this.onEvent({ type: "user_text", text });
       this.ws.send(JSON.stringify({ type: "input.text", role: "user", text }));
+      this.journal("to_voice", "input.text", { role: "user" }, text);
     } catch (err) {
       log.warn("Failed to send text to AmphionLive", {
         error: err instanceof Error ? err.message : String(err),
@@ -783,6 +930,13 @@ export class AmphionLiveSession implements LiveVoiceSession {
   }
 
   private shutDown(): void {
+    // Before the reset below, so the line says what was still open at the end.
+    this.journal("state", "session.closed", {
+      working: this.working,
+      replyOpen: this.replyOpen,
+      audioOutsideReply: this.audioOutsideReply,
+      activeDelegations: this.activeDelegationCount,
+    });
     this.closed = true;
     this.ready = false;
     this.working = false;

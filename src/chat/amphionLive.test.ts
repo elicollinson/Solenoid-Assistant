@@ -1,12 +1,16 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { loadRuntimeConfig } from "../core/config";
+import { log } from "../core/logger";
 import type { Db } from "../db";
+import * as chatMutations from "../db/mutations/chat";
+import * as chatQueries from "../db/queries/chat";
 import type { ChatEvent } from "../shared/chat";
 import type { SessionCoordinator } from "./coordinator";
 import {
   AMPHION_FRAME_BYTES,
   AMPHION_MAX_INSTRUCTIONS_CHARS,
   AmphionLiveSession,
+  VOICE_JOURNAL_MESSAGE,
   buildAmphionInstructions,
   createLiveVoiceSession,
   type AmphionWebSocketLike,
@@ -236,6 +240,100 @@ describe("AmphionLiveSession", () => {
     ).toBe(true);
 
     await session.close();
+  });
+
+  test("journals what crosses each boundary of a session, in order, under one fixed message", async () => {
+    const socket = new FakeWebSocket();
+    const info = spyOn(log, "info");
+    // start() reads the transcript and marks the conversation; neither is under test.
+    const loadChat = spyOn(chatQueries, "loadChat").mockImplementation(async () => ({ turns: [] }) as never);
+    const markVoice = spyOn(chatMutations, "markConversationVoiceInvoked").mockImplementation(async () => {});
+    try {
+      let backend: ((event: ChatEvent) => void) | null = null;
+      const coordinator = {
+        subscribe: (_id: string, listener: (event: ChatEvent) => void) => {
+          backend = listener;
+          return () => {};
+        },
+        send: async () => ({ turnId: "turn-9" }),
+        cancel: async () => true,
+        appendVoiceTurn: async () => {},
+        endVoiceTurn: () => {},
+      } as unknown as SessionCoordinator;
+      const session = new AmphionLiveSession({
+        db: {} as Db,
+        conversationId: "conv-journal",
+        coordinator,
+        config: loadRuntimeConfig({}),
+        onEvent: () => {},
+        createWebSocket: () => socket,
+      });
+      const tick = () => new Promise((r) => setTimeout(r, 0));
+      const fromVoice = async (data: unknown) => {
+        await socket.onmessage!({ data });
+        await tick();
+      };
+      const json = (msg: object) => fromVoice(JSON.stringify(msg));
+
+      const started = session.start();
+      await tick();
+      socket.onopen!({});
+      await json({ type: "session.ready", mode: "delegation", model: "m", tools: [{}, {}] });
+      await started;
+
+      const request = "x".repeat(400);
+      await json({ type: "reply.started", forced: true });
+      await json({ type: "reply.text", delta: "On it." });
+      await fromVoice(new Uint8Array(320));
+      await json({ type: "tool_call", name: "delegate", arguments: { kind: "task", text: request } });
+      await json({ type: "reply.done", reason: "eos", text: "On it." });
+      // AmphionLive sends a reply's last audio patch after its reply.done.
+      await fromVoice(new Uint8Array(320));
+      await json({ type: "tool_call.rejected", reason: "control_boundary", tokens: 67 });
+      await json({ type: "stats", frame: 25 });
+      backend!({ type: "message", messageId: "m1", body: "Done.", note: null, toolSummary: null });
+      await session.close();
+
+      const lines = info.mock.calls
+        .filter(([message]) => message === VOICE_JOURNAL_MESSAGE)
+        .map(([, attrs]) => attrs as Record<string, unknown>);
+
+      expect(lines.map((line) => line.event)).toEqual([
+        "session.start",
+        "session.ready",
+        "reply.started",
+        "working",
+        "tool_call",
+        "delegation.started",
+        "delegation.sent",
+        "reply.done",
+        "unknown",
+        "delegation.settled",
+        "tool_message",
+        "session.closed",
+        "voice_turn.skip",
+      ]);
+      expect(lines.map((line) => line.seq)).toEqual(lines.map((_, index) => index + 1));
+      expect(lines.every((line) => line.conversationId === "conv-journal")).toBe(true);
+
+      const at = (event: string) => lines.find((line) => line.event === event)!;
+      expect(at("reply.started")).toMatchObject({ dir: "from_voice", forced: true });
+      // Words, cut to 300 characters, with the real length beside them.
+      expect(at("tool_call")).toMatchObject({ name: "delegate", kind: "task", text: "x".repeat(300), textChars: 400 });
+      expect(at("delegation.sent")).toMatchObject({ dir: "backend", n: 1, turnId: "turn-9" });
+      expect(at("reply.done")).toMatchObject({ reason: "eos", text: "On it.", audioChunks: 1, audioBytes: 320, activeDelegations: 1 });
+      expect(at("unknown")).toMatchObject({ type: "tool_call.rejected" });
+      expect(String(at("unknown").text)).toContain("control_boundary");
+      expect(at("delegation.settled")).toMatchObject({ n: 1, turnId: "turn-9", settledBy: "message", outcome: "done", activeDelegations: 0 });
+      expect(at("tool_message")).toMatchObject({ dir: "to_voice", sent: true, text: "result done: Done." });
+      // The patch after reply.done is counted as outside a reply, not as a line.
+      expect(at("session.closed")).toMatchObject({ audioOutsideReply: 1, working: true });
+      expect(at("voice_turn.skip")).toMatchObject({ reason: "delegated", assistantChars: 6 });
+    } finally {
+      info.mockRestore();
+      loadChat.mockRestore();
+      markVoice.mockRestore();
+    }
   });
 
   test("buildAmphionInstructions keeps newest turns within AmphionLive's 12,000-char limit", () => {

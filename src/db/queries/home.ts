@@ -8,6 +8,7 @@
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { countActivityEntries } from "./activity";
 import type { Db } from "../index";
+import { queryInChunks } from "../_batch";
 import * as s from "../schema";
 import type { HomePayload, HomeAction, HomeFeedItem, HomeStance } from "../../shared/home";
 import { capitalise, clock, dayKey, localHour, spell } from "./_format";
@@ -84,9 +85,9 @@ export async function loadHome(db: Db, now: Date = new Date(), surface: Surface 
   // Actions already invoked, or belonging to a settled decision, are omitted.
   const recActionRows = rec ? await db.select().from(s.actions).where(and(isNull(s.actions.invokedAt), eq(s.actions.subjectId, rec.id))).orderBy(asc(s.actions.ordinal)) : [];
   const actionDecisionIds = [...new Set(recActionRows.flatMap((a) => a.decisionId ? [a.decisionId] : []))];
-  const openDecisionIds = actionDecisionIds.length ? new Set((await db.select({
+  const openDecisionIds = new Set((await queryInChunks(actionDecisionIds, (chunk) => db.select({
     id: s.decisions.id
-  }).from(s.decisions).where(and(inArray(s.decisions.id, actionDecisionIds), eq(s.decisions.state, "open")))).map(d => d.id)) : new Set<string>();
+  }).from(s.decisions).where(and(inArray(s.decisions.id, [...chunk]), eq(s.decisions.state, "open"))))).map(d => d.id));
   const recActions: HomeAction[] = recActionRows.filter(a => !a.decisionId || openDecisionIds.has(a.decisionId)).map(a => ({
     id: a.id,
     label: a.label,

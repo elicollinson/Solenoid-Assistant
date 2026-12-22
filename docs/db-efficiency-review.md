@@ -18,31 +18,39 @@ are explicitly left for a follow-up rather than hidden.
 - **Workflow execution N+1** — `loadWorkflow` used to issue separate step,
   prose, log, transcript, and agent-run queries for every execution. The new
   `loadRunDetails` batches those reads and reuses the queue store's `toRun`
-  conversion, preserving trace, reference, and subagent formatting.
+  conversion, preserving trace, reference, and subagent formatting. Large ID
+  lists use `src/db/_batch.ts` (`queryInChunks`, 500 parameters per query)
+  instead of exceeding driver parameter limits.
 - **List-wide related-row reads** — recommendation and reminder list queries
   now restrict narratives, actions, and open decisions to the IDs on that
-  page. Reminder metadata joins workflow names instead of querying once per
-  link.
+  page, using bounded batches for large pages. Reminder metadata joins workflow
+  names instead of querying once per link.
 - **Screening repeat N+1** — `src/db/queries/screening.ts` (`repeatsOf`) now
-  groups all requested content hashes in one query. The new
+  groups requested content hashes in bounded batches. The new
   `screening_events_hash` index supports both repeat and released lookups.
 - **Checkpoint reconciliation N+1** — `src/db/chatCheckpoints.ts` now reads the
-  latest checkpoint for all running sessions with one `DISTINCT ON` query.
+  latest checkpoint for all running sessions with bounded `DISTINCT ON` batches.
 - **Built-in skill seeding N+1** — `src/db/skills.ts` preloads built-in rows in
   one query instead of selecting each slug separately.
 - **Collection verification N+1** — `src/db/mutations/importCollections.ts`
-  verifies all source receipts with one `IN` query. The per-record import
+  verifies source receipts in bounded `IN` batches. The per-record import
   path is still a follow-up (below).
 - **Shared write round trips** — `src/db/mutations/_shared.ts` batches
   multi-paragraph narrative and attribute inserts after the existing delete,
   retaining ordinal and empty-value behavior.
-- **Migration pool deadlock** — `src/db/index.ts` (`runMigrations`) now runs
-  Drizzle migrations on the same reserved connection that holds the advisory
-  lock. Previously a `max: 1` pool could wait for its only connection while
-  that connection was reserved.
+- **Migration pool deadlock and lock leakage** — `src/db/index.ts`
+  (`runMigrations`) now runs Drizzle migrations on the same reserved connection
+  that holds the advisory lock. Previously a `max: 1` pool could wait for its
+  only connection while that connection was reserved. Unlock failures now
+  propagate and close the reserved connection instead of silently returning a
+  session that may still hold the lock.
 - **Reminder count correctness and efficiency** — `src/db/queries/home.ts`
   counts due reminders in SQL, uses the app's local-day semantics, and excludes
   rows closed by `completed_at`, matching `groupFor` instead of counting them.
+- **Workflow-list skill N+1** — `loadWorkflows` now resolves skill presence for
+  the whole list with bounded ID/slug batches instead of one skill lookup per
+  workflow. The queue adapter also deduplicates rows that match both `root_id`
+  and `id` across batches.
 
 The three schema changes are in `drizzle/0004_db_efficiency.sql`:
 `workflow_runs_latest`, `activity_by_decision`, and `screening_events_hash`.
@@ -79,10 +87,11 @@ The three schema changes are in `drizzle/0004_db_efficiency.sql`:
 `db:test:local`. The README documents the exact `TEST_DATABASE_URL` and test
 commands. Compose configuration validation passes.
 
-`bun run typecheck` passes for the server and web projects, and the non-DB
-`src/db/schemaDoc.test.ts` suite passes (7 tests). The Postgres suite was not
-run in this environment because neither `TEST_DATABASE_URL` nor
-`SOLENOID_DBPROXY_TOKEN` is set, and the harness denied the attempted local
-Docker setup mutation. Use `bun run db:test:up` followed by
-`bun run db:test:local` with permission for that setup step; do not treat the
-unrun DB suite as validated here.
+`bun run typecheck` passes for the server and web projects. The non-DB
+`src/db/_batch.test.ts` suite passes (2 tests), including empty input, chunk
+boundaries, ordering, and sequential execution; `src/db/schemaDoc.test.ts`
+passes (7 tests). The Postgres suite was not run in this environment because
+neither `TEST_DATABASE_URL` nor `SOLENOID_DBPROXY_TOKEN` is set, and the harness
+denied the attempted local Docker setup mutation. Use `bun run db:test:up`
+followed by `bun run db:test:local` with permission for that setup step; do not
+treat the unrun DB suite as validated here.

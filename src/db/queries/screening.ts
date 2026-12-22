@@ -1,6 +1,7 @@
 // Reads and human review actions for the Screening page, plus retention sweeps.
 import { and, count, desc, eq, getTableColumns, inArray, isNull, lt, sql, type SQL } from "drizzle-orm";
 import { loadRuntimeConfig } from "../../core/config";
+import { queryInChunks } from "../_batch";
 import {
   IngestionActionError,
   loadIngestionOverview,
@@ -66,11 +67,11 @@ function toEvent(row: Omit<Row, "content">, repeats: number, textReleased: boole
 async function repeatsOf(db: Db, hashes: readonly string[]): Promise<Map<string, number>> {
   const unique = [...new Set(hashes)];
   if (!unique.length) return new Map();
-  const rows = await db
+  const rows = await queryInChunks(unique, (chunk) => db
     .select({ hash: s.screeningEvents.contentHash, n: count() })
     .from(s.screeningEvents)
-    .where(inArray(s.screeningEvents.contentHash, unique))
-    .groupBy(s.screeningEvents.contentHash);
+    .where(inArray(s.screeningEvents.contentHash, [...chunk]))
+    .groupBy(s.screeningEvents.contentHash));
   return new Map(rows.map((row) => [row.hash, Math.max(0, Number(row.n) - 1)]));
 }
 
@@ -80,10 +81,10 @@ async function releasedOf(db: Db, hashes: readonly string[]): Promise<Set<string
   if (!unique.length) return new Set();
   return new Set(
     (
-      await db
+      await queryInChunks(unique, (chunk) => db
         .select({ hash: s.screeningEvents.contentHash })
         .from(s.screeningEvents)
-        .where(and(inArray(s.screeningEvents.contentHash, unique), eq(s.screeningEvents.resolution, "released")))
+        .where(and(inArray(s.screeningEvents.contentHash, [...chunk]), eq(s.screeningEvents.resolution, "released"))))
     ).map((row) => row.hash),
   );
 }

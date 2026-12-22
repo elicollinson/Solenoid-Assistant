@@ -11,6 +11,7 @@
 // database holds no rows for. Those are read as written.
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import type { Db } from "../index";
+import { queryInChunks } from "../_batch";
 import * as s from "../schema";
 import type { ReminderDetailPayload, ReminderGate, ReminderGroup, ReminderHistoryLine, ReminderMeta, ReminderRow } from "../../shared/reminders";
 import type { HomeState } from "../../shared/home";
@@ -63,8 +64,9 @@ function rowFor(r: Reminder, note: string, gated: boolean, now: Date): ReminderR
 /** The one line each row shows, keyed by reminder. */
 async function blurbs(db: Db, reminderIds: readonly string[]): Promise<Map<string, string>> {
   const bySubject = new Map<string, string>();
-  if (!reminderIds.length) return bySubject;
-  for (const n of await db.select().from(s.narratives).where(and(eq(s.narratives.slot, "blurb"), inArray(s.narratives.subjectId, [...reminderIds])))) {
+  const ids = [...new Set(reminderIds)];
+  if (!ids.length) return bySubject;
+  for (const n of await queryInChunks(ids, (chunk) => db.select().from(s.narratives).where(and(eq(s.narratives.slot, "blurb"), inArray(s.narratives.subjectId, [...chunk]))))) {
     bySubject.set(n.subjectId, n.text);
   }
   return bySubject;
@@ -72,10 +74,11 @@ async function blurbs(db: Db, reminderIds: readonly string[]): Promise<Map<strin
 
 /** Which reminders have a decision genuinely open on them. */
 async function gatedIds(db: Db, reminderIds: readonly string[]): Promise<Set<string>> {
-  if (!reminderIds.length) return new Set();
-  return new Set((await db.select({
+  const ids = [...new Set(reminderIds)];
+  if (!ids.length) return new Set();
+  return new Set((await queryInChunks(ids, (chunk) => db.select({
     id: s.decisions.subjectId
-  }).from(s.decisions).where(and(eq(s.decisions.state, "open"), inArray(s.decisions.subjectId, [...reminderIds])))).flatMap(d => d.id ? [d.id] : []));
+  }).from(s.decisions).where(and(eq(s.decisions.state, "open"), inArray(s.decisions.subjectId, [...chunk]))))).flatMap(d => d.id ? [d.id] : []));
 }
 export async function loadReminders(db: Db, now: Date = new Date()): Promise<{ lede: string; rows: ReminderRow[] }> {
   const reminders = await db.select().from(s.reminders);

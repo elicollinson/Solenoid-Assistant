@@ -42,18 +42,22 @@ export async function touch(t: Tx, id: string, now: Date): Promise<void> {
   }).where(eq(s.entities.id, id));
 }
 
-/** One paragraph of agent prose in one slot. */
-export async function narrate(t: Tx, subjectId: string, slot: NarrativeSlot, text: string, generatedAt: Date, ordinal = 0): Promise<void> {
-  await t.insert(s.narratives).values({
+function narrativeRow(subjectId: string, slot: NarrativeSlot, text: string, generatedAt: Date, ordinal = 0) {
+  return {
     id: ulid(),
     subjectId,
     slot,
-    surface: "any",
+    surface: "any" as const,
     ordinal,
     text,
-    authoredBy: "agent",
+    authoredBy: "agent" as const,
     generatedAt
-  });
+  };
+}
+
+/** One paragraph of agent prose in one slot. */
+export async function narrate(t: Tx, subjectId: string, slot: NarrativeSlot, text: string, generatedAt: Date, ordinal = 0): Promise<void> {
+  await t.insert(s.narratives).values(narrativeRow(subjectId, slot, text, generatedAt, ordinal));
 }
 
 /** Everything written in one slot, gone. */
@@ -79,14 +83,8 @@ export async function writeProse(t: Tx, subjectId: string, slots: Partial<Record
     if (opts.only && value === undefined) continue;
     await clearSlot(t, subjectId, slot);
     const rows = typeof value === "string"
-      ? value ? [{
-          id: ulid(), subjectId, slot, surface: "any" as const, ordinal: 0,
-          text: value, authoredBy: "agent" as const, generatedAt: now,
-        }] : []
-      : (value ?? []).map((paragraph, ordinal) => ({
-          id: ulid(), subjectId, slot, surface: "any" as const, ordinal,
-          text: paragraph, authoredBy: "agent" as const, generatedAt: now,
-        }));
+      ? value ? [narrativeRow(subjectId, slot, value, now)] : []
+      : (value ?? []).map((paragraph, ordinal) => narrativeRow(subjectId, slot, paragraph, now, ordinal));
     if (rows.length) await t.insert(s.narratives).values(rows);
   }
 }

@@ -64,8 +64,14 @@ export async function runMigrations(db: Db, folder: string = MIGRATIONS_FOLDER):
     const migrationDb = drizzle({ client: lock, schema, casing: "snake_case" });
     await migrate(migrationDb, { migrationsFolder: folder, migrationsSchema: row!.schema });
   } finally {
-    await lock.unsafe("SELECT pg_advisory_unlock(hashtext('solenoid-migrate:' || current_schema()))").catch(() => {});
-    lock.release();
+    try {
+      await lock.unsafe("SELECT pg_advisory_unlock(hashtext('solenoid-migrate:' || current_schema()))");
+      lock.release();
+    } catch (error) {
+      // Do not return a session that may still hold the advisory lock to the pool.
+      await lock.close({ timeout: 0 });
+      throw error;
+    }
   }
 }
 

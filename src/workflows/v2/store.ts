@@ -25,8 +25,9 @@ import {
   type ScratchEntry,
   type ScratchStore,
 } from "@elicollinson/solenoid-engine";
-import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { rawGet } from "../../db/raw";
+import { queryInChunks } from "../../db/_batch";
 import { ulid, type Db } from "../../db";
 import * as s from "../../db/schema";
 
@@ -124,6 +125,40 @@ export class DrizzleQueueStore implements QueueStore {
       .orderBy(asc(s.agentRuns.createdAt), asc(s.agentRuns.id))
       )
       .map(toRun);
+  }
+
+  async parentAndChildren(runIds: readonly string[]): Promise<Map<string, { parent: HeadlessRun; children: HeadlessRun[] }>> {
+    const found = new Map<string, { parent: HeadlessRun; children: HeadlessRun[] }>();
+    const ids = [...new Set(runIds)];
+    if (!ids.length) return found;
+    const rowsById = new Map<string, Row>();
+    for (const row of await queryInChunks(ids, (chunk) => this.db
+      .select()
+      .from(s.agentRuns)
+      .where(or(inArray(s.agentRuns.rootId, [...chunk]), inArray(s.agentRuns.id, [...chunk]))))) {
+      // A child can match through root_id in one chunk and id in another.
+      rowsById.set(row.id, row);
+    }
+    const rows = [...rowsById.values()];
+    // Chunks are ordered together to preserve the store's normal queue order.
+    rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+    const byRoot = new Map<string, HeadlessRun[]>();
+    const byId = new Map<string, HeadlessRun>();
+    for (const row of rows) {
+      const run = toRun(row);
+      byId.set(run.id, run);
+      const list = byRoot.get(run.rootId) ?? [];
+      list.push(run);
+      byRoot.set(run.rootId, list);
+    }
+    for (const runId of ids) {
+      const parent = byId.get(runId);
+      if (parent) found.set(runId, {
+        parent,
+        children: (byRoot.get(runId) ?? []).filter((run) => run.role === "child"),
+      });
+    }
+    return found;
   }
 
   /**

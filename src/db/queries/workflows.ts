@@ -13,13 +13,14 @@ import { screeningOfRun } from "./screening";
 import { pendingOneOffRuns } from "../mutations/workflows";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import type { Db } from "../index";
+import { queryInChunks } from "../_batch";
 import * as s from "../schema";
 import type { WorkflowDetailPayload, WorkflowExecution, WorkflowGate, WorkflowLogLevel, WorkflowLogLine, WorkflowPermissionItem, WorkflowRow, WorkflowRunDetail, WorkflowStat, WorkflowStepState, WorkflowToolCall, WorkflowTraceNode, WorkflowsPayload } from "../../shared/workflows";
 import type { HomeState } from "../../shared/home";
 import type { Surface } from "../../shared/surface";
 import { catalogEntry, writeCapabilityInfo } from "../../workflows/catalog";
 import { resolvePermission } from "../../workflows/permissions";
-import { isSkillWorkflow, workflowSkill } from "../../workflows/v2/link";
+import { hasWorkflowSkills, workflowSkill } from "../../workflows/v2/link";
 import type { WorkflowInputField } from "../../shared/workflows";
 import { capitalise, clock, duration, logStamp, minutesAgo, shortDay, spell, stamp, stampLong } from "./_format";
 import { narrativeBySubject, narrativeFor } from "./_narrative";
@@ -158,6 +159,7 @@ const URGENCY: Record<HomeState, number> = {
 };
 export async function loadWorkflows(db: Db, now: Date = new Date(), surface: Surface = "desktop"): Promise<WorkflowsPayload> {
   const workflows = await db.select().from(s.workflows);
+  const skillPresence = await hasWorkflowSkills(db, workflows);
   // The phone's row is one sentence instead of three columns; the desktop has
   // no such slot written, so this map is empty there and every `lede` is null.
   const ledes = await narrativeBySubject(db, "lede", surface, workflows.map((w) => w.id));
@@ -168,7 +170,7 @@ export async function loadWorkflows(db: Db, now: Date = new Date(), surface: Sur
     id: s.workflowSchedules.workflowId
   }).from(s.workflowSchedules).where(eq(s.workflowSchedules.enabled, true))).map(r => r.id));
   const recency = (id: string) => runs.get(id)?.startedAt?.getTime() ?? 0;
-  const rowsWithRecency = await Promise.all(workflows.map(async w => {
+  const rowsWithRecency = workflows.map(w => {
     const run = runs.get(w.id);
     const gate = run ? gates.get(run.id)?.decision : undefined;
     return {
@@ -181,11 +183,11 @@ export async function loadWorkflows(db: Db, now: Date = new Date(), surface: Sur
       paused: w.pausedAt != null,
       scheduled: scheduled.has(w.id),
       lede: ledes.get(w.id) ?? null,
-      runnable: await isSkillWorkflow(db, w),
+      runnable: skillPresence.get(w.id) ?? false,
       // Kept only for the sort below; not part of the wire shape.
       _at: recency(w.id)
     };
-  }));
+  });
   rowsWithRecency.sort((a, b) => URGENCY[a.state] - URGENCY[b.state] || b._at - a._at);
   const rows: WorkflowRow[] = rowsWithRecency.map(({
     _at,
@@ -433,15 +435,15 @@ type RunDetails = {
   agents: AgentRuns;
 };
 
-/** Load all retained detail for a workflow's runs in a fixed number of queries. */
+/** Load all retained detail for a workflow's runs in bounded batches. */
 async function loadRunDetails(db: Db, runs: readonly Run[], agentDetails?: AgentRuns): Promise<RunDetails> {
-  const ids = runs.map((run) => run.id);
-  const conversationIds = runs.flatMap((run) => run.transcriptConversationId ? [run.transcriptConversationId] : []);
+  const ids = [...new Set(runs.map((run) => run.id))];
+  const conversationIds = [...new Set(runs.flatMap((run) => run.transcriptConversationId ? [run.transcriptConversationId] : []))];
   const [stepRows, proseRows, logRows, messageRows, agents] = await Promise.all([
-    ids.length ? db.select().from(s.runSteps).where(inArray(s.runSteps.runId, ids)).orderBy(asc(s.runSteps.runId), asc(s.runSteps.ordinal)) : Promise.resolve([]),
-    ids.length ? db.select({ subjectId: s.narratives.subjectId, text: s.narratives.text }).from(s.narratives).where(and(inArray(s.narratives.subjectId, ids), eq(s.narratives.slot, "summary"))).orderBy(asc(s.narratives.subjectId), asc(s.narratives.ordinal)) : Promise.resolve([]),
-    ids.length ? db.select().from(s.runLogs).where(inArray(s.runLogs.runId, ids)).orderBy(asc(s.runLogs.runId), asc(s.runLogs.seq)) : Promise.resolve([]),
-    conversationIds.length ? db.select().from(s.messages).where(inArray(s.messages.conversationId, conversationIds)).orderBy(asc(s.messages.conversationId), asc(s.messages.seq)) : Promise.resolve([]),
+    queryInChunks(ids, (chunk) => db.select().from(s.runSteps).where(inArray(s.runSteps.runId, [...chunk])).orderBy(asc(s.runSteps.runId), asc(s.runSteps.ordinal))),
+    queryInChunks(ids, (chunk) => db.select({ subjectId: s.narratives.subjectId, text: s.narratives.text }).from(s.narratives).where(and(inArray(s.narratives.subjectId, [...chunk]), eq(s.narratives.slot, "summary"))).orderBy(asc(s.narratives.subjectId), asc(s.narratives.ordinal))),
+    queryInChunks(ids, (chunk) => db.select().from(s.runLogs).where(inArray(s.runLogs.runId, [...chunk])).orderBy(asc(s.runLogs.runId), asc(s.runLogs.seq))),
+    queryInChunks(conversationIds, (chunk) => db.select().from(s.messages).where(inArray(s.messages.conversationId, [...chunk])).orderBy(asc(s.messages.conversationId), asc(s.messages.seq))),
     agentDetails ? Promise.resolve(agentDetails) : agentRunsOfMany(db, ids),
   ]);
 

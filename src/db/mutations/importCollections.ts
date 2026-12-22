@@ -3,6 +3,7 @@ import { z } from "zod";
 import { sameJson } from "../../utils/sameJson";
 import { and, eq, inArray } from "drizzle-orm";
 import { ulid, type Db } from "../index";
+import { queryInChunks } from "../_batch";
 import * as s from "../schema";
 import { COLLECTIONS, type Collection } from "../../shared/collections";
 import { webUrl } from "../../shared/collections";
@@ -59,7 +60,8 @@ export async function importCollectionSnapshot(db: Db, raw: unknown): Promise<{ 
     }
   });
   // Verify every source receipt, including rows skipped on repeat imports.
-  const receipts = snapshot.records.length ? await db.select().from(s.collectionImports).where(inArray(s.collectionImports.pageId, snapshot.records.map((entry) => entry.page.id))) : [];
+  const pageIds = [...new Set(snapshot.records.map((entry) => entry.page.id))];
+  const receipts = await queryInChunks(pageIds, (chunk) => db.select().from(s.collectionImports).where(inArray(s.collectionImports.pageId, [...chunk])));
   const receiptsByPage = new Map(receipts.map((receipt) => [receipt.pageId, receipt]));
   const verified = snapshot.records.filter((entry) => {
     const stored = receiptsByPage.get(entry.page.id);

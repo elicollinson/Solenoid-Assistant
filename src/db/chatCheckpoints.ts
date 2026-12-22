@@ -32,6 +32,7 @@ import {
 import { ulid, type Db } from "./index";
 import * as s from "./schema";
 import { clearSlot, narrate, touch, writePairs, type Tx } from "./mutations/_shared";
+import { queryInChunks } from "./_batch";
 import { nextApprovalRef } from "./mutations/chat";
 
 /** Metadata label under `attributes` (`group_slot = 'meta'`) holding lossless approval details. */
@@ -445,16 +446,16 @@ export class DrizzleCheckpointStore implements CheckpointStore {
         )
 
       const latestBySession = new Map<string, boolean | null>();
-      const runningIds = running.map((row) => row.id);
+      const runningIds = [...new Set(running.map((row) => row.id))];
       if (runningIds.length) {
-        const latest = await tx
+        const latest = await queryInChunks(runningIds, (chunk) => tx
           .selectDistinctOn([s.chatCheckpoints.sessionId], {
             sessionId: s.chatCheckpoints.sessionId,
             committed: s.chatCheckpoints.committed,
           })
           .from(s.chatCheckpoints)
-          .where(inArray(s.chatCheckpoints.sessionId, runningIds))
-          .orderBy(s.chatCheckpoints.sessionId, desc(s.chatCheckpoints.seq));
+          .where(inArray(s.chatCheckpoints.sessionId, [...chunk]))
+          .orderBy(s.chatCheckpoints.sessionId, desc(s.chatCheckpoints.seq)));
         for (const row of latest) latestBySession.set(row.sessionId, row.committed);
       }
 

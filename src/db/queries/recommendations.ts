@@ -11,6 +11,7 @@
 // the database holds no rows for. Those are read as written.
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import type { Db } from "../index";
+import { queryInChunks } from "../_batch";
 import * as s from "../schema";
 import type { RecommendationDetailPayload, RecommendationGroup, RecommendationPair, RecommendationRow } from "../../shared/recommendations";
 import type { HomeAction, HomeState } from "../../shared/home";
@@ -141,11 +142,11 @@ function rowFor(r: Recommendation, blurb: string, actions: HomeAction[], now: Da
 async function blurbs(db: Db, subjectIds: readonly string[]): Promise<Map<string, string>> {
   const bySubject = new Map<string, string>();
   if (!subjectIds.length) return bySubject;
-  const ids = [...subjectIds];
-  for (const n of await db.select().from(s.narratives).where(and(eq(s.narratives.slot, "account"), inArray(s.narratives.subjectId, ids))).orderBy(desc(s.narratives.ordinal))) {
+  const ids = [...new Set(subjectIds)];
+  for (const n of await queryInChunks(ids, (chunk) => db.select().from(s.narratives).where(and(eq(s.narratives.slot, "account"), inArray(s.narratives.subjectId, [...chunk]))).orderBy(desc(s.narratives.ordinal)))) {
     bySubject.set(n.subjectId, n.text);
   }
-  for (const n of await db.select().from(s.narratives).where(and(eq(s.narratives.slot, "blurb"), inArray(s.narratives.subjectId, ids)))) {
+  for (const n of await queryInChunks(ids, (chunk) => db.select().from(s.narratives).where(and(eq(s.narratives.slot, "blurb"), inArray(s.narratives.subjectId, [...chunk]))))) {
     bySubject.set(n.subjectId, n.text);
   }
   return bySubject;
@@ -153,7 +154,8 @@ async function blurbs(db: Db, subjectIds: readonly string[]): Promise<Map<string
 async function actionsBySubject(db: Db, subjectIds: readonly string[]): Promise<Map<string, HomeAction[]>> {
   const bySubject = new Map<string, HomeAction[]>();
   if (!subjectIds.length) return bySubject;
-  for (const a of await db.select().from(s.actions).where(inArray(s.actions.subjectId, [...subjectIds])).orderBy(asc(s.actions.ordinal))) {
+  const ids = [...new Set(subjectIds)];
+  for (const a of await queryInChunks(ids, (chunk) => db.select().from(s.actions).where(inArray(s.actions.subjectId, [...chunk])).orderBy(asc(s.actions.ordinal)))) {
     const list = bySubject.get(a.subjectId) ?? [];
     list.push({
       id: a.id,

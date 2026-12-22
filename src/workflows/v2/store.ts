@@ -131,20 +131,24 @@ export class DrizzleQueueStore implements QueueStore {
     const found = new Map<string, { parent: HeadlessRun; children: HeadlessRun[] }>();
     const ids = [...new Set(runIds)];
     if (!ids.length) return found;
-    const rowsById = new Map<string, Row>();
-    for (const row of await queryInChunks(ids, (chunk) => this.db
-      .select()
+    const rowsById = new Map<string, { row: Row; createdAtKey: string }>();
+    for (const result of await queryInChunks(ids, (chunk) => this.db
+      .select({
+        row: s.agentRuns,
+        // Date.getTime() drops the microsecond offsets used by insert().
+        createdAtKey: sql<string>`to_char((${s.agentRuns.createdAt} at time zone 'UTC'), 'YYYY-MM-DD HH24:MI:SS.US')`,
+      })
       .from(s.agentRuns)
       .where(or(inArray(s.agentRuns.rootId, [...chunk]), inArray(s.agentRuns.id, [...chunk]))))) {
       // A child can match through root_id in one chunk and id in another.
-      rowsById.set(row.id, row);
+      rowsById.set(result.row.id, result);
     }
     const rows = [...rowsById.values()];
-    // Chunks are ordered together to preserve the store's normal queue order.
-    rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+    // Preserve the store's SQL order, including microsecond timestamps.
+    rows.sort((a, b) => a.createdAtKey.localeCompare(b.createdAtKey) || a.row.id.localeCompare(b.row.id));
     const byRoot = new Map<string, HeadlessRun[]>();
     const byId = new Map<string, HeadlessRun>();
-    for (const row of rows) {
+    for (const { row } of rows) {
       const run = toRun(row);
       byId.set(run.id, run);
       const list = byRoot.get(run.rootId) ?? [];

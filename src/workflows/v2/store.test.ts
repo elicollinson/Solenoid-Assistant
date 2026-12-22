@@ -98,6 +98,26 @@ describe("the queue store", () => {
     expect((await store.list({ states: [] }))).toEqual([]);
   });
 
+  test("keeps children ordered across batch boundaries without duplicates", async () => {
+    await parent("root");
+    await store.insert([
+      child("child-c", "root"),
+      child("child-a", "root"),
+      child("child-b", "root"),
+    ]);
+    // The root is in chunk one and the children are in chunk two. Each child
+    // matches both queries, and insert() gives them distinct microseconds.
+    const ids = [
+      "root",
+      ...Array.from({ length: 499 }, (_, i) => `missing-${i}`),
+      "child-c",
+      "child-a",
+      "child-b",
+    ];
+    const result = await store.parentAndChildren(ids);
+    expect(result.get("root")?.children.map((run) => run.id)).toEqual(["child-c", "child-a", "child-b"]);
+  });
+
   test("keeps what became of a key, and a workflow's state only once it is committed", async () => {
     await parent("run1");
     await store.putKey({ scope: "wf", skill: "ingest", key: "k", outcome: "failed", attempts: 1, revision: 1, updatedAt: "2026-11-30T12:00:00.000Z" });

@@ -84,14 +84,15 @@ The three schema changes are in `drizzle/0004_db_efficiency.sql`:
 
 `docker-compose.test.yml` provides an isolated Postgres 18 + pgvector server on
 `127.0.0.1:55432`; `package.json` adds `db:test:up`, `db:test:down`, and
-`db:test:local`. The README documents the exact `TEST_DATABASE_URL` and test
-commands. Compose configuration validation passes.
+`db:test:local`. It uses pg18's required `/var/lib/postgresql` volume mount and
+raises `max_connections` to 500 for the parallel suite. The README documents
+the exact `TEST_DATABASE_URL` and test commands. Compose configuration
+validation passes.
 
 `bun run typecheck` passes for the server and web projects. The non-DB
 `src/db/_batch.test.ts` suite passes (2 tests), including empty input, chunk
 boundaries, ordering, and sequential execution; `src/db/schemaDoc.test.ts`
-passes (7 tests). The Postgres suite was not run in this environment because
-neither `TEST_DATABASE_URL` nor `SOLENOID_DBPROXY_TOKEN` is set, and the harness
-denied the attempted local Docker setup mutation. Use `bun run db:test:up`
-followed by `bun run db:test:local` with permission for that setup step; do not
-treat the unrun DB suite as validated here.
+passes (7 tests). With the fixture running, `bun run db:test:local` passes:
+**1846 tests across 145 files, 0 failures, 99029 expect() calls, 83.18s**.
+The queue-store regression covers both the 500-ID chunk boundary and
+microsecond ordering without duplicate children.

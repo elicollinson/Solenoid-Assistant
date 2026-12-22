@@ -11,7 +11,9 @@ export function createHistoryRuntime(db: Db, root: string, refresh?: (root: stri
   root = canonicalBundleRoot(root);
   const history = new WriteHistory(db), reindex = createKnowledgeRefresh(root);
   const files = new FileHistory(history, refresh ?? (async (_root, concepts) => {
-    await reindex(db);
+    // A committed write must be projected immediately — never skipped by the
+    // read path's fingerprint/TTL.
+    await reindex(db, { force: true });
     await index.reconcile({ enroll: concepts });
   }));
   return { history, files, root, neighbors: index.neighbors.bind(index) };

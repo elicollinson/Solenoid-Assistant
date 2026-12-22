@@ -55,8 +55,8 @@ describe("loadRuntimeConfig", () => {
     const config = loadRuntimeConfig({});
     expect(config.port).toBe(3000);
     expect(config.llmProvider).toBe("omlx");
-    expect(config.model).toBe("google/gemma-4-26b-a4b");
-    expect(config.imageModel).toBe("google/gemma-4-26b-a4b");
+    expect(config.model).toBe("NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp");
+    expect(config.imageModel).toBe("NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp");
     expect(config.omlx.baseUrl).toBe("http://localhost:8000/v1");
     expect(config.openrouter.baseUrl).toBe("https://openrouter.ai/api/v1");
     expect(config.openrouter.model).toBe("google/gemma-4-31b-it");
@@ -69,7 +69,7 @@ describe("loadRuntimeConfig", () => {
     });
     expect(config.modelRoutes).toEqual([{
       provider: "omlx",
-      model: "google/gemma-4-26b-a4b",
+      model: "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp",
     }]);
   });
 

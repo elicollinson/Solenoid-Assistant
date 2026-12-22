@@ -49,7 +49,7 @@ const runtimeConfigSchema = z.object({
   HOST: optionalEnvString.default("127.0.0.1"),
   LLM_PROVIDER: z.enum(MODEL_PROVIDERS).default("omlx"),
   LLM_ROUTES: optionalEnvString,
-  MODEL: optionalEnvString.default("google/gemma-4-26b-a4b"),
+  MODEL: optionalEnvString.default("NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"),
   IMAGE_MODEL: optionalEnvString,
   OMLX_BASE_URL: optionalEnvString,
   OMLX_API_KEY: optionalEnvString,

@@ -64,15 +64,14 @@ function toEvent(row: Omit<Row, "content">, repeats: number, textReleased: boole
 
 /** How many other rows hold the same text as each of these. */
 async function repeatsOf(db: Db, hashes: readonly string[]): Promise<Map<string, number>> {
-  const seen = new Map<string, number>();
-  for (const hash of new Set(hashes)) {
-    const [row] = await db
-      .select({ n: count() })
-      .from(s.screeningEvents)
-      .where(eq(s.screeningEvents.contentHash, hash));
-    seen.set(hash, Math.max(0, (row?.n ?? 1) - 1));
-  }
-  return seen;
+  const unique = [...new Set(hashes)];
+  if (!unique.length) return new Map();
+  const rows = await db
+    .select({ hash: s.screeningEvents.contentHash, n: count() })
+    .from(s.screeningEvents)
+    .where(inArray(s.screeningEvents.contentHash, unique))
+    .groupBy(s.screeningEvents.contentHash);
+  return new Map(rows.map((row) => [row.hash, Math.max(0, Number(row.n) - 1)]));
 }
 
 /** Which of these texts a person has released. */

@@ -658,11 +658,27 @@ The server and the worker apply pending migrations at boot, under an advisory
 lock, so neither needs a separate step.
 
 **Tests run against the real server, each file in a schema of its own.**
-`src/db/test.ts` creates `test_<name>_…` in the same database, migrates it,
-points every connection's `search_path` at it and drops it afterwards; the
-application's tables in `public` are never named. On the Mini, set
-`SOLENOID_DBPROXY_TOKEN` and the suite goes through dbproxy; anywhere else
-(CI) set `TEST_DATABASE_URL` to any Postgres 18 with pgvector.
+`src/db/test.ts` creates `test_pool_*` schemas in the same database, migrates
+them, points every connection's `search_path` at them, and reuses and empties
+them between tests; the application's tables in `public` are never named. On
+the Mini, set `SOLENOID_DBPROXY_TOKEN` and the suite goes through dbproxy;
+anywhere else (CI) set `TEST_DATABASE_URL` to any Postgres 18 with pgvector.
+
+For an isolated local server, use the checked-in fixture (test-only credentials,
+host port 55432, separate from the development containers):
+
+```bash
+bun run db:test:up
+bun run db:test:local                 # full suite
+bun run db:test:local src/db/queries/workflows.test.ts  # one file
+bun run db:test:down                  # stop the container; data stays in its volume
+```
+
+`bun run db:test:local` sets `TEST_DATABASE_URL` to
+`postgres://postgres:solenoid-test@127.0.0.1:55432/solenoid_test`. To use an
+existing server instead, export your own `TEST_DATABASE_URL` and run
+`bun test --timeout 60000`. `docker compose -f docker-compose.test.yml down -v`
+removes the fixture volume when you want a completely fresh server.
 
 Three things are worth knowing before writing rows.
 
@@ -1079,7 +1095,9 @@ bun run test
 
 The suite runs against a real Postgres. On the Mini that is the production
 server on the Studio, through dbproxy (`SOLENOID_DBPROXY_TOKEN`); tests use
-their own `test_pool_*` schemas, which are kept and emptied between tests.
+their own `test_pool_*` schemas, which are kept and emptied between tests. For
+a disposable local Postgres 18 + pgvector server, use `bun run db:test:up` and
+`bun run db:test:local` as described under **Database**.
 Every query is a network round trip of about 5 ms, so `bun run test` allows
 each test 60 seconds instead of Bun's 5, and a full run takes around 20
 minutes. Against a local server (`TEST_DATABASE_URL`, as CI does) it takes

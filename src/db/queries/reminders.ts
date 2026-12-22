@@ -9,7 +9,7 @@
 // What is not derivable is the agent's writing: the account, the why on each
 // piece of evidence, the trail, and the pairs it wrote that count things the
 // database holds no rows for. Those are read as written.
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import type { Db } from "../index";
 import * as s from "../schema";
 import type { ReminderDetailPayload, ReminderGate, ReminderGroup, ReminderHistoryLine, ReminderMeta, ReminderRow } from "../../shared/reminders";
@@ -61,24 +61,27 @@ function rowFor(r: Reminder, note: string, gated: boolean, now: Date): ReminderR
 }
 
 /** The one line each row shows, keyed by reminder. */
-async function blurbs(db: Db): Promise<Map<string, string>> {
+async function blurbs(db: Db, reminderIds: readonly string[]): Promise<Map<string, string>> {
   const bySubject = new Map<string, string>();
-  for (const n of await db.select().from(s.narratives).where(eq(s.narratives.slot, "blurb"))) {
+  if (!reminderIds.length) return bySubject;
+  for (const n of await db.select().from(s.narratives).where(and(eq(s.narratives.slot, "blurb"), inArray(s.narratives.subjectId, [...reminderIds])))) {
     bySubject.set(n.subjectId, n.text);
   }
   return bySubject;
 }
 
 /** Which reminders have a decision genuinely open on them. */
-async function gatedIds(db: Db): Promise<Set<string>> {
+async function gatedIds(db: Db, reminderIds: readonly string[]): Promise<Set<string>> {
+  if (!reminderIds.length) return new Set();
   return new Set((await db.select({
     id: s.decisions.subjectId
-  }).from(s.decisions).where(eq(s.decisions.state, "open"))).flatMap(d => d.id ? [d.id] : []));
+  }).from(s.decisions).where(and(eq(s.decisions.state, "open"), inArray(s.decisions.subjectId, [...reminderIds])))).flatMap(d => d.id ? [d.id] : []));
 }
 export async function loadReminders(db: Db, now: Date = new Date()): Promise<{ lede: string; rows: ReminderRow[] }> {
-  const note = await blurbs(db);
-  const gated = await gatedIds(db);
-  const rows = (await db.select().from(s.reminders)).map(r => ({
+  const reminders = await db.select().from(s.reminders);
+  const ids = reminders.map((r) => r.id);
+  const [note, gated] = await Promise.all([blurbs(db, ids), gatedIds(db, ids)]);
+  const rows = reminders.map(r => ({
     row: rowFor(r, note.get(r.id) ?? "", gated.has(r.id), now),
     rank: rankOf(r)
   })).sort((a, b) => GROUPS.indexOf(a.row.group) - GROUPS.indexOf(b.row.group) || a.rank - b.rank).map(r => r.row);
@@ -186,15 +189,14 @@ async function metaFor(db: Db, r: Reminder, now: Date): Promise<ReminderMeta[]> 
       value
     });
   }
-  for (const link of await db.select().from(s.links).where(eq(s.links.fromId, r.id)).orderBy(asc(s.links.rel))) {
-    const [workflow] = await db.select({
-      name: s.workflows.name
-    }).from(s.workflows).where(eq(s.workflows.id, link.toId)).limit(1);
-    if (workflow) meta.push({
-      label: link.rel === "blocks" ? "Blocks" : "About",
-      value: workflow.name
-    });
-  }
+  const linked = await db.select({
+    rel: s.links.rel,
+    name: s.workflows.name
+  }).from(s.links).innerJoin(s.workflows, eq(s.workflows.id, s.links.toId)).where(eq(s.links.fromId, r.id)).orderBy(asc(s.links.rel));
+  for (const link of linked) meta.push({
+    label: link.rel === "blocks" ? "Blocks" : "About",
+    value: link.name
+  });
   for (const pair of await db.select().from(s.attributes).where(and(eq(s.attributes.subjectId, r.id), eq(s.attributes.groupSlot, "meta"))).orderBy(asc(s.attributes.ordinal))) {
     meta.push({
       label: pair.label,

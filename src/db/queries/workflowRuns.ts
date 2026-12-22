@@ -6,6 +6,7 @@
 // the references the subagents were given, and the skill tree a person
 // approves.
 import { countsLine, type HeadlessRun, type RunState } from "@elicollinson/solenoid-engine";
+import { asc, inArray, or } from "drizzle-orm";
 import type { Db } from "../index";
 import * as s from "../schema";
 import type {
@@ -18,7 +19,7 @@ import type {
 } from "../../shared/workflows";
 import { writeCapabilityInfo } from "../../workflows/catalog";
 import { workflowTree } from "../../workflows/v2/link";
-import { DrizzleQueueStore } from "../../workflows/v2/store";
+import { toRun } from "../../workflows/v2/store";
 import { duration } from "./_format";
 
 /** References listed for one run. A catch-up run has a thousand; the screen shows the first few. */
@@ -175,11 +176,37 @@ export function runSubagents(children: readonly HeadlessRun[]): WorkflowSubagent
   });
 }
 
+/** The parent and children for many runs, in the queue store's normal order. */
+export async function agentRunsOfMany(db: Db, runIds: readonly string[]): Promise<Map<string, { parent: HeadlessRun; children: HeadlessRun[] }>> {
+  const found = new Map<string, { parent: HeadlessRun; children: HeadlessRun[] }>();
+  if (!runIds.length) return found;
+  const rows = await db
+    .select()
+    .from(s.agentRuns)
+    .where(or(inArray(s.agentRuns.rootId, [...runIds]), inArray(s.agentRuns.id, [...runIds])))
+    .orderBy(asc(s.agentRuns.createdAt), asc(s.agentRuns.id));
+  const byRoot = new Map<string, HeadlessRun[]>();
+  const byId = new Map<string, HeadlessRun>();
+  for (const row of rows) {
+    const run = toRun(row);
+    byId.set(run.id, run);
+    const list = byRoot.get(run.rootId) ?? [];
+    list.push(run);
+    byRoot.set(run.rootId, list);
+  }
+  for (const runId of runIds) {
+    const parent = byId.get(runId);
+    if (parent) found.set(runId, {
+      parent,
+      children: (byRoot.get(runId) ?? []).filter((run) => run.role === "child"),
+    });
+  }
+  return found;
+}
+
 /** The parent and children of a run, when the run is a skill's. */
 export async function agentRunsOf(db: Db, runId: string): Promise<{ parent: HeadlessRun; children: HeadlessRun[] } | undefined> {
-  const store = new DrizzleQueueStore(db);
-  const parent = await store.get(runId);
-  return parent ? { parent, children: await store.list({ rootId: runId, role: "child" }) } : undefined;
+  return (await agentRunsOfMany(db, [runId])).get(runId);
 }
 
 /** The skill tree behind a workflow, as the approval shows it. Null for one with no skill behind it. */

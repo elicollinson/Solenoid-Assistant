@@ -9,7 +9,7 @@
 // What is not derivable is the agent's writing: what it noticed, where it
 // stopped, what it says would change, and the one pair that counts something
 // the database holds no rows for. Those are read as written.
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import type { Db } from "../index";
 import * as s from "../schema";
 import type { RecommendationDetailPayload, RecommendationGroup, RecommendationPair, RecommendationRow } from "../../shared/recommendations";
@@ -138,19 +138,22 @@ function rowFor(r: Recommendation, blurb: string, actions: HomeAction[], now: Da
  * draws is a single sentence that does both jobs, and writing it twice into two
  * slots would be two places for it to drift.
  */
-async function blurbs(db: Db): Promise<Map<string, string>> {
+async function blurbs(db: Db, subjectIds: readonly string[]): Promise<Map<string, string>> {
   const bySubject = new Map<string, string>();
-  for (const n of await db.select().from(s.narratives).where(eq(s.narratives.slot, "account")).orderBy(desc(s.narratives.ordinal))) {
+  if (!subjectIds.length) return bySubject;
+  const ids = [...subjectIds];
+  for (const n of await db.select().from(s.narratives).where(and(eq(s.narratives.slot, "account"), inArray(s.narratives.subjectId, ids))).orderBy(desc(s.narratives.ordinal))) {
     bySubject.set(n.subjectId, n.text);
   }
-  for (const n of await db.select().from(s.narratives).where(eq(s.narratives.slot, "blurb"))) {
+  for (const n of await db.select().from(s.narratives).where(and(eq(s.narratives.slot, "blurb"), inArray(s.narratives.subjectId, ids)))) {
     bySubject.set(n.subjectId, n.text);
   }
   return bySubject;
 }
-async function actionsBySubject(db: Db): Promise<Map<string, HomeAction[]>> {
+async function actionsBySubject(db: Db, subjectIds: readonly string[]): Promise<Map<string, HomeAction[]>> {
   const bySubject = new Map<string, HomeAction[]>();
-  for (const a of await db.select().from(s.actions).orderBy(asc(s.actions.ordinal))) {
+  if (!subjectIds.length) return bySubject;
+  for (const a of await db.select().from(s.actions).where(inArray(s.actions.subjectId, [...subjectIds])).orderBy(asc(s.actions.ordinal))) {
     const list = bySubject.get(a.subjectId) ?? [];
     list.push({
       id: a.id,
@@ -164,12 +167,13 @@ async function actionsBySubject(db: Db): Promise<Map<string, HomeAction[]>> {
   return bySubject;
 }
 export async function loadRecommendations(db: Db, now: Date = new Date()): Promise<{ lede: string; rows: RecommendationRow[] }> {
-  const blurb = await blurbs(db);
-  const actions = await actionsBySubject(db);
-  const rows = (await db.select().from(s.recommendations)
+  const recommendations = await db.select().from(s.recommendations);
+  const ids = recommendations.map((r) => r.id);
+  const [blurb, actions] = await Promise.all([blurbs(db, ids), actionsBySubject(db, ids)]);
+  const rows = recommendations
   // Newest first inside a shelf: what I formed this morning is what you have
   // not seen, and what you settled longest ago is what you least need again.
-  ).map(r => ({
+  .map(r => ({
     row: rowFor(r, blurb.get(r.id) ?? "", actionsFor(actions, r), now),
     rank: rankOf(r)
   })).sort((a, b) => GROUPS.indexOf(a.row.group) - GROUPS.indexOf(b.row.group) || b.rank - a.rank).map(r => r.row);
@@ -205,7 +209,7 @@ export async function loadRecommendation(db: Db, id: string, now: Date = new Dat
     text: s.narratives.text
   }).from(s.narratives).where(and(eq(s.narratives.subjectId, rec.id), eq(s.narratives.slot, "blurb"))).limit(1);
   return {
-    ...rowFor(rec, blurb?.text ?? prose[0] ?? "", actionsFor(await actionsBySubject(db), rec), now),
+    ...rowFor(rec, blurb?.text ?? prose[0] ?? "", actionsFor(await actionsBySubject(db, [rec.id]), rec), now),
     prose,
     restraint: restraint?.text ?? null,
     effect: await pairs(db, rec.id, "effect"),

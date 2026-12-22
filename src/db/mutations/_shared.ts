@@ -78,11 +78,16 @@ export async function writeProse(t: Tx, subjectId: string, slots: Partial<Record
   for (const [slot, value] of Object.entries(slots) as Array<[NarrativeSlot, string | readonly string[] | undefined]>) {
     if (opts.only && value === undefined) continue;
     await clearSlot(t, subjectId, slot);
-    if (typeof value === "string") {
-      if (value) await narrate(t, subjectId, slot, value, now);
-    } else {
-      for (const [index, paragraph] of (value ?? []).entries()) await narrate(t, subjectId, slot, paragraph, now, index);
-    }
+    const rows = typeof value === "string"
+      ? value ? [{
+          id: ulid(), subjectId, slot, surface: "any" as const, ordinal: 0,
+          text: value, authoredBy: "agent" as const, generatedAt: now,
+        }] : []
+      : (value ?? []).map((paragraph, ordinal) => ({
+          id: ulid(), subjectId, slot, surface: "any" as const, ordinal,
+          text: paragraph, authoredBy: "agent" as const, generatedAt: now,
+        }));
+    if (rows.length) await t.insert(s.narratives).values(rows);
   }
 }
 
@@ -94,17 +99,18 @@ export async function writeProse(t: Tx, subjectId: string, slots: Partial<Record
  */
 export async function writePairs(t: Tx, subjectId: string, groupSlot: AttributeGroup, pairs: readonly Pair[]): Promise<void> {
   await t.delete(s.attributes).where(and(eq(s.attributes.subjectId, subjectId), eq(s.attributes.groupSlot, groupSlot)));
-  for (const [ordinal, [label, value]] of pairs.entries()) {
-    if (!label.trim() || !value.trim()) continue;
-    await t.insert(s.attributes).values({
+  const rows = pairs.flatMap(([label, value], ordinal) => {
+    if (!label.trim() || !value.trim()) return [];
+    return [{
       id: ulid(),
       subjectId,
       groupSlot,
       ordinal,
       label: label.trim(),
       value: value.trim()
-    });
-  }
+    }];
+  });
+  if (rows.length) await t.insert(s.attributes).values(rows);
 }
 
 /**

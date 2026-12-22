@@ -5,7 +5,7 @@
 // stored count is wrong by morning, so they are computed here. What is *not*
 // derivable is the agent's own prose, and that comes out of `narratives` and
 // `surface_notes` exactly as it was written.
-import { and, asc, desc, eq, gt, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { countActivityEntries } from "./activity";
 import type { Db } from "../index";
 import * as s from "../schema";
@@ -26,10 +26,6 @@ export async function loadHome(db: Db, now: Date = new Date(), surface: Surface 
   // The feed is not read here any more: it is GET /api/activity, a page at a
   // time. This read is the rail's counts, the header and the aside, so the
   // shell can draw before a long feed has been looked at.
-  const openDecisionIds = new Set((await db.select({
-    id: s.decisions.id
-  }).from(s.decisions).where(eq(s.decisions.state, "open"))).map(d => d.id));
-
   // ── what is waiting on you ────────────────────────────────────────────
   // A recommendation is also an open decision, but the design gives it its own
   // place in the aside, so it is filtered out here rather than listed twice.
@@ -86,14 +82,19 @@ export async function loadHome(db: Db, now: Date = new Date(), surface: Surface 
 
   // The card's two words hang off the recommendation rather than a feed row.
   // Actions already invoked, or belonging to a settled decision, are omitted.
-  const recActions: HomeAction[] = rec ? (await db.select().from(s.actions).where(and(isNull(s.actions.invokedAt), eq(s.actions.subjectId, rec.id))).orderBy(asc(s.actions.ordinal))).filter(a => !a.decisionId || openDecisionIds.has(a.decisionId)).map(a => ({
+  const recActionRows = rec ? await db.select().from(s.actions).where(and(isNull(s.actions.invokedAt), eq(s.actions.subjectId, rec.id))).orderBy(asc(s.actions.ordinal)) : [];
+  const actionDecisionIds = [...new Set(recActionRows.flatMap((a) => a.decisionId ? [a.decisionId] : []))];
+  const openDecisionIds = actionDecisionIds.length ? new Set((await db.select({
+    id: s.decisions.id
+  }).from(s.decisions).where(and(inArray(s.decisions.id, actionDecisionIds), eq(s.decisions.state, "open")))).map(d => d.id)) : new Set<string>();
+  const recActions: HomeAction[] = recActionRows.filter(a => !a.decisionId || openDecisionIds.has(a.decisionId)).map(a => ({
     id: a.id,
     label: a.label,
     stance: a.stance,
     effectKind: a.effectKind,
     effect: a.effect,
     decisionId: a.decisionId
-  })) : [];
+  }));
   const worthALook = rec ? {
     id: rec.id,
     body: rec.body ?? rec.title,
@@ -107,10 +108,15 @@ export async function loadHome(db: Db, now: Date = new Date(), surface: Surface 
   const activityCount = await countActivityEntries(db);
   // Overdue or due today, and not closed out. A stored "Today" is wrong by
   // morning, so the bucket is a comparison rather than a column.
-  const endOfToday = new Date(now.getTime());
-  const remindersDue = (await db.select({
-    dueAt: s.reminders.dueAt
-  }).from(s.reminders).where(and(ne(s.reminders.state, "done"), ne(s.reminders.state, "cancelled")))).filter(r => r.dueAt != null && dayKey(r.dueAt) <= dayKey(endOfToday)).length;
+  const [remindersDueRow] = await db.select({
+    n: sql<number>`count(*)::int`
+  }).from(s.reminders).where(and(
+    ne(s.reminders.state, "done"),
+    ne(s.reminders.state, "cancelled"),
+    isNull(s.reminders.completedAt),
+    sql`(${s.reminders.dueAt} at time zone ${s.APP_TZ})::date <= ${dayKey(now)}::date`,
+  ));
+  const remindersDue = Number(remindersDueRow?.n ?? 0);
   const workflowCount = await count(db.select({
     n: sql<number>`count(*)::int`
   }).from(s.workflows));

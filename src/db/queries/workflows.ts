@@ -8,9 +8,10 @@
 // What is not derivable is the agent's prose (the summary, the write-up, the
 // standing instruction) and the lifetime tallies, which count runs the database
 // keeps no rows for. Those are read as written.
+import type { HeadlessRun } from "@elicollinson/solenoid-engine";
 import { screeningOfRun } from "./screening";
 import { pendingOneOffRuns } from "../mutations/workflows";
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import type { Db } from "../index";
 import * as s from "../schema";
 import type { WorkflowDetailPayload, WorkflowExecution, WorkflowGate, WorkflowLogLevel, WorkflowLogLine, WorkflowPermissionItem, WorkflowRow, WorkflowRunDetail, WorkflowStat, WorkflowStepState, WorkflowToolCall, WorkflowTraceNode, WorkflowsPayload } from "../../shared/workflows";
@@ -23,7 +24,7 @@ import type { WorkflowInputField } from "../../shared/workflows";
 import { capitalise, clock, duration, logStamp, minutesAgo, shortDay, spell, stamp, stampLong } from "./_format";
 import { narrativeBySubject, narrativeFor } from "./_narrative";
 import { surfaceNote } from "./_surface";
-import { agentRunsOf, runReferences, runSubagents, runTrace, skillTreeOf, subagentCounts } from "./workflowRuns";
+import { agentRunsOfMany, runReferences, runSubagents, runTrace, skillTreeOf, subagentCounts } from "./workflowRuns";
 export type * from "../../shared/workflows";
 
 /** These fail to compile if the schema widens a vocabulary the wire committed to. */
@@ -98,11 +99,11 @@ function lastLine(workflow: Workflow, run: Run | undefined, gateOpenedAt: Date |
 
 /** The newest run per workflow, keyed by workflow id. */
 async function latestRuns(db: Db): Promise<Map<string, Run>> {
-  const byWorkflow = new Map<string, Run>();
-  for (const run of await db.select().from(s.workflowRuns).orderBy(desc(s.workflowRuns.ordinal))) {
-    if (!byWorkflow.has(run.workflowId)) byWorkflow.set(run.workflowId, run);
-  }
-  return byWorkflow;
+  const rows = await db
+    .selectDistinctOn([s.workflowRuns.workflowId])
+    .from(s.workflowRuns)
+    .orderBy(s.workflowRuns.workflowId, desc(s.workflowRuns.ordinal));
+  return new Map(rows.map((run) => [run.workflowId, run]));
 }
 
 /**
@@ -113,27 +114,25 @@ async function latestRuns(db: Db): Promise<Map<string, Run>> {
  * the activity item rather than inventing a second link.
  */
 /** The oldest open decision per run, and how many are waiting behind it. */
-async function openGates(db: Db): Promise<Map<string, { decision: typeof s.decisions.$inferSelect; total: number }>> {
-  const byRun = new Map<string, {
-    decision: typeof s.decisions.$inferSelect;
-    total: number;
-  }>();
-  for (const row of await db.select({
-    runId: s.activityItems.runId,
-    decision: s.decisions
-  }).from(s.decisions).innerJoin(s.activityItems, eq(s.activityItems.decisionId, s.decisions.id)).where(eq(s.decisions.state, "open")).orderBy(asc(s.decisions.openedAt))) {
-    if (!row.runId) continue;
-    const existing = byRun.get(row.runId);
-    if (existing) {
-      existing.total += 1;
-    } else {
-      byRun.set(row.runId, {
-        decision: row.decision,
-        total: 1
-      });
-    }
-  }
-  return byRun;
+async function openGates(db: Db, runId?: string): Promise<Map<string, { decision: typeof s.decisions.$inferSelect; total: number }>> {
+  const rows = await db
+    .selectDistinctOn([s.activityItems.runId], {
+      runId: s.activityItems.runId,
+      decision: s.decisions,
+      total: sql<number>`count(*) over (partition by ${s.activityItems.runId})`,
+    })
+    .from(s.decisions)
+    .innerJoin(s.activityItems, eq(s.activityItems.decisionId, s.decisions.id))
+    .where(and(
+      eq(s.decisions.state, "open"),
+      isNotNull(s.activityItems.runId),
+      ...(runId ? [eq(s.activityItems.runId, runId)] : []),
+    ))
+    .orderBy(s.activityItems.runId, asc(s.decisions.openedAt), asc(s.decisions.id));
+  return new Map(rows.map((row) => [row.runId!, {
+    decision: row.decision,
+    total: Number(row.total),
+  }]));
 }
 
 /** "Weekdays, 06:00" while the RRULE has no renderer; "On demand" is derived. */
@@ -161,7 +160,7 @@ export async function loadWorkflows(db: Db, now: Date = new Date(), surface: Sur
   const workflows = await db.select().from(s.workflows);
   // The phone's row is one sentence instead of three columns; the desktop has
   // no such slot written, so this map is empty there and every `lede` is null.
-  const ledes = await narrativeBySubject(db, "lede", surface);
+  const ledes = await narrativeBySubject(db, "lede", surface, workflows.map((w) => w.id));
   const runs = await latestRuns(db);
   const gates = await openGates(db);
   const cadence = await cadences(db);
@@ -224,7 +223,7 @@ export async function loadWorkflow(db: Db, slug: string, now: Date = new Date(),
   if (!workflow) return null;
   const runs = await db.select().from(s.workflowRuns).where(eq(s.workflowRuns.workflowId, workflow.id)).orderBy(desc(s.workflowRuns.ordinal));
   const latest = runs[0];
-  const gateEntry = latest ? (await openGates(db)).get(latest.id) : undefined;
+  const gateEntry = latest ? (await openGates(db, latest.id)).get(latest.id) : undefined;
   const gateRow = gateEntry?.decision;
   const gate: WorkflowGate | null = gateRow ? {
     id: gateRow.id,
@@ -273,7 +272,8 @@ export async function loadWorkflow(db: Db, slug: string, now: Date = new Date(),
   for (const item of skill?.skills ?? []) {
     for (const declared of item.capabilities) capabilities.add(declared.capability);
   }
-  const agents = latest ? await agentRunsOf(db, latest.id) : undefined;
+  const agentDetails = await agentRunsOfMany(db, runs.map((run) => run.id));
+  const agents = latest ? agentDetails.get(latest.id) : undefined;
   const permissions: WorkflowPermissionItem[] = await Promise.all([...capabilities].map(async cap => {
     const info = writeCapabilityInfo(cap);
     const resolved = await resolvePermission(db, workflow.id, cap);
@@ -286,6 +286,7 @@ export async function loadWorkflow(db: Db, slug: string, now: Date = new Date(),
       scope: resolved.scope
     };
   }));
+  const details = await loadRunDetails(db, runs, agentDetails);
   return {
     slug: workflow.slug,
     name: workflow.name,
@@ -310,7 +311,7 @@ export async function loadWorkflow(db: Db, slug: string, now: Date = new Date(),
       value: latest.stepIndex,
       total: latest.stepTotal
     } : null,
-    executions: await Promise.all(runs.map(run => execution(db, run, now))),
+    executions: executionDetails(runs, details, now),
     skill,
     subagents: agents ? subagentCounts(agents.children) : null,
     stopped: agents?.parent.state === "stopped" ? agents.parent.error ?? "it stopped" : null,
@@ -423,8 +424,59 @@ function ran(run: Run): string {
   if (run.state === "attention") return "held";
   return "—";
 }
-async function execution(db: Db, run: Run, now: Date): Promise<WorkflowExecution> {
-  return {
+type AgentRuns = Map<string, { parent: HeadlessRun; children: HeadlessRun[] }>;
+type RunDetails = {
+  steps: Map<string, (typeof s.runSteps.$inferSelect)[]>;
+  prose: Map<string, string[]>;
+  logs: Map<string, WorkflowLogLine[]>;
+  transcripts: Map<string, { who: "you" | "agent"; text: string }[]>;
+  agents: AgentRuns;
+};
+
+/** Load all retained detail for a workflow's runs in a fixed number of queries. */
+async function loadRunDetails(db: Db, runs: readonly Run[], agentDetails?: AgentRuns): Promise<RunDetails> {
+  const ids = runs.map((run) => run.id);
+  const conversationIds = runs.flatMap((run) => run.transcriptConversationId ? [run.transcriptConversationId] : []);
+  const [stepRows, proseRows, logRows, messageRows, agents] = await Promise.all([
+    ids.length ? db.select().from(s.runSteps).where(inArray(s.runSteps.runId, ids)).orderBy(asc(s.runSteps.runId), asc(s.runSteps.ordinal)) : Promise.resolve([]),
+    ids.length ? db.select({ subjectId: s.narratives.subjectId, text: s.narratives.text }).from(s.narratives).where(and(inArray(s.narratives.subjectId, ids), eq(s.narratives.slot, "summary"))).orderBy(asc(s.narratives.subjectId), asc(s.narratives.ordinal)) : Promise.resolve([]),
+    ids.length ? db.select().from(s.runLogs).where(inArray(s.runLogs.runId, ids)).orderBy(asc(s.runLogs.runId), asc(s.runLogs.seq)) : Promise.resolve([]),
+    conversationIds.length ? db.select().from(s.messages).where(inArray(s.messages.conversationId, conversationIds)).orderBy(asc(s.messages.conversationId), asc(s.messages.seq)) : Promise.resolve([]),
+    agentDetails ? Promise.resolve(agentDetails) : agentRunsOfMany(db, ids),
+  ]);
+
+  const steps = new Map<string, (typeof s.runSteps.$inferSelect)[]>();
+  const prose = new Map<string, string[]>();
+  const logs = new Map<string, WorkflowLogLine[]>();
+  const transcripts = new Map<string, { who: "you" | "agent"; text: string }[]>();
+  for (const row of stepRows) {
+    const list = steps.get(row.runId) ?? [];
+    list.push(row);
+    steps.set(row.runId, list);
+  }
+  for (const row of proseRows) {
+    const list = prose.get(row.subjectId) ?? [];
+    list.push(row.text);
+    prose.set(row.subjectId, list);
+  }
+  for (const row of logRows) {
+    const list = logs.get(row.runId) ?? [];
+    list.push(logLine(row));
+    logs.set(row.runId, list);
+  }
+  for (const row of messageRows) {
+    const list = transcripts.get(row.conversationId) ?? [];
+    list.push({
+      who: row.sentBy === "user" ? "you" : "agent",
+      text: row.body,
+    });
+    transcripts.set(row.conversationId, list);
+  }
+  return { steps, prose, logs, transcripts, agents };
+}
+
+function executionDetails(runs: readonly Run[], details: RunDetails, now: Date): WorkflowExecution[] {
+  return runs.map((run) => ({
     id: run.id,
     label: `Run ${run.ordinal}`,
     when: run.startedAt ? stampLong(run.startedAt, now) : "not started",
@@ -432,7 +484,15 @@ async function execution(db: Db, run: Run, now: Date): Promise<WorkflowExecution
     badge: badgeFor(null, run),
     duration: ran(run),
     error: run.error,
-    detail: await detailFor(db, run)
+    detail: detailFor(run, details),
+  }));
+}
+
+function logLine(row: typeof s.runLogs.$inferSelect): WorkflowLogLine {
+  return {
+    t: logStamp(row.at),
+    level: row.level as WorkflowLogLevel,
+    text: row.text,
   };
 }
 
@@ -442,20 +502,15 @@ async function execution(db: Db, run: Run, now: Date): Promise<WorkflowExecution
  * Runs older than the retained record have none of it, and the pane says so
  * rather than drawing four empty tabs.
  */
-async function detailFor(db: Db, run: Run): Promise<WorkflowRunDetail | null> {
-  const steps = await db.select().from(s.runSteps).where(eq(s.runSteps.runId, run.id)).orderBy(asc(s.runSteps.ordinal));
-  const prose = (await db.select({
-    text: s.narratives.text
-  }).from(s.narratives).where(and(eq(s.narratives.subjectId, run.id), eq(s.narratives.slot, "summary"))).orderBy(asc(s.narratives.ordinal))).map(n => n.text);
-  const logs = await loadRunLogs(db, run.id);
-  const transcript = run.transcriptConversationId ? (await db.select().from(s.messages).where(eq(s.messages.conversationId, run.transcriptConversationId)).orderBy(asc(s.messages.seq))).map(m => ({
-    who: (m.sentBy === "user" ? "you" : "agent") as "you" | "agent",
-    text: m.body
-  })) : [];
+function detailFor(run: Run, details: RunDetails): WorkflowRunDetail | null {
+  const steps = details.steps.get(run.id) ?? [];
+  const prose = details.prose.get(run.id) ?? [];
+  const logs = details.logs.get(run.id) ?? [];
+  const transcript = run.transcriptConversationId ? details.transcripts.get(run.transcriptConversationId) ?? [] : [];
 
   // A skill's run keeps its parent and subagents as agent runs, not as steps:
   // the tree, the result and the references are read off those.
-  const agents = await agentRunsOf(db, run.id);
+  const agents = details.agents.get(run.id);
   if (agents) {
     const output = agents.parent.output;
     return {
@@ -526,9 +581,5 @@ async function detailFor(db: Db, run: Run): Promise<WorkflowRunDetail | null> {
  * `GET /api/runs/:runId/logs` prefers it and falls back to this.
  */
 export async function loadRunLogs(db: Db, runId: string): Promise<WorkflowLogLine[]> {
-  return (await db.select().from(s.runLogs).where(eq(s.runLogs.runId, runId)).orderBy(asc(s.runLogs.seq))).map(l => ({
-    t: logStamp(l.at),
-    level: l.level as WorkflowLogLevel,
-    text: l.text
-  }));
+  return (await db.select().from(s.runLogs).where(eq(s.runLogs.runId, runId)).orderBy(asc(s.runLogs.seq))).map(logLine);
 }

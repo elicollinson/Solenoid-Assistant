@@ -58,7 +58,11 @@ export async function runMigrations(db: Db, folder: string = MIGRATIONS_FOLDER):
     const [row] = (await lock.unsafe(
       "SELECT current_schema() AS schema, pg_advisory_lock(hashtext('solenoid-migrate:' || current_schema())) AS locked",
     )) as { schema: string }[];
-    await migrate(db, { migrationsFolder: folder, migrationsSchema: row!.schema });
+    // Run on the reserved connection too. Using the pool here can wait for a
+    // different connection (and deadlocks a pool with max: 1), while the
+    // advisory lock only protects the session that acquired it.
+    const migrationDb = drizzle({ client: lock, schema, casing: "snake_case" });
+    await migrate(migrationDb, { migrationsFolder: folder, migrationsSchema: row!.schema });
   } finally {
     await lock.unsafe("SELECT pg_advisory_unlock(hashtext('solenoid-migrate:' || current_schema()))").catch(() => {});
     lock.release();

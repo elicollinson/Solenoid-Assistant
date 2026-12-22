@@ -192,6 +192,7 @@ export const workflowRuns = pgTable("workflow_runs", {
   check("workflow_runs_trigger_check", inList(t.trigger, RUN_TRIGGER)),
   uniqueIndex("workflow_runs_ordinal").on(t.workflowId, t.ordinal),
   index("runs_by_workflow").on(t.workflowId, t.startedAt),
+  index("workflow_runs_latest").on(t.workflowId, sql`${t.ordinal} desc`),
   index("runs_active").on(t.startedAt).where(sql`${t.state} in ('queued','running','attention')`),
   index("runs_trace").on(t.traceId).where(sql`${t.traceId} is not null`),
 ]);

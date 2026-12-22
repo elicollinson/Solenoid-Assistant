@@ -34,7 +34,7 @@ type Row = typeof s.agentRuns.$inferSelect;
 
 const iso = (at: Date | null): string | undefined => at?.toISOString();
 
-function toRun(row: Row): HeadlessRun {
+export function toRun(row: Row): HeadlessRun {
   return {
     id: row.id,
     role: row.role,

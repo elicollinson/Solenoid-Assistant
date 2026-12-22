@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Message } from "@ag-ui/core";
 import {
   CheckpointFolds,
@@ -32,6 +32,7 @@ import {
 import { ulid, type Db } from "./index";
 import * as s from "./schema";
 import { clearSlot, narrate, touch, writePairs, type Tx } from "./mutations/_shared";
+import { queryInChunks } from "./_batch";
 import { nextApprovalRef } from "./mutations/chat";
 
 /** Metadata label under `attributes` (`group_slot = 'meta'`) holding lossless approval details. */
@@ -444,16 +445,23 @@ export class DrizzleCheckpointStore implements CheckpointStore {
           ),
         )
 
+      const latestBySession = new Map<string, boolean | null>();
+      const runningIds = [...new Set(running.map((row) => row.id))];
+      if (runningIds.length) {
+        const latest = await queryInChunks(runningIds, (chunk) => tx
+          .selectDistinctOn([s.chatCheckpoints.sessionId], {
+            sessionId: s.chatCheckpoints.sessionId,
+            committed: s.chatCheckpoints.committed,
+          })
+          .from(s.chatCheckpoints)
+          .where(inArray(s.chatCheckpoints.sessionId, [...chunk]))
+          .orderBy(s.chatCheckpoints.sessionId, desc(s.chatCheckpoints.seq)));
+        for (const row of latest) latestBySession.set(row.sessionId, row.committed);
+      }
+
       const results: ReconciledSession[] = [];
       for (const row of running) {
-        const latest = await tx
-          .select({ committed: s.chatCheckpoints.committed })
-          .from(s.chatCheckpoints)
-          .where(eq(s.chatCheckpoints.sessionId, row.id))
-          .orderBy(desc(s.chatCheckpoints.seq))
-          .limit(1).then((rows) => rows[0]);
-
-        const committed = Boolean(latest?.committed);
+        const committed = Boolean(latestBySession.get(row.id));
         const newStatus = committed ? "failed" : "idle";
         const reason = committed
           ? "Session was left running after a crash with committed work that may have executed; marked failed to avoid replaying side effects."

@@ -42,18 +42,22 @@ export async function touch(t: Tx, id: string, now: Date): Promise<void> {
   }).where(eq(s.entities.id, id));
 }
 
-/** One paragraph of agent prose in one slot. */
-export async function narrate(t: Tx, subjectId: string, slot: NarrativeSlot, text: string, generatedAt: Date, ordinal = 0): Promise<void> {
-  await t.insert(s.narratives).values({
+function narrativeRow(subjectId: string, slot: NarrativeSlot, text: string, generatedAt: Date, ordinal = 0) {
+  return {
     id: ulid(),
     subjectId,
     slot,
-    surface: "any",
+    surface: "any" as const,
     ordinal,
     text,
-    authoredBy: "agent",
+    authoredBy: "agent" as const,
     generatedAt
-  });
+  };
+}
+
+/** One paragraph of agent prose in one slot. */
+export async function narrate(t: Tx, subjectId: string, slot: NarrativeSlot, text: string, generatedAt: Date, ordinal = 0): Promise<void> {
+  await t.insert(s.narratives).values(narrativeRow(subjectId, slot, text, generatedAt, ordinal));
 }
 
 /** Everything written in one slot, gone. */
@@ -78,11 +82,10 @@ export async function writeProse(t: Tx, subjectId: string, slots: Partial<Record
   for (const [slot, value] of Object.entries(slots) as Array<[NarrativeSlot, string | readonly string[] | undefined]>) {
     if (opts.only && value === undefined) continue;
     await clearSlot(t, subjectId, slot);
-    if (typeof value === "string") {
-      if (value) await narrate(t, subjectId, slot, value, now);
-    } else {
-      for (const [index, paragraph] of (value ?? []).entries()) await narrate(t, subjectId, slot, paragraph, now, index);
-    }
+    const rows = typeof value === "string"
+      ? value ? [narrativeRow(subjectId, slot, value, now)] : []
+      : (value ?? []).map((paragraph, ordinal) => narrativeRow(subjectId, slot, paragraph, now, ordinal));
+    if (rows.length) await t.insert(s.narratives).values(rows);
   }
 }
 
@@ -94,17 +97,18 @@ export async function writeProse(t: Tx, subjectId: string, slots: Partial<Record
  */
 export async function writePairs(t: Tx, subjectId: string, groupSlot: AttributeGroup, pairs: readonly Pair[]): Promise<void> {
   await t.delete(s.attributes).where(and(eq(s.attributes.subjectId, subjectId), eq(s.attributes.groupSlot, groupSlot)));
-  for (const [ordinal, [label, value]] of pairs.entries()) {
-    if (!label.trim() || !value.trim()) continue;
-    await t.insert(s.attributes).values({
+  const rows = pairs.flatMap(([label, value], ordinal) => {
+    if (!label.trim() || !value.trim()) return [];
+    return [{
       id: ulid(),
       subjectId,
       groupSlot,
       ordinal,
       label: label.trim(),
       value: value.trim()
-    });
-  }
+    }];
+  });
+  if (rows.length) await t.insert(s.attributes).values(rows);
 }
 
 /**

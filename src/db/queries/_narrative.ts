@@ -12,6 +12,7 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
 import type { Surface } from "../../shared/surface";
 import type { Db } from "../index";
+import { queryInChunks } from "../_batch";
 import * as s from "../schema";
 
 type Slot = (typeof s.NARRATIVE_SLOT)[number];
@@ -46,16 +47,19 @@ export async function narrativeBySubject(
   const rank = new Map<string, number>();
   if (subjectIds?.length === 0) return found;
 
-  for (const n of await db
+  const read = (ids?: readonly string[]) => db
     .select({ subjectId: s.narratives.subjectId, surface: s.narratives.surface, text: s.narratives.text })
     .from(s.narratives)
     .where(and(
       eq(s.narratives.slot, slot),
       eq(s.narratives.ordinal, 0),
       inArray(s.narratives.surface, [...wanted]),
-      ...(subjectIds ? [inArray(s.narratives.subjectId, [...subjectIds])] : []),
-    ))
-    ) {
+      ...(ids ? [inArray(s.narratives.subjectId, [...ids])] : []),
+    ));
+  const rows = subjectIds
+    ? await queryInChunks([...new Set(subjectIds)], (chunk) => read(chunk))
+    : await read();
+  for (const n of rows) {
     const preferred = wanted.indexOf(n.surface);
     const standing = rank.get(n.subjectId);
     if (standing != null && standing <= preferred) continue;

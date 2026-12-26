@@ -9,7 +9,7 @@
 ARG VERSION=dev
 
 # ── dependencies (dev included — vite and the React compiler live there) ─────
-FROM oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643 AS deps
+FROM oven/bun:1.5.0-slim@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d AS deps
 WORKDIR /app
 COPY package.json bun.lock ./
 # Native postinstalls (protobufjs) run here, against Linux,
@@ -25,13 +25,13 @@ COPY src/shared ./src/shared
 RUN bun run build:web
 
 # ── runtime dependencies only ───────────────────────────────────────────────
-FROM oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643 AS prod-deps
+FROM oven/bun:1.5.0-slim@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d AS prod-deps
 WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production
 
 # ── the image that ships ────────────────────────────────────────────────────
-FROM oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643 AS runtime
+FROM oven/bun:1.5.0-slim@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d AS runtime
 ARG VERSION
 WORKDIR /app
 ENV NODE_ENV=production

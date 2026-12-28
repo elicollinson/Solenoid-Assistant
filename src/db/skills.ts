@@ -1,7 +1,7 @@
 // Durable SQLite-backed `SkillStore` and CRUD mutations for first-class skills.
 import { DEFAULT_SKILL_MAX_STEPS, SKILL_NAME_RE, skillDefinitionProblems, skillRefField, type HeadlessSkillSource, type Skill, type SkillInputField, type SkillOutputField, type SkillStore } from "@elicollinson/solenoid-engine";
 import { sameJson } from "../utils/sameJson";
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, inArray } from "drizzle-orm";
 import { ulid, type Db } from "./index";
 import * as s from "./schema";
 import { BUILTIN_SKILLS, BUILTIN_WORKFLOW_SKILLS, type AppSkill } from "../skills/builtins";
@@ -154,8 +154,9 @@ export async function ensureBuiltinSkills(db: Db, now: Date = new Date()): Promi
   let added = 0;
   let refreshed = 0;
   await db.transaction(async tx => {
+    const existingBySlug = new Map((await tx.select().from(s.skills).where(inArray(s.skills.slug, BUILTIN_SKILLS.map((skill) => skill.name)))).map((row) => [row.slug, row]));
     for (const skill of BUILTIN_SKILLS) {
-      const [existing] = await tx.select().from(s.skills).where(eq(s.skills.slug, skill.name));
+      const existing = existingBySlug.get(skill.name);
       if (existing) {
         if (!BUILTIN_WORKFLOW_SKILLS.includes(skill) || existing.source !== "builtin" || existing.revision !== 1) continue;
         const shipped = {

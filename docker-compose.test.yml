@@ -1,0 +1,28 @@
+# Throwaway Postgres for the real DB test suite.
+#   docker compose -f docker-compose.test.yml up -d --wait
+#   export TEST_DATABASE_URL=postgres://postgres:solenoid-test@127.0.0.1:55432/solenoid_test
+#   bun test --timeout 60000
+# The credentials are test-only and match .github/workflows/release-preflight.yml.
+services:
+  postgres:
+    image: pgvector/pgvector:pg18
+    # The full suite runs many files concurrently, each with a small DB pool.
+    command: ["postgres", "-c", "max_connections=500"]
+    container_name: solenoid-test-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: solenoid-test
+      POSTGRES_DB: solenoid_test
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - solenoid-test-postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d solenoid_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+volumes:
+  solenoid-test-postgres-data:

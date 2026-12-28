@@ -25,8 +25,9 @@ import {
   type ScratchEntry,
   type ScratchStore,
 } from "@elicollinson/solenoid-engine";
-import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { rawGet } from "../../db/raw";
+import { queryInChunks } from "../../db/_batch";
 import { ulid, type Db } from "../../db";
 import * as s from "../../db/schema";
 
@@ -34,7 +35,7 @@ type Row = typeof s.agentRuns.$inferSelect;
 
 const iso = (at: Date | null): string | undefined => at?.toISOString();
 
-function toRun(row: Row): HeadlessRun {
+export function toRun(row: Row): HeadlessRun {
   return {
     id: row.id,
     role: row.role,
@@ -124,6 +125,44 @@ export class DrizzleQueueStore implements QueueStore {
       .orderBy(asc(s.agentRuns.createdAt), asc(s.agentRuns.id))
       )
       .map(toRun);
+  }
+
+  async parentAndChildren(runIds: readonly string[]): Promise<Map<string, { parent: HeadlessRun; children: HeadlessRun[] }>> {
+    const found = new Map<string, { parent: HeadlessRun; children: HeadlessRun[] }>();
+    const ids = [...new Set(runIds)];
+    if (!ids.length) return found;
+    const rowsById = new Map<string, { row: Row; createdAtKey: string }>();
+    for (const result of await queryInChunks(ids, (chunk) => this.db
+      .select({
+        row: s.agentRuns,
+        // Date.getTime() drops the microsecond offsets used by insert().
+        createdAtKey: sql<string>`to_char((${s.agentRuns.createdAt} at time zone 'UTC'), 'YYYY-MM-DD HH24:MI:SS.US')`,
+      })
+      .from(s.agentRuns)
+      .where(or(inArray(s.agentRuns.rootId, [...chunk]), inArray(s.agentRuns.id, [...chunk]))))) {
+      // A child can match through root_id in one chunk and id in another.
+      rowsById.set(result.row.id, result);
+    }
+    const rows = [...rowsById.values()];
+    // Preserve the store's SQL order, including microsecond timestamps.
+    rows.sort((a, b) => a.createdAtKey.localeCompare(b.createdAtKey) || a.row.id.localeCompare(b.row.id));
+    const byRoot = new Map<string, HeadlessRun[]>();
+    const byId = new Map<string, HeadlessRun>();
+    for (const { row } of rows) {
+      const run = toRun(row);
+      byId.set(run.id, run);
+      const list = byRoot.get(run.rootId) ?? [];
+      list.push(run);
+      byRoot.set(run.rootId, list);
+    }
+    for (const runId of ids) {
+      const parent = byId.get(runId);
+      if (parent) found.set(runId, {
+        parent,
+        children: (byRoot.get(runId) ?? []).filter((run) => run.role === "child"),
+      });
+    }
+    return found;
   }
 
   /**

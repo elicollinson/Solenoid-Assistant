@@ -79,6 +79,7 @@ export const screeningEvents = pgTable("screening_events", {
   resolutionNote: text(),
 }, (t) => [
   index("screening_events_released").on(t.contentHash).where(sql`${t.resolution} = 'released'`),
+  index("screening_events_hash").on(t.contentHash),
   index("screening_events_at").on(t.at),
   index("screening_events_run").on(t.runId),
   index("screening_events_source_kind").on(t.sourceKind, t.at),

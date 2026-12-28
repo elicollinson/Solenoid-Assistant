@@ -12,9 +12,10 @@
 //   * every skill in the tree is at the revision that was approved. Editing a
 //     skill bumps its revision, which puts the workflow back to needing
 //     approval.
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { skillDefinitionProblems } from "@elicollinson/solenoid-engine";
 import type { Db } from "../../db";
+import { queryInChunks } from "../../db/_batch";
 import * as s from "../../db/schema";
 import { getSkillBySlug, type SkillRecord } from "../../db/skills";
 import { WORKFLOW_CATALOG, catalogEntry } from "../catalog";
@@ -68,6 +69,48 @@ export async function workflowSkill(db: Db, workflow: Pick<Workflow, "skillId" |
 /** Whether a workflow has a skill behind it, which is what makes it something that can run. */
 export async function isSkillWorkflow(db: Db, workflow: Pick<Workflow, "skillId" | "slug">): Promise<boolean> {
   return (await workflowSkill(db, workflow)) !== undefined;
+}
+
+/** Whether each workflow has a skill behind it, using bounded batches for a list. */
+export async function hasWorkflowSkills(
+  db: Db,
+  workflows: readonly Pick<Workflow, "id" | "skillId" | "slug">[],
+): Promise<Map<string, boolean>> {
+  const ids = [...new Set(workflows.flatMap((workflow) => workflow.skillId ? [workflow.skillId] : []))];
+  const idRows = await queryInChunks(ids, (chunk) => db.select({
+    id: s.skills.id,
+    slug: s.skills.slug,
+  }).from(s.skills).where(inArray(s.skills.id, [...chunk])));
+  const slugsById = new Map(idRows.map((row) => [row.id, row.slug]));
+  const catalogSlugs: string[] = [];
+  for (const workflow of workflows) {
+    if (!workflow.skillId) {
+      const named = catalogEntry(workflow.slug)?.skill;
+      if (named) catalogSlugs.push(named);
+    }
+  }
+  // Match getSkillBySlug's normalization when resolving both ID and catalog paths.
+  const slugs = [...new Set([...slugsById.values(), ...catalogSlugs]
+    .map((slug) => slug.trim().toLowerCase())
+    .filter(Boolean))];
+  const slugRows = await queryInChunks(slugs, (chunk) => db.select({ slug: s.skills.slug })
+    .from(s.skills)
+    .where(inArray(s.skills.slug, [...chunk])));
+  // getSkillBySlug normalizes the requested slug, then compares it exactly
+  // with the stored slug; do not normalize legacy rows here as well.
+  const existingSlugs = new Set(slugRows.map((row) => row.slug));
+  const present = new Map<string, boolean>();
+  for (const workflow of workflows) {
+    if (workflow.skillId) {
+      const slug = slugsById.get(workflow.skillId)?.trim().toLowerCase();
+      present.set(workflow.id, Boolean(slug && existingSlugs.has(slug)));
+    } else {
+      const named = catalogEntry(workflow.slug)?.skill;
+      const slug = named?.trim().toLowerCase();
+      present.set(workflow.id, Boolean(slug && existingSlugs.has(slug)));
+    }
+  }
+  return present;
 }
 
 /** The tree a workflow's approval covers, and what stands between it and a run. */

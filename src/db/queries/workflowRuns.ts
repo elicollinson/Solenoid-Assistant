@@ -175,11 +175,14 @@ export function runSubagents(children: readonly HeadlessRun[]): WorkflowSubagent
   });
 }
 
+/** The parent and children for many runs, in the queue store's normal order. */
+export async function agentRunsOfMany(db: Db, runIds: readonly string[]): Promise<Map<string, { parent: HeadlessRun; children: HeadlessRun[] }>> {
+  return new DrizzleQueueStore(db).parentAndChildren(runIds);
+}
+
 /** The parent and children of a run, when the run is a skill's. */
 export async function agentRunsOf(db: Db, runId: string): Promise<{ parent: HeadlessRun; children: HeadlessRun[] } | undefined> {
-  const store = new DrizzleQueueStore(db);
-  const parent = await store.get(runId);
-  return parent ? { parent, children: await store.list({ rootId: runId, role: "child" }) } : undefined;
+  return (await agentRunsOfMany(db, [runId])).get(runId);
 }
 
 /** The skill tree behind a workflow, as the approval shows it. Null for one with no skill behind it. */

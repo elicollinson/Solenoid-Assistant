@@ -42,4 +42,5 @@ export const activityItems = pgTable("activity_items", {
   check("activity_items_prominence_check", inList(t.prominence, PROMINENCE)),
   index("activity_feed").on(t.occurredAt).where(sql`${t.dismissedAt} is null`),
   index("activity_by_state").on(t.state, t.occurredAt),
+  index("activity_by_decision").on(t.decisionId),
 ]);

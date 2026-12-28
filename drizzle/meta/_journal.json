@@ -29,6 +29,13 @@
       "when": 1797120099853,
       "tag": "0003_email_integration",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797918375243,
+      "tag": "0004_db_efficiency",
+      "breakpoints": true
     }
   ]
 }

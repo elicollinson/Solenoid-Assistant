@@ -108,12 +108,11 @@ const waitWords = () => (PAUSE_TIMEOUT_MS === 60 * 60_000 ? "an hour" : plural(M
  *
  * `previous` is the state it left, or undefined when it is new.
  */
-export async function recordRunChange(db: Db, run: HeadlessRun, previous: RunState | undefined): Promise<void> {
+export async function recordRunChange(db: Db, run: HeadlessRun, previous: RunState | undefined, now = new Date()): Promise<void> {
   const store = new DrizzleQueueStore(db);
   const parent = run.role === "parent" ? run : await store.get(run.rootId);
   if (!parent) return;
   const children = await store.list({ rootId: parent.id, role: "child" });
-  const now = new Date();
 
   // The run row: its state, and how far through its children it is.
   const settled = children.filter((child) => ["done", "failed", "cancelled", "dead"].includes(child.state)).length;

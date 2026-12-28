@@ -320,7 +320,7 @@ export async function createWorkflowRuntime(db: Db, options: WorkflowRuntimeOpti
     onChange: async (run, previous) => {
       if (isTerminal(run.state)) spent.delete(run.id);
       const before = run.state === "paused" && previous !== "paused" ? new Set((await openPermissionQuestions(db, run.rootId)).map((q) => q.id)) : undefined;
-      await recordRunChange(db, run, previous);
+      await recordRunChange(db, run, previous, now());
       if (!before) return;
       // Told once per question: the first paused write opens it, the rest only raise its count.
       for (const question of await openPermissionQuestions(db, run.rootId)) {

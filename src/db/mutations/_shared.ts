@@ -30,6 +30,9 @@ export type AttributeGroup = typeof s.ATTRIBUTE_GROUP[number];
 /** A `[label, value]` line, as the attributes table stores it. */
 export type Pair = readonly [label: string, value: string];
 
+/** Keep each multi-row INSERT comfortably below the driver's parameter limit. */
+const INSERT_BATCH_SIZE = 500;
+
 /**
  * Bump the supertype so "what changed lately" queries see the edit.
  *
@@ -85,7 +88,9 @@ export async function writeProse(t: Tx, subjectId: string, slots: Partial<Record
     const rows = typeof value === "string"
       ? value ? [narrativeRow(subjectId, slot, value, now)] : []
       : (value ?? []).map((paragraph, ordinal) => narrativeRow(subjectId, slot, paragraph, now, ordinal));
-    if (rows.length) await t.insert(s.narratives).values(rows);
+    for (let start = 0; start < rows.length; start += INSERT_BATCH_SIZE) {
+      await t.insert(s.narratives).values(rows.slice(start, start + INSERT_BATCH_SIZE));
+    }
   }
 }
 
@@ -108,7 +113,9 @@ export async function writePairs(t: Tx, subjectId: string, groupSlot: AttributeG
       value: value.trim()
     }];
   });
-  if (rows.length) await t.insert(s.attributes).values(rows);
+  for (let start = 0; start < rows.length; start += INSERT_BATCH_SIZE) {
+    await t.insert(s.attributes).values(rows.slice(start, start + INSERT_BATCH_SIZE));
+  }
 }
 
 /**

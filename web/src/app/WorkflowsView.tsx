@@ -1,4 +1,5 @@
 import { SourceStatus } from "./SourceStatus";
+import { PipesPanel } from "./PipesPanel";
 import { useState } from "react";
 import { Badge, Button, Chip, MonoLabel, StatusMark } from "../kit";
 import type { WorkflowRow, WorkflowsPayload } from "./api";
@@ -31,6 +32,7 @@ export function WorkflowsView({
   onTogglePause,
   onOpen,
   onRun,
+  onAddPipe,
 }: {
   workflows: WorkflowsPayload;
   /** True while a pause is in flight. Every row's control waits on it, because
@@ -42,6 +44,8 @@ export function WorkflowsView({
   onOpen: (slug: string) => void;
   /** Open the workflow with its trigger form already asking. */
   onRun: (slug: string) => void;
+  /** Launch a `/create-pipe` chat session from the Ingestion Pipes panel. */
+  onAddPipe?: (goal: string) => void;
 }) {
   const [filter, setFilter] = useState<Filter>("All");
   const rows = workflows.rows.filter(MATCHES[filter]);
@@ -122,6 +126,7 @@ export function WorkflowsView({
             ))
           )}
         </div>
+        <PipesPanel onAddPipe={onAddPipe} />
       </div>
     </main>
   );

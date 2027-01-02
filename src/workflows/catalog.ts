@@ -105,6 +105,12 @@ export const KNOWN_WRITE_CAPABILITIES: readonly WriteCapabilityInfo[] = [
     description: "Add or remove sender, domain, and subject rules on the email spam blocklist",
     tools: ["email_spam_add", "email_spam_remove"],
   },
+  {
+    capability: "pipes.write",
+    label: "Ingestion Pipes",
+    description: "Create, update, pause, or delete DB-configured web/RSS/API ingestion pipes",
+    tools: ["pipes_create", "pipes_update", "pipes_set_enabled", "pipes_delete"],
+  },
 ];
 
 const CAPABILITIES_BY_NAME = new Map(KNOWN_WRITE_CAPABILITIES.map((c) => [c.capability, c]));
@@ -248,6 +254,38 @@ export const WORKFLOW_CATALOG: readonly WorkflowCatalogEntry[] = [
         help: "Leave both blank and I go through the last 24 hours.",
       }),
       field("end", "To", { kind: "datetime", help: "Defaults to now." }),
+    ],
+  },
+  {
+    slug: "web-digest",
+    name: "Web & feed digest",
+    description:
+      "Triage new pre-screened items from DB-configured ingestion pipes (RSS/Atom, JSON APIs, webhooks, standing searches) in two stages, write a dated digest to OKF, and propose Recommendations for actionable hits.",
+    trigger: "on_demand",
+    cadence: "On demand",
+    rrule: null,
+    permissions: [
+      { capability: "okf.write", mode: "allow" },
+      { capability: "recommendations.write", mode: "allow" },
+    ],
+    skill: "web-digest",
+    inputs: [
+      field("topic", "Topic", {
+        kind: "text",
+        placeholder: "news",
+        help: "Logical pipe topic to digest (e.g. news, ai-models, jobs). Leave blank for all enabled pipes.",
+      }),
+      field("focus", "Focus", {
+        kind: "text",
+        required: true,
+        default: "major tech news, AI developments, and actionable updates",
+        help: "What matters most for this digest or tracker.",
+      }),
+      field("since", "From", {
+        kind: "datetime",
+        help: "Leave blank to resume from the workflow watermark (or last 24 hours on first run).",
+      }),
+      field("until", "To", { kind: "datetime", help: "Defaults to now." }),
     ],
   },
 ];

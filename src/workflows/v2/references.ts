@@ -47,6 +47,16 @@ import {
   renderEmailRange,
 } from "../../tools/emailThreads";
 import { readAllTrustedMessageWindow } from "../../tools/imessage";
+import {
+  PIPE_BATCH_KIND,
+  PIPE_ITEM_KIND,
+  loadPipeBatchForRef,
+  loadPipeItemForRef,
+  parsePipeBatchId,
+  pipeBatchHash,
+  renderPipeBatchText,
+  renderPipeItemText,
+} from "../../tools/pipes";
 import { MEMORY_GROUP_KIND, type ReflectionDeps } from "../../tools/reflection";
 import { visionImage } from "../../utils/visionImage";
 import { loadMemories, parseGroupRefId, prepareGroup } from "../dream";
@@ -233,6 +243,66 @@ export function emailThreadResolver(db: Db): ResolverRegistration {
   };
 }
 
+/** One clean, pre-screened item from an ingestion pipe (`pipe_items`), resolved as text. */
+export function pipeItemResolver(db: Db): ResolverRegistration {
+  return {
+    media: ["text"],
+    exists: async (ref) => (await loadPipeItemForRef(db, ref.id)) !== null,
+    resolve: async (ref): Promise<Resolved> => {
+      const row = await loadPipeItemForRef(db, ref.id);
+      if (!row) {
+        throw new ReferenceResolutionError(
+          "missing",
+          ref,
+          `${describeReference(ref)} is no longer in pipe_items`,
+        );
+      }
+      const text = renderPipeItemText(row);
+      return {
+        mediaType: "text/plain",
+        text,
+        hash: row.contentHash,
+        size: Buffer.byteLength(text, "utf8"),
+        private: false,
+        label: `${row.pipeSlug} · ${row.title.slice(0, 60)}`,
+      };
+    },
+  };
+}
+
+/** A compact headline/stub batch of `pipe_items` for Stage 1 coarse triage. */
+export function pipeBatchResolver(db: Db): ResolverRegistration {
+  const find = async (ref: Reference) => {
+    const ids = parsePipeBatchId(ref.id);
+    if (!ids) return undefined;
+    const rows = await loadPipeBatchForRef(db, ids);
+    return rows.length > 0 ? rows : undefined;
+  };
+  return {
+    media: ["text"],
+    exists: async (ref) => (await find(ref)) !== undefined,
+    resolve: async (ref): Promise<Resolved> => {
+      const rows = await find(ref);
+      if (!rows) {
+        throw new ReferenceResolutionError(
+          "missing",
+          ref,
+          `${describeReference(ref)} has no items in pipe_items any more`,
+        );
+      }
+      const text = renderPipeBatchText(rows);
+      return {
+        mediaType: "text/plain",
+        text,
+        hash: pipeBatchHash(rows),
+        size: Buffer.byteLength(text, "utf8"),
+        private: false,
+        label: `pipe batch · ${rows.length} items`,
+      };
+    },
+  };
+}
+
 /** Every resolver this app has, over one database. */
 export function createReferences(
   db: Db,
@@ -243,6 +313,8 @@ export function createReferences(
     .register(PHOTO_KIND, photoResolver(db))
     .register(MESSAGE_RANGE_KIND, messageRangeResolver(sources.messages))
     .register(EMAIL_THREAD_KIND, emailThreadResolver(db))
+    .register(PIPE_ITEM_KIND, pipeItemResolver(db))
+    .register(PIPE_BATCH_KIND, pipeBatchResolver(db))
     .register(MEMORY_GROUP_KIND, memoryGroupResolver(canonicalBundleRoot(sources.reflection?.root ?? DEFAULT_OKF_ROOT)))
     .register(SCRATCH_KIND, scratchResolver(stores.scratch))
     .register(SUBAGENT_OUTPUT_KIND, subagentOutputResolver(stores.queue));

@@ -29,3 +29,4 @@ export * from "./screening";
 export * from "./finance";
 export * from "./ingestion";
 export * from "./email";
+export * from "./pipes";

@@ -7,6 +7,7 @@
 import { emailAdapter } from "./adapters/email";
 import { financeAdapter } from "./adapters/finance";
 import { imessageAdapter } from "./adapters/imessage";
+import { pipeAdapter } from "./adapters/pipe";
 import { screenshotAdapter } from "./adapters/screenshot";
 import {
   INGESTION_SOURCE_KIND,
@@ -20,6 +21,7 @@ const ADAPTERS: Record<IngestionSourceKind, IngestionAdapter<any>> = {
   email: emailAdapter,
   screenshot: screenshotAdapter,
   finance: financeAdapter,
+  pipe: pipeAdapter,
 };
 
 /** Look up the adapter for a source kind. */

@@ -12,7 +12,7 @@ export const SCREENING_OUTCOME_LABELS: Record<ScreeningOutcomeName, string> = {
   error: "Screener could not answer",
 };
 
-export const INGESTION_SOURCE_NAMES = ["imessage", "email", "screenshot", "finance"] as const;
+export const INGESTION_SOURCE_NAMES = ["imessage", "email", "screenshot", "finance", "pipe"] as const;
 export type IngestionSourceName = (typeof INGESTION_SOURCE_NAMES)[number];
 
 export const SCREENING_SOURCE_FILTERS = ["runtime", ...INGESTION_SOURCE_NAMES] as const;
@@ -24,6 +24,7 @@ export const SCREENING_SOURCE_LABELS: Record<ScreeningSourceFilter, string> = {
   email: "Email",
   screenshot: "Screenshots",
   finance: "Financial data",
+  pipe: "Ingestion pipes",
 };
 
 export const SCREENING_WINDOWS = ["24h", "7d", "30d", "all"] as const;

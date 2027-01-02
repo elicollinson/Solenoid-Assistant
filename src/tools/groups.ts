@@ -42,6 +42,7 @@ import { pushoverGroup } from "./pushover";
 import { skillsGroup } from "./skills";
 import { tavilyGroup } from "./tavily";
 import { financeGroup } from "./finance";
+import { pipesGroup } from "./pipes";
 
 /**
  * How much of a group an agent may open.
@@ -153,6 +154,8 @@ export const TOOL_GROUP_CATALOG: Readonly<Record<string, ToolGroupFactory>> = {
   // by the worker through a credential proxy. Two reads and no write: the proxy
   // route is a GET, and nothing here moves anything.
   finance: financeGroup,
+  // DB-configured external ingestion pipes (syndication, json_api, webhook, search_query).
+  pipes: pipesGroup,
   // The public web. Two reads and no write: a search changes nothing.
   tavily: tavilyGroup,
   pushover: pushoverGroup,

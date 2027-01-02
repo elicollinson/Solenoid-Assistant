@@ -31,7 +31,7 @@ import { screeningEvents } from "./screening";
  *
  * Contacts are intentionally exempt and write directly to `source_records`.
  */
-export const INGESTION_SOURCE_KIND = ["imessage", "email", "screenshot", "finance"] as const;
+export const INGESTION_SOURCE_KIND = ["imessage", "email", "screenshot", "finance", "pipe"] as const;
 export type IngestionSourceKind = (typeof INGESTION_SOURCE_KIND)[number];
 
 /**

@@ -612,6 +612,7 @@ function useWrites(): {
 
 function All({ setRoute }: { setRoute: (route: Route) => void }) {
   const writes = useWrites();
+  const { chat } = useChatSession();
   // The table is the one place a run someone started elsewhere — the cron
   // worker, a second tab, curl — shows up, so it re-reads on a slow timer.
   // Both counters only ever go up, so their sum is a stable cache key.
@@ -626,6 +627,12 @@ function All({ setRoute }: { setRoute: (route: Route) => void }) {
       onTogglePause={(slug, paused) => writes.run(() => pauseWorkflow(slug, paused))}
       onOpen={(slug) => setRoute({ view: "Workflows", slug })}
       onRun={(slug) => setRoute({ view: "Workflows", slug, tab: "Summary", ask: true })}
+      onAddPipe={(goal) => {
+        void chat.start().then((id) => {
+          if (id) chat.send(`/create-pipe ${goal}`, id);
+        });
+        setRoute({ view: "Chat" });
+      }}
     />
   );
 }

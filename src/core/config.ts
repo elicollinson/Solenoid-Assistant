@@ -114,6 +114,12 @@ const runtimeConfigSchema = z.object({
    *  is the bridge, and its allowlist is GET /accounts. Unset means the
    *  finance sync is off and the finance tools read an empty snapshot. */
   SIMPLEFIN_BASE_URL: optionalEnvString,
+  /** Enable background polling of DB-configured ingestion pipes. */
+  PIPE_POLLER_ENABLED: optionalEnvString.default("false"),
+  /** The credproxy base URL for authenticated pipe routes (e.g. paid RSS, NYT API). */
+  PIPE_PROXY_BASE_URL: optionalEnvString,
+  /** The credproxy caller token sent as Authorization: Bearer on credproxy pipe routes. */
+  PIPE_PROXY_TOKEN: optionalEnvString,
   // Gemini Live unless a deployment asks for AmphionLive. Chat voice and the
   // satellite endpoint (`/api/voice/satellite`) both follow this.
   VOICE_PROVIDER: z.preprocess(
@@ -214,6 +220,14 @@ export interface RuntimeConfig {
     /** Unset until configured: SimpleFin has no public default endpoint, so
      *  the route must be named rather than guessed. */
     baseUrl?: string;
+  };
+  pipes: {
+    /** Whether the background worker polls due `ingestion_pipes`. */
+    pollerEnabled: boolean;
+    /** Optional credproxy route prefix for authenticated pipe configs (`authMode: "credproxy"`). */
+    proxyBaseUrl?: string;
+    /** Caller token sent as Authorization: Bearer to `proxyBaseUrl`. */
+    proxyToken?: string;
   };
   voiceProvider: VoiceProviderName;
   amphionlive: {
@@ -353,6 +367,13 @@ export function loadRuntimeConfig(
     simplefin: {
       ...(parsed.SIMPLEFIN_TOKEN ? { token: parsed.SIMPLEFIN_TOKEN } : {}),
       ...(parsed.SIMPLEFIN_BASE_URL ? { baseUrl: parsed.SIMPLEFIN_BASE_URL.replace(/\/+$/, "") } : {}),
+    },
+    pipes: {
+      pollerEnabled: parsed.PIPE_POLLER_ENABLED === "true",
+      ...(parsed.PIPE_PROXY_BASE_URL
+        ? { proxyBaseUrl: parsed.PIPE_PROXY_BASE_URL.replace(/\/+$/, "") }
+        : {}),
+      ...(parsed.PIPE_PROXY_TOKEN ? { proxyToken: parsed.PIPE_PROXY_TOKEN } : {}),
     },
     voiceProvider: parsed.VOICE_PROVIDER,
     amphionlive: {

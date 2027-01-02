@@ -2,6 +2,9 @@ import { installHistoryRuntime } from "./writeHistory/runtime";
 import { consumeScreenshot } from "./sources/consumer";
 import { deliverDueReminder, REMINDER_POLL_MS } from "./pushover/delivery";
 import { syncFinance } from "./finance/sync";
+import { embedPendingPipeItems } from "./pipes/clustering";
+import { pollNextDuePipe } from "./pipes/poller";
+import { sweepExpiredPipeItems } from "./pipes/retention";
 import { loadRuntimeConfig } from "./core/config";
 import { startIngestionWorker } from "./ingestion";
 import { createRawSecurityScreener } from "./safety/modelArmor";
@@ -305,6 +308,9 @@ installShutdownHandler(async () => {
   clearInterval(financeTimer);
   financeAbort.abort();
   await financeInFlight;
+  clearInterval(pipeTimer);
+  pipeAbort.abort();
+  await pipeInFlight;
   for (const job of jobs) job.stop();
   await shutdownTracing();
   await flushLogs();
@@ -320,6 +326,8 @@ async function sweep(): Promise<void> {
     // Screening records age out on the same clock.
     const screened = await sweepScreeningEvents(db, new Date(), retentionDays());
     if (screened) scheduler.info(`Cleared ${screened} screening record(s) past retention`, { screened });
+    const expiredPipes = await sweepExpiredPipeItems(db);
+    if (expiredPipes) scheduler.info(`Cleared ${expiredPipes} expired ingestion pipe item(s)`, { expiredPipes });
   } catch (error) {
     scheduler.warn(`could not clear expired workflow runs: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -386,3 +394,36 @@ function tickFinance() {
 const financeTimer = setInterval(tickFinance, 6 * 3600_000);
 financeTimer.unref();
 tickFinance();
+
+// DB-configured external ingestion pipes (RSS/Atom, JSON APIs, standing search).
+// Polling uses zero LLM slots, so it runs even during an inference hold;
+// optional embedding of committed clean items waits until Studio inference is unheld.
+const PIPE_POLL_MS = 60_000;
+const pipeAbort = new AbortController();
+let pipeInFlight: Promise<unknown> | undefined;
+function tickPipes() {
+  if (pipeInFlight || pipeAbort.signal.aborted) return;
+  if (!loadRuntimeConfig().pipes.pollerEnabled) return;
+  pipeInFlight = (async () => {
+    for (let i = 0; i < 5 && !pipeAbort.signal.aborted; i++) {
+      const outcome = await pollNextDuePipe(db, { signal: pipeAbort.signal });
+      if (!outcome) break;
+      if (outcome.status === "ok" && outcome.enqueued > 0) {
+        scheduler.info(`Pipe "${outcome.slug}" enqueued ${outcome.enqueued} item(s)`, {
+          pipe: outcome.slug,
+          kind: outcome.kind,
+          fetched: outcome.fetched,
+          enqueued: outcome.enqueued,
+        });
+      }
+    }
+    if (!pipeAbort.signal.aborted && !(await inferenceHeld(db))) {
+      await embedPendingPipeItems(db, { limit: 15 });
+    }
+  })()
+    .catch(() => scheduler.warn("Ingestion pipe polling tick interrupted; will retry"))
+    .finally(() => { pipeInFlight = undefined; });
+}
+const pipeTimer = setInterval(tickPipes, PIPE_POLL_MS);
+pipeTimer.unref();
+tickPipes();
